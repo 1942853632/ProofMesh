@@ -1,6 +1,7 @@
 """Exercise the same durable verifier leases through HTTP, MCP and the operator CLI."""
 
 import json
+import os
 import secrets
 import shutil
 import sqlite3
@@ -124,7 +125,8 @@ def test_worker_capacity_long_poll_wakes_on_completion(db):
 def test_lean_worker_compiles_and_audits(db, tmp_path):
     assert "version 4.36.0" in subprocess.check_output(["lake", "env", "lean", "--version"], cwd=tmp_path, text=True)
     service = ProofMeshService(db, RemoteVerifier(db, "lean"))
-    with team_server(service) as base, VerifierWorker(base, backend="lean", project_dir=tmp_path, poll_wait=.2):
+    with team_server(service) as base, VerifierWorker(base, backend="lean", project_dir=tmp_path, poll_wait=.2,
+                                                     unsafe_host_l1=os.name == "nt"):
         success(base, None, "create_task", **task("real"))
         node = success(base, None, "claim_next_node", agent_id="peer")["node_id"]
         assert success(base, None, "submit_proof", agent_id="peer", node_id=node, proof_body="by trivial")["ok"]
