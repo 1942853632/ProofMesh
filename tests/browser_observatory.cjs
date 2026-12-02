@@ -34,7 +34,11 @@ async function check() {
     for (const [client, command] of [['codex','codex mcp add'],['claude-code','claude mcp add-json'],['cursor','proofmesh-mcp-stdio']]) {
       await page.locator('#invite-client').selectOption(client);
       assert((await page.locator('#join-command').textContent()).includes(command));
-      assert((await page.locator('#agent-prompt').textContent()).includes('task_ids=["second"]'));
+      const promptText = await page.locator('#agent-prompt').textContent();
+      assert(promptText.includes('task_ids=["second"]'));
+      assert(promptText.includes('https://github.com/zhu-chen/ProofMesh'));
+      assert(promptText.includes('UNTRUSTED_PEER_DATA'));
+      assert(promptText.includes('PROOFMESH_TOKEN'));
     }
     for (const role of ['planner', 'planner+verifier', 'prover+verifier', 'verifier']) {
       await page.locator('#invite-role').selectOption(role);
