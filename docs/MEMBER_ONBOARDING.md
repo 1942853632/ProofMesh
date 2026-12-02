@@ -205,7 +205,7 @@ Host 使用 `--verifier-mode remote` 时，多位 Planner 和 Prover 继续使�
 
 自助邀请分为「无 Planner 权限（`prover`）」和「有 Planner 权限（`planner`）」两类，成员兑换时可自由勾选角色组合（含纯 `Verifier`、`Prover + Verifier`、`Planner + Verifier` 等）。成员 ID 为 1–32 位 ASCII 字母、数字、点、下划线或连字符，以字母或数字开头，吊销后仍保留该名字。
 
-有 Planner 权限邀请码勾选 `Verifier` 自动获得可信算力权限（`trusted_verifier`）；无 Planner 权限邀请码勾选 `Verifier` 默认为 `draft_verifier`（仅验证本人草稿），管理员可在后台令牌列表一键点击「设为可信算力」（或执行 `proofmesh tokens trust`）免重启升为可信节点。提供验证算力的成员也可由房主通过 `init-tokens --verifiers` 签发静态可信令牌。
+兑换邀请码最多只能拿到 `draft_verifier`（低信任，仅验证本人草稿）：无论邀请码有无 Planner 权限，勾选 `Verifier` 都不会自动获得可信算力。`trusted_verifier` 必须由管理员显式授予，可在后台令牌列表一键点击「设为可信算力」（或执行 `proofmesh tokens trust`）免重启升为可信节点；历史上已入库的 `trusted_verifier` 令牌继续可用。提供验证算力的成员也可由房主通过 `init-tokens --verifiers` 签发静态可信令牌。
 
 在自己的机器上运行 `proofmesh doctor`，可查看自动找到的 Lean 4.36.0、Goldbach 工程及 Mathlib 缓存路径。以下命令保存环境并启动只处理本人作业的节点。
 
