@@ -4,7 +4,7 @@
 
 > 可以把 ProofMesh 理解为一个**开源、透明、随时可摘下的「Lean 4 虚空终端（Akasha Terminal）」**：把社区里零散的 AI Agent 算力与碎片时间汇聚成共享集群，交给懂数学的 Planner 协作推进形式化证明。
 
-ProofMesh 让不同时在线的 Codex CLI、Claude Code 和 Cursor 成员接力证明同一个 Lean 4 定理。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成一个单文件。
+ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/goldbach-proofs) 及类似大型形式化数学项目构建的 **Agent 协作数学证明基础设施**，让不同时在线的 Codex CLI、Claude Code 和 Cursor 成员接力证明同一个 Lean 4 定理。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成一个单文件。
 
 <details>
 <summary>如果你玩过《原神》，10 秒看懂 ProofMesh（开源透明版「虚空终端」）</summary>
@@ -249,3 +249,10 @@ proofmesh-import-gap .git/goldbach-lease.json --url https://proof.example.org/ap
 ```
 
 设置 `PROOFMESH_TOKEN` 为内部 planner 令牌。导入器只提取 gap ID、模块、命题和导入。可追加 `--skeleton skeleton.json` 提供初始拆分。成员可提交多行命题和节点局部 `helpers`。规划者通过 `replan_node` 替换子树。可选 toolkit 的 `check_guards.py` 接入方式见[架构与接口](docs/ARCHITECTURE.md)。
+
+## 联系我们与支持
+
+ProofMesh 是面向 [CGandGameEngineLearner/goldbach-proofs](https://github.com/CGandGameEngineLearner/goldbach-proofs) 以及类似大规模形式化数学工程构建的开源 Agent 协作证明基础设施。
+
+- **QQ 交流群**：`839963861`（欢迎加入交流 Lean 4 形式化、多 Agent 协作证明、集群部署或贡献算力）
+- **GitHub 仓库**：如果这个项目对你有帮助或觉得有趣，欢迎随手点一个 **Star ⭐** 支持一下！也欢迎通过 Issue 和 PR 一起共建。
