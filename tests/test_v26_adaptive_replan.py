@@ -60,7 +60,7 @@ def test_second_distinct_failure_escalates(service, difficulty, minimum):
     service.set_node_routing("treeRoot", difficulty=difficulty, min_tier=minimum)
     for _ in range(2):
         assert not fail(service, "deepseek-flash", "LOCAL_STUCK", "same idea")["escalated"]
-    assert fail(service, "kimi-k3.1-pro", "OOM_BLOWUP", "other idea") == dict(
+    assert fail(service, "kimi-k3.1-pro", "OOM_BLOWUP", "other idea", member="peer2") == dict(
         status="OPEN", escalated=True, difficulty="hard", min_tier=minimum or "A",
         replan_triggered=False, replan_reason=None)
     assert service.list_notes("tree")["notes"] == []
@@ -183,8 +183,10 @@ def test_proposal_review_and_credit(lean):
         msg = dict(jsonrpc="2.0", method="tools/call", id=1, params=dict(name="review_replan_proposal", arguments=args))
         assert dispatch(lean, msg, member_id="owner")["error"]["code"] == -32003
         result = dispatch(lean, msg, member_id="owner", allow_agent_approve_replan=True)["result"]
-        rejected = json.loads(result["content"][0]["text"])["proposal"]
-        assert rejected["status"] == "REJECTED" and rejected["review_note"] == "later"
+        response = json.loads(result["content"][0]["text"])
+        rejected = response["proposal"]
+        delimiter = response["untrusted_data_delimiter"]
+        assert rejected["status"] == "REJECTED" and rejected["review_note"] == f"<{delimiter}>\nlater\n</{delimiter}>"
         accepted = lean.review_replan_proposal(second["proposal_id"], "approve")
         assert accepted["proposal"]["status"] == "APPROVED" and accepted["proposal"]["reviewed_by"] == "owner"
         assert accepted["task"]["pending_proposals"] == [third]
@@ -219,7 +221,7 @@ def test_concurrent_changes_during_compile(lean, monkeypatch):
 
 
 def test_rest_cli_and_watch_event(lean, tmp_path, capsys, monkeypatch):
-    keys, tokens = roster(owner="planner", peer="prover", worker="verifier")
+    keys, tokens = roster(owner="planner", peer="prover", worker="verifier", ops="admin")
     static_secret = secrets.token_urlsafe(18)
     tokens[static_secret] = {"member_id": "other", "role": "prover"}
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
@@ -237,8 +239,8 @@ def test_rest_cli_and_watch_event(lean, tmp_path, capsys, monkeypatch):
         pid = reply["proposal"]["proposal_id"]
         review = route + "/" + pid + "/review"
         assert request(base, review, {"decision": "approve"}, keys["peer"])[0] == 403
-        assert request(base, review.replace("/tree/", "/other/"), {"decision": "approve"}, keys["owner"])[0] == 404
-        assert request(base, review, {"decision": "reject", "review_note": static_secret}, keys["owner"])[0] == 400
+        assert request(base, review.replace("/tree/", "/other/"), {"decision": "approve"}, keys["ops"])[0] == 404
+        assert request(base, review, {"decision": "reject", "review_note": static_secret}, keys["ops"])[0] == 400
         live = request(base, "/api/cluster/live")[1]
         assert live["outcomes"]["pending_replan_proposals"] == 1
         assert "PENDING_REPLAN_PROPOSALS" in {a["code"] for a in live["alerts"]}
@@ -258,7 +260,7 @@ def test_rest_cli_and_watch_event(lean, tmp_path, capsys, monkeypatch):
             summary = json.loads(capsys.readouterr().out)
             assert summary == json.loads(hook.with_suffix(".json").read_text(encoding="utf-8"))
             assert summary["pending_replan_proposals"] == [dict(proposal_id=pid, task_id="tree", target_node_id="treeRoot")]
-        assert cli.main(["proposals", "reject", pid, *url_option, "--task-id", "tree", "--json"]) == 0
+        assert cli.main(["proposals", "reject", pid, "--url", base, "--token", keys["ops"], "--task-id", "tree", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["proposal"]["status"] == "REJECTED"
         _, reply = request(base, route, data, keys["peer"])
         assert cli.main(["proposals", "approve", "--proposal-id", reply["proposal"]["proposal_id"], *db_option,

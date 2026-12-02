@@ -174,7 +174,7 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
             inspect.signature(tool).bind(**args)
         except TypeError as exc:
             return error(rpc_id, -32602, str(exc))
-        if role == "prover" and member_id is not None and "agent_id" in args:
+        if member_id is not None and "agent_id" in args:
             agent = args["agent_id"]
             if not isinstance(agent, str) or (agent != member_id and not agent.startswith(member_id + ":")):
                 return error(rpc_id, -32003, "agent_id does not belong to authenticated member")
@@ -186,7 +186,7 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
                 with service.db.transaction() as conn:
                     touch_presence(conn, member, role=role if member_id else "prover",
                                    roles=roles if member_id else None, action=name)
-            with authenticated_as(role, member_id, roles):
+            with authenticated_as(role, member_id, roles, agent_view=True):
                 value = tool(**args)
             result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "isError": False}
             if isinstance(value, dict) and value.get("ok") is False:

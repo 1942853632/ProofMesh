@@ -234,7 +234,7 @@ def test_filters_and_empty_pools(service):
 
 
 def test_concurrent_dispatch_and_merge(service, tmp_path):
-    keys, tokens = roster(alice="planner", bob="planner", peer="prover")
+    keys, tokens = roster(alice="planner", bob="planner", peer="prover", teammate="prover")
     # Two independent hosts share the database, so correctness also needs SQLite's writer lock.
     with closing(ProofMeshDB(tmp_path / "board.db")) as db, team_server(service, tokens) as left, \
             team_server(ProofMeshService(db, Verifier("mock")), tokens) as right:
@@ -244,10 +244,11 @@ def test_concurrent_dispatch_and_merge(service, tmp_path):
 
         def worker(index):
             base = (left, right)[index % 2]
-            agent = "peer:" + str(index)
+            member = "peer" if index < 4 else "teammate"
+            agent = member + ":" + str(index)
             gate.wait(timeout=10)
-            n = success(base, keys["peer"], "claim_next_node", agent_id=agent)
-            assert success(base, keys["peer"], "submit_proof", node_id=n["node_id"], agent_id=agent,
+            n = success(base, keys[member], "claim_next_node", agent_id=agent)
+            assert success(base, keys[member], "submit_proof", node_id=n["node_id"], agent_id=agent,
                            proof_body="by trivial")["ok"]
             return n["node_id"]
 

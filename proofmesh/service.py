@@ -23,7 +23,7 @@ from .merger import import_header, merge_task, obligation, proof_order, shared_h
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SOURCES, TIER_RANKS, canonical_model_name, classify_model,
                           load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
 from .verifier_pool import pool_snapshot, pool_status, verification_requester
-from .verifier import Verifier
+from .verifier import Verifier, configured_timeout
 
 IDENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}")
 MODULE = re.compile(r"Conjectures\.[A-Z][A-Za-z0-9]*\.[A-Z][A-Za-z0-9]*")
@@ -151,17 +151,27 @@ def task_metadata(row):
 
 # Local service and stdio callers are trusted. HTTP credentials are scoped to a single call.
 _identity = ContextVar("proofmesh_identity", default=("planner", None, ()))
+_agent_nonce = ContextVar("proofmesh_agent_nonce", default=None)
 _UNSET = object()
 
 
 @contextmanager
-def authenticated_as(role, member_id, roles=None):
+def authenticated_as(role, member_id, roles=None, *, agent_view=False):
     token = _identity.set((role, member_id, roles or (role,)))
+    view = _agent_nonce.set(secrets.token_hex(16) if agent_view else None)
     try:
         with verification_requester(member_id):
             yield
     finally:
+        _agent_nonce.reset(view)
         _identity.reset(token)
+
+
+def check_agent_identity(agent_id):
+    member = _identity.get()[1]
+    if member is not None and (not isinstance(agent_id, str) or
+                               (agent_id != member and not agent_id.startswith(member + ":"))):
+        raise PermissionError("agent_id does not belong to authenticated member")
 
 
 def touch_prover(conn, agent_id, action, harness, model_id):
@@ -348,8 +358,33 @@ def blocker_note(conn, task_id, node_id, content):
         (task_id, node_id, content, time.time(), task_id))
 
 
-def proposal_payload(row):
-    return {**row, "keep_children": json.loads(row["keep_children"]), "child_specs": json.loads(row["child_specs"])}
+def proposal_payload(row, nonce=None):
+    payload = {**row, "keep_children": json.loads(row["keep_children"]), "child_specs": json.loads(row["child_specs"])}
+    if nonce is None:
+        return payload
+    for key in ("rationale", "glue_proof", "glue_helpers", "blocker_note", "review_note", "proposer_model_family"):
+        if isinstance(payload.get(key), str):
+            payload[key] = spotlight_untrusted(payload[key], nonce)
+    # Child specs are stored as submitted, including optional free-form metadata.
+    routing = ("node_id", "depends_on", "imports", "difficulty", "min_tier", "preferred_tier")
+    for index, spec in enumerate(payload["child_specs"]):
+        child = {key: spec[key] for key in routing if key in spec}
+        for key in ("statement", "title", "glue_proof", "glue_helpers", "note", "notes", "blocker_note"):
+            if key in spec:
+                value = spec[key]
+                if not isinstance(value, str):
+                    value = json.dumps(value, ensure_ascii=False)
+                child[key] = spotlight_untrusted(value, nonce)
+        payload["child_specs"][index] = child
+    return payload
+
+
+def proposal_response(row):
+    nonce = _agent_nonce.get()
+    response = {"ok": True, "proposal": proposal_payload(row, nonce)}
+    if nonce is not None:
+        response.update(untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}", peer_policy=PEER_POLICY)
+    return response
 
 
 def pending_proposal(conn, proposal_id):
@@ -394,7 +429,7 @@ def validate_note_scope(conn, task_id, node_id):
             raise ValueError("node belongs to another task")
 
 
-def task_notes(conn, task_id, limit, since_id=None, kind=None, node_id=None, authority=None):
+def task_notes(conn, task_id, limit, since_id=None, kind=None, node_id=None, authority=None, nonce=None):
     filters, args = ["task_id=?"], [task_id]
     for column, value in (("kind", kind), ("node_id", node_id), ("authority", authority)):
         if value is not None:
@@ -409,10 +444,14 @@ def task_notes(conn, task_id, limit, since_id=None, kind=None, node_id=None, aut
         (*args, limit))]
     if since_id is None:
         rows.reverse()
+    if nonce is not None:
+        for note in rows:
+            if note["authority"] != "authoritative":
+                note["content"] = spotlight_untrusted(note["content"], nonce)
     return rows
 
 
-def cache_entries(conn, node_id, version, k=4):
+def cache_entries(conn, node_id, version, k=4, *, nonce=None):
     rows = conn.execute("""SELECT * FROM negative_cache WHERE node_id=? AND version=? ORDER BY id DESC""",
                         (node_id, version))
     seen = set()
@@ -428,6 +467,11 @@ def cache_entries(conn, node_id, version, k=4):
                                         "lean_error_digest": clean_peer_text(entry.pop("compiler_digest"))}
         entry["[AGENT-HYPOTHESIS]"] = {name: clean_peer_text(entry.pop(name)) for name in
                                        ("tried_approach", "lean_error_digest", "verifiable_fact", "recommended_action")}
+        if nonce is not None:
+            for key in ("strategy_fingerprint", "model_family", "member_key"):
+                entry[key] = spotlight_untrusted(entry[key], nonce)
+            for key in ("[COMPILER-VERIFIED]", "[AGENT-HYPOTHESIS]"):
+                entry[key] = {k: spotlight_untrusted(v, nonce) for k, v in entry[key].items()}
         entries.append(entry)
         if len(entries) == k:
             break
@@ -548,7 +592,7 @@ def member_markdown(members):
 
 
 class ProofMeshService(InviteService):
-    def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None):
+    def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *, max_active_leases_per_member=None):
         self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE")) if tier_overrides is None
                                else validate_tier_overrides(tier_overrides))
         catalog = tier_catalog_payload(self.tier_overrides)
@@ -557,6 +601,9 @@ class ProofMeshService(InviteService):
         self.db = db
         self.verifier = verifier or Verifier()
         self.host_credential_pattern = None
+        self.static_members = None
+        self.max_active_leases_per_member = configured_timeout(
+            max_active_leases_per_member, "max_active_leases_per_member", 4)
 
     def _credential_pattern(self):
         pattern = self.host_credential_pattern
@@ -564,6 +611,26 @@ class ProofMeshService(InviteService):
             tokens = static_token_map(os.getenv("PROOFMESH_TOKENS_FILE")) or {}
             pattern = credential_pattern([*tokens, os.getenv("PROOFMESH_TOKEN")])
         return pattern
+
+    def _validate_planners(self, conn, members):
+        if not members:
+            return
+        caller = _identity.get()[1]
+        static = self.static_members
+        if static is None:
+            tokens = static_token_map(os.getenv("PROOFMESH_TOKENS_FILE")) or {}
+            if tokens or os.getenv("PROOFMESH_TOKEN"):
+                static = {identity["member_id"] for identity in tokens.values()}
+        if static is None and not conn.execute(
+                "SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
+            if caller is None:
+                return
+            static = {caller}
+        for member in members:
+            if member in (static or ()):
+                continue
+            if not conn.execute("SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL", (member,)).fetchone():
+                raise ValueError("task planner must be a registered member")
 
     def post_note(self, task_id, content, kind="mathlib_tip", node_id=None, agent_id=None):
         role, member, roles = _identity.get()
@@ -617,10 +684,7 @@ class ProofMeshService(InviteService):
             validate_note_scope(conn, task_id, node_id)
             latest = conn.execute("SELECT max(note_id) FROM task_notes WHERE task_id=?", (task_id,)).fetchone()[0]
             nonce = secrets.token_hex(16)
-            notes = task_notes(conn, task_id, limit, since_id, kind, node_id or None)
-            for note in notes:
-                if note["authority"] != "authoritative":
-                    note["content"] = spotlight_untrusted(note["content"], nonce)
+            notes = task_notes(conn, task_id, limit, since_id, kind, node_id or None, nonce=nonce)
             return dict(task_id=task_id, peer_policy=PEER_POLICY, latest_note_id=latest or 0,
                         notes=notes, untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}")
 
@@ -682,6 +746,7 @@ class ProofMeshService(InviteService):
             if not result.ok:
                 raise ValueError("; ".join(result.errors))
         with self.db.transaction() as conn:
+            self._validate_planners(conn, co_planners + ([owner_planner] if owner_planner else []))
             conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,
                             allowed_imports,shared_prelude,owner_planner,co_planners,priority,tags,dispatch_enabled)
                             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -789,8 +854,9 @@ class ProofMeshService(InviteService):
                                      glue_proof if children else proof_body, children,
                                      helpers if children else proof_helpers, node_id=node_id if parent_id else None,
                                      deps=node["deps"], shared_prelude=node["shared_prelude"])
-            requester = _identity.get()[1] or (contributor if proposal else None)
-            with verification_requester(requester):
+            member = _identity.get()[1]
+            requester = member or (contributor if proposal else None)
+            with verification_requester(requester, authenticated=member is not None):
                 result = self.verifier.verify(source, sig, target_module=target, allowed_imports=permitted,
                                               audit_target=f"ProofMesh.Node_{node_id}.goal" if parent_id else target)
             if not result.ok:
@@ -818,7 +884,7 @@ class ProofMeshService(InviteService):
                     (proposal_id, node["task_id"], node_id, node["version"], json.dumps(keep_children), json.dumps(child_specs),
                      glue_proof, helpers, proposal["rationale"], contributor, model_id, model_family, harness,
                      classify_model(model_id, self.tier_overrides)["tier"], now)).fetchone()
-                return {"ok": True, "proposal": proposal_payload(row)}
+                return proposal_response(row)
             prune_replanned(conn, node_id, pruned, now)
             conn.execute("""UPDATE nodes SET version=version+1,replan_count=replan_count+1,status=?,statement=?,imports=?,glue_proof=?,
                             glue_helpers=?,verified_helpers=?,verified_body=?,first_false_family=NULL,
@@ -842,7 +908,7 @@ class ProofMeshService(InviteService):
         if merged and (keep_children is not None or self.verifier.l2_image):
             self.run_preflight(node["task_id"])
         overview = self.get_task_overview(node["task_id"])
-        return {"ok": True, "proposal": reviewed, "task": overview} if review else overview
+        return {**reviewed, "task": overview} if review else overview
 
     def _check_proposal_fields(self, fields):
         self.check_submission_credentials(fields)
@@ -869,6 +935,8 @@ class ProofMeshService(InviteService):
         role, member, _ = _identity.get()
         if role not in ("prover", "planner", "admin"):
             raise PermissionError("participant role required")
+        if agent_id is not None:
+            check_agent_identity(agent_id)
         rationale = string(clean_peer_text(string(rationale, "rationale", 1024)).strip(), "rationale", 1024)
         author = member or (member_identifier(canonical_member(string(agent_id, "agent_id"))) if agent_id else role)
         model_id = normalize_model_id(model_id)
@@ -895,10 +963,12 @@ class ProofMeshService(InviteService):
             validate_note_scope(conn, task_id, None)
             rows = conn.execute("""SELECT * FROM replan_proposals WHERE task_id=? AND (? IS NULL OR status=?)
                                    ORDER BY created_at DESC, rowid DESC""", (task_id, status, status))
-            nonce = secrets.token_hex(16)
-            proposals = [proposal_payload(row) for row in rows]
-            for proposal in proposals:
-                proposal["rationale"] = spotlight_untrusted(proposal["rationale"], nonce)
+            agent_nonce = _agent_nonce.get()
+            nonce = agent_nonce or secrets.token_hex(16)
+            proposals = [proposal_payload(row, agent_nonce) for row in rows]
+            if agent_nonce is None:
+                for proposal in proposals:
+                    proposal["rationale"] = spotlight_untrusted(proposal["rationale"], nonce)
             return {"task_id": task_id, "proposals": proposals, "untrusted_data_delimiter": f"PM_UNTRUSTED_{nonce}"}
 
     @staticmethod
@@ -906,7 +976,7 @@ class ProofMeshService(InviteService):
         row = conn.execute("""UPDATE replan_proposals SET status=?,reviewed_by=?,review_note=?,reviewed_at=?
                               WHERE proposal_id=? AND status='PENDING' RETURNING *""",
                            (status, _identity.get()[1] or "planner", note, time.time(), proposal_id)).fetchone()
-        return proposal_payload(row)
+        return proposal_response(row)
 
     def review_replan_proposal(self, proposal_id, decision, review_note=""):
         if decision not in ("approve", "reject"):
@@ -916,7 +986,7 @@ class ProofMeshService(InviteService):
         with self.db.transaction(write=decision == "reject") as conn:
             proposal = pending_proposal(conn, proposal_id)
             if decision == "reject":
-                return {"ok": True, "proposal": self._finish_review(conn, proposal_id, "REJECTED", review_note)}
+                return self._finish_review(conn, proposal_id, "REJECTED", review_note)
         return self._replan(proposal["target_node_id"], child_specs=proposal["child_specs"],
                             keep_children=proposal["keep_children"], glue_proof=proposal["glue_proof"],
                             glue_helpers=proposal["glue_helpers"], review={**proposal, "review_note": review_note})
@@ -980,11 +1050,15 @@ class ProofMeshService(InviteService):
             if tags is not None:
                 changes["tags"] = json.dumps(unique_list(tags, "tags", normalized_tag, 16))
             if co_planners is not None:
-                changes["co_planners"] = json.dumps(unique_list(co_planners, "co_planners", member_identifier, 32))
+                co_planners = unique_list(co_planners, "co_planners", member_identifier, 32)
+                self._validate_planners(conn, co_planners)
+                changes["co_planners"] = json.dumps(co_planners)
             if dispatch_enabled is not None:
                 changes["dispatch_enabled"] = dispatch_flag(dispatch_enabled)
             if owner_planner is not _UNSET:
                 changes["owner_planner"] = None if owner_planner is None else member_identifier(owner_planner)
+                if changes["owner_planner"] is not None:
+                    self._validate_planners(conn, [changes["owner_planner"]])
             if changes:
                 assignments = ", ".join(f"{key}=?" for key in changes)
                 conn.execute(f"UPDATE tasks SET {assignments} WHERE task_id=?", (*changes.values(), task_id))
@@ -1018,7 +1092,7 @@ class ProofMeshService(InviteService):
             pending = conn.execute("SELECT count(*) FROM replan_proposals WHERE status='PENDING'").fetchone()[0]
             merged = conn.execute("SELECT COUNT(merged_source) FROM tasks").fetchone()[0]
             runs, passed, duration = conn.execute("""SELECT count(*),coalesce(sum(ok),0),
-                coalesce(sum(duration_ms),0) FROM verifications""").fetchone()
+                coalesce(sum(CAST(duration_ms AS REAL)),0) FROM verifications""").fetchone()
             active = conn.execute("SELECT coalesce(sum(active_seconds),0) FROM contribution_sessions").fetchone()[0]
             presence = [dict(row) for row in conn.execute("""SELECT * FROM member_presence
                 WHERE last_seen_at >= ? ORDER BY member_key""", (now - online_window_seconds,))]
@@ -1130,14 +1204,18 @@ class ProofMeshService(InviteService):
                      difficulty,min_tier,preferred_tier,claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version,planner_guidance
                      FROM nodes WHERE task_id=? ORDER BY rowid""",
                                                    (task_id,))]
+            nonce = _agent_nonce.get()
             for n in nodes:
                 n["depends_on"] = json.loads(n["depends_on"])
-                n["negative_cache"] = cache_entries(conn, n["node_id"], n["version"])
+                n["negative_cache"] = cache_entries(conn, n["node_id"], n["version"], nonce=nonce)
                 n["peer_data_policy"] = PEER_POLICY
             pending = conn.execute("""SELECT * FROM replan_proposals WHERE task_id=? AND status='PENDING'
                                       ORDER BY created_at DESC,rowid DESC""", (task_id,))
-            return {**task_metadata(task), "nodes": nodes, "pending_proposals": [proposal_payload(p) for p in pending],
-                    "recent_notes": task_notes(conn, task_id, 20)}
+            overview = {**task_metadata(task), "nodes": nodes, "pending_proposals": [proposal_payload(p, nonce) for p in pending],
+                        "recent_notes": task_notes(conn, task_id, 20, nonce=nonce)}
+            if nonce is not None:
+                overview.update(untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}", peer_policy=PEER_POLICY)
+            return overview
 
     def get_task_credits(self, task_id):
         self.db.reclaim_expired_leases()
@@ -1206,7 +1284,12 @@ class ProofMeshService(InviteService):
 
     def list_open_nodes(self, task_id):
         self.db.reclaim_expired_leases()
-        return [n for n in self.get_task_overview(task_id)["nodes"] if n["status"] == "OPEN"]
+        overview = self.get_task_overview(task_id)
+        nodes = [n for n in overview["nodes"] if n["status"] == "OPEN"]
+        if "untrusted_data_delimiter" in overview:
+            for node in nodes:
+                node["untrusted_data_delimiter"] = overview["untrusted_data_delimiter"]
+        return nodes
 
     @staticmethod
     def _node(conn, node_id):
@@ -1234,6 +1317,7 @@ class ProofMeshService(InviteService):
     @staticmethod
     def _claim_options(agent_id, model_family, harness, model_id, harness_version,
                        available_minutes, max_verify_attempts, token_budget):
+        check_agent_identity(agent_id)
         string(agent_id, "agent_id")
         harness = normalize_harness(harness)
         harness_version = normalize_harness_version(harness_version)
@@ -1261,6 +1345,12 @@ class ProofMeshService(InviteService):
         if node["backend"] != self.verifier.backend:
             raise ValueError("server verifier backend differs from task backend")
         now = time.time()
+        member = _identity.get()[1]
+        if member is not None:
+            active = conn.execute("""SELECT count(*) FROM nodes WHERE status='LEASED' AND lease_expires_at>?
+                AND (claimed_by=? OR instr(claimed_by, ?)=1)""", (now, member, member + ":")).fetchone()[0]
+            if active >= self.max_active_leases_per_member:
+                raise ValueError("active lease limit reached for member")
         deadline = now + available_minutes * 60 if available_minutes is not None else None
         until = lease_expiry(now, self.db.lease_ttl, deadline)
         claim = conn.execute("""UPDATE nodes SET status='LEASED',claimed_by=?,lease_expires_at=?,model_family=?,
@@ -1278,12 +1368,7 @@ class ProofMeshService(InviteService):
         if checkpoint is not None:
             checkpoint = {key: spotlight_untrusted(value, nonce) if isinstance(value, str) else value
                           for key, value in checkpoint.items()}
-        failures = cache_entries(conn, node_id, node["version"])
-        for entry in failures:
-            for key in ("strategy_fingerprint", "model_family"):
-                entry[key] = spotlight_untrusted(entry[key], nonce)
-            for key in ("[COMPILER-VERIFIED]", "[AGENT-HYPOTHESIS]"):
-                entry[key] = {k: spotlight_untrusted(v, nonce) for k, v in entry[key].items()}
+        failures = cache_entries(conn, node_id, node["version"], nonce=nonce)
         peer_notes = conn.execute("SELECT count(*) FROM task_notes WHERE task_id=? AND authority='untrusted_peer'",
                                   (node["task_id"],)).fetchone()[0]
         return dict(node_id=node_id, depends_on=node["depends_on"], shared_prelude=node["shared_prelude"],
@@ -1415,6 +1500,7 @@ class ProofMeshService(InviteService):
         return "goal" if node["parent_node_id"] else node["module_name"]
 
     def _owned(self, conn, node_id, agent_id, epoch=None):
+        check_agent_identity(agent_id)
         node = self._node(conn, node_id)
         if (node["status"] != "LEASED" or node["claimed_by"] != agent_id or node["lease_expires_at"] <= time.time()
                 or (epoch is not None and epoch != node["lease_epoch"])):
@@ -1487,8 +1573,9 @@ class ProofMeshService(InviteService):
         source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
                                  body, children, helpers, node_id=node_id if node["parent_node_id"] else None,
                                  deps=node["deps"], shared_prelude=node["shared_prelude"])
-        requester = _identity.get()[1] or canonical_member(agent_id)
-        with verification_requester(requester), self._keep_lease_during_compile(node):
+        member = _identity.get()[1]
+        requester = member or canonical_member(agent_id)
+        with verification_requester(requester, authenticated=member is not None), self._keep_lease_during_compile(node):
             result = self.verifier.verify(source, sig, allow_sorry=draft, target_module=node["module_name"],
                                           allowed_imports=node["allowed_imports"],
                                           audit_target=f"ProofMesh.Node_{node_id}.goal" if node["parent_node_id"] else node["module_name"])
@@ -1518,7 +1605,7 @@ class ProofMeshService(InviteService):
                 if not children:
                     final_source = self._merge_if_ready(conn, node)
         if final_source and self.verifier.l2_image:
-            with verification_requester(requester):
+            with verification_requester(requester, authenticated=member is not None):
                 self.run_preflight(node["task_id"])
         return {**asdict(result), "budget": budget} if draft else asdict(result)
 
@@ -1632,7 +1719,7 @@ class ProofMeshService(InviteService):
                 count(DISTINCT nullif(member_key,'')),count(*) FILTER (WHERE compiler_digest!='' AND member_key!='')
                 FROM negative_cache WHERE node_id=? AND version=?""", (node_id, ver)).fetchone()
             failures, families, missing, members, checked_failures = stats
-            compile_ms = conn.execute("""SELECT coalesce(sum(duration_ms),0) FROM verifications
+            compile_ms = conn.execute("""SELECT coalesce(sum(CAST(duration_ms AS REAL)),0) FROM verifications
                                          WHERE node_id=? AND ok=0""", (node_id,)).fetchone()[0]
             tier = classify_model(node["model_id"], self.tier_overrides)["tier"]
             stuck = failure_class in ("LOCAL_STUCK", "TACTIC_TIMEOUT", "OOM_BLOWUP")
@@ -1649,11 +1736,11 @@ class ProofMeshService(InviteService):
                 elif failures >= 3:
                     reason = f"{failures} distinct failures on version {ver}"
                 elif failures >= 2 and compile_ms >= 900_000:
-                    reason = f"{failures} failures and {compile_ms} ms of failed compilation"
+                    reason = f"{failures} failures and {compile_ms:.0f} ms of failed compilation"
             if members < 2 or not checked_failures:
                 reason = None
             status = "NEEDS_REPLAN" if reason else "OPEN"
-            escalated = (not reason and stuck and failures >= 2 and tier in ("C", "B", "U")
+            escalated = (not reason and stuck and members >= 2 and failures >= 2 and tier in ("C", "B", "U")
                          and node["difficulty"] in ("chore", "normal"))
             difficulty, minimum = node["difficulty"], node["min_tier"]
             if escalated:

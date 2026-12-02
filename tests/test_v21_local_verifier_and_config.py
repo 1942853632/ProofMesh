@@ -66,9 +66,9 @@ def test_dual_role_http(service, tmp_path, capsys):
         shared = VerifierWorker(base, token=keys["gpu1"], worker_id="shared-1", backend="mock")
         shared._heartbeat()
         success(base, keys["alice"], "create_task", **task("example"))
-        # A planner can operate another agent's lease. Affinity follows the credential.
-        success(base, keys["alice"], "claim_node", node_id="exampleRoot", agent_id="bob:window")
-        args = dict(node_id="exampleRoot", agent_id="bob:window", proof_body="by trivial")
+        # The planner's own leased session uses the planner's draft worker.
+        success(base, keys["alice"], "claim_node", node_id="exampleRoot", agent_id="alice:window")
+        args = dict(node_id="exampleRoot", agent_id="alice:window", proof_body="by trivial")
         draft = clients.submit(success, base, keys["alice"], "verify_draft", **args)
         wait_queued(service.verifier)
         assert not shared.run_once() and local.run_once()
@@ -77,7 +77,7 @@ def test_dual_role_http(service, tmp_path, capsys):
         assert workers["alice-local"]["jobs_completed"] == 1 and workers["shared-1"]["jobs_completed"] == 0
         assert workers["alice-local"]["capabilities"]["only_own"] and not workers["shared-1"]["capabilities"]["only_own"]
 
-        proof = clients.submit(success, base, keys["bob"], "submit_proof", **args)
+        proof = clients.submit(success, base, keys["alice"], "submit_proof", **args)
         wait_queued(service.verifier)
         assert not local.run_once()
         assert shared.run_once(3) and proof.result()["ok"]

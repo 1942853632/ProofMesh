@@ -20,12 +20,12 @@ KINDS = ("L1", "L2", "AXIOMS")
 STATUSES = ("QUEUED", "CLAIMED", "DONE", "FAILED", "EXPIRED")
 
 
-_requester = ContextVar("verification_requester", default=None)
+_requester = ContextVar("verification_requester", default=(None, None))
 
 
 @contextmanager
-def verification_requester(member_id):
-    token = _requester.set(member_id)
+def verification_requester(member_id, *, authenticated=True):
+    token = _requester.set((member_id, member_id if authenticated else None))
     try:
         yield
     finally:
@@ -51,7 +51,7 @@ def validated_result(payload):
             or any(not isinstance(v, str) for v in (result.backend, result.diagnostic, result.verifiable_fact,
                                                      result.lean_error_digest))
             or not isinstance(result.errors, list) or any(not isinstance(e, str) for e in result.errors)
-            or type(result.duration_ms) is not int or not 0 <= result.duration_ms < 2**63):
+            or type(result.duration_ms) is not int):
         raise ValueError("invalid VerifyResult")
     peak = result.peak_rss_mb
     if peak is not None and (type(peak) not in (int, float) or not 0 <= peak <= sys.float_info.max):
@@ -86,7 +86,7 @@ class RemoteVerifier(VerificationChecks):
     mode = "remote"
 
     def __init__(self, db: ProofMeshDB, backend="lean", *, l1_timeout=None, l2_timeout=None, job_lease_ttl=60,
-                 worker_stale_seconds=90, l2_enabled=False, affinity_grace_seconds=3.0):
+                 worker_stale_seconds=90, l2_enabled=False, affinity_grace_seconds=3.0, max_in_flight_jobs_per_member=None):
         if backend not in ("lean", "mock"):
             raise ValueError("backend must be lean or mock")
         for value in (job_lease_ttl, worker_stale_seconds):
@@ -105,6 +105,8 @@ class RemoteVerifier(VerificationChecks):
         self.l2_image = "remote" if l2_enabled else None
         self._cond = db.verification_changed
         self._closed = False
+        self.max_in_flight_jobs_per_member = configured_timeout(
+            max_in_flight_jobs_per_member, "max_inflight_jobs_per_member", 4)
 
     def close(self):
         with self._cond:
@@ -127,12 +129,22 @@ class RemoteVerifier(VerificationChecks):
             return VerifyResult.failure(backend, "remote L2 is disabled")
         deadline = time.monotonic() + (self.l2_timeout if l2 else self.l1_timeout)
         job_id = uuid.uuid4().hex
+        requester, member = _requester.get()
         with self._cond:
             if self._closed:
                 return VerifyResult.failure(backend, "remote verifier closed")
             with self.db.transaction() as conn:
+                if member is not None:
+                    # A URL-safe namespace keeps ownership durable without changing worker affinity.
+                    prefix = member + "~"
+                    active = conn.execute("""SELECT count(*) FROM verification_jobs
+                        WHERE status IN ('QUEUED','CLAIMED') AND (instr(job_id, ?)=1 OR preferred_member_id=?)""",
+                        (prefix, member)).fetchone()[0]
+                    if active >= self.max_in_flight_jobs_per_member:
+                        raise ValueError("in-flight verification job limit reached for member")
+                    job_id = prefix + job_id
                 draft = allow_sorry and kind == "L1"
-                requester = _requester.get() if draft else None
+                requester = requester if draft else None
                 now = time.time()
                 affinity_until = now if requester is not None else None
                 if requester is not None and self.affinity_grace_seconds > 0:
@@ -159,7 +171,7 @@ class RemoteVerifier(VerificationChecks):
                         msg = ("remote verifier closed" if self._closed else
                                "remote verification timed out (no verifier completed job in time)")
                         result = VerifyResult.failure(backend, msg)
-                        conn.execute("""UPDATE verification_jobs SET status='EXPIRED', completed_at=?, result_json=?
+                        conn.execute("""UPDATE verification_jobs SET status='EXPIRED', source='', completed_at=?, result_json=?
                                         WHERE job_id=?""", (time.time(), json.dumps(asdict(result)), job_id))
                         self._cond.notify_all()
                         return result
@@ -274,7 +286,7 @@ class RemoteVerifier(VerificationChecks):
         if type(lease_epoch) is not int or lease_epoch < 0 or not isinstance(worker_id, str):
             raise ValueError("invalid lease epoch or worker_id")
         job = conn.execute("""SELECT status,lease_expires_at,lease_epoch,worker_id,worker_member_id,kind,backend,
-                              trust_tier,preferred_member_id
+                              trust_tier,preferred_member_id,started_at
                               FROM verification_jobs WHERE job_id=?""", (job_id,)).fetchone()
         if job is None:
             raise KeyError(job_id)
@@ -301,7 +313,11 @@ class RemoteVerifier(VerificationChecks):
             backend = "docker" if job["kind"] == "L2" else job["backend"]
             if result.backend != backend or (result.ok and backend != "mock" and not result.compiler_checked):
                 raise ValueError("result does not match requested compiler")
-            conn.execute("""UPDATE verification_jobs SET status='DONE',completed_at=?,result_json=? WHERE job_id=?""",
+            ceiling = max(self.l1_timeout, self.l2_timeout) * 1000 + 60_000
+            if job["started_at"] is not None:
+                ceiling = min(ceiling, int((now - job["started_at"]) * 1000) + 60_000)
+            result.duration_ms = max(0, min(result.duration_ms, ceiling, 2**63 - 1))
+            conn.execute("""UPDATE verification_jobs SET status='DONE',source='',completed_at=?,result_json=? WHERE job_id=?""",
                          (now, json.dumps(asdict(result)), job_id))
             conn.execute("""UPDATE verifier_workers SET jobs_completed=jobs_completed+?,jobs_failed=jobs_failed+?,
                          total_compile_ms=total_compile_ms+?,last_heartbeat_at=? WHERE worker_id=?""",

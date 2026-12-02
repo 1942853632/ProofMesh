@@ -204,6 +204,9 @@ class ProofMeshDB:
                 conn.execute("ALTER TABLE verification_jobs ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE'))")
                 conn.execute("UPDATE verification_jobs SET trust_tier='DRAFT' WHERE kind='L1' AND allow_sorry=1")
                 conn.execute("UPDATE verification_jobs SET preferred_member_id=NULL,affinity_until=NULL WHERE trust_tier='AUTHORITATIVE'")
+            if "source" in job_columns:
+                conn.execute("""UPDATE verification_jobs SET source='' WHERE status IN ('DONE','FAILED','EXPIRED')
+                                AND source!=''""")
             task_columns = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
             if "shared_prelude" not in task_columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN shared_prelude TEXT NOT NULL DEFAULT ''")
@@ -289,7 +292,7 @@ class ProofMeshDB:
             for job in exhausted:
                 backend = "docker" if job["kind"] == "L2" else job["backend"]
                 result = VerifyResult.failure(backend, "verification job lease expired after max attempts")
-                conn.execute("""UPDATE verification_jobs SET status='EXPIRED', completed_at=?, result_json=?
+                conn.execute("""UPDATE verification_jobs SET status='EXPIRED', source='', completed_at=?, result_json=?
                     WHERE job_id=?""", (now, json.dumps(asdict(result)), job["job_id"]))
             if retried or exhausted:
                 self.verification_changed.notify_all()
