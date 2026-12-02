@@ -39,6 +39,8 @@ def main():
     parser.add_argument("--verifier-backend", choices=("lean", "mock"))
     parser.add_argument("--max-minutes", type=float, default=os.getenv("PROOFMESH_MAX_MINUTES"))
     parser.add_argument("--max-calls", type=int, default=os.getenv("PROOFMESH_MAX_CALLS"))
+    parser.add_argument("--allow-agent-approve-replan", action="store_true",
+                        default=os.getenv("PROOFMESH_ALLOW_AGENT_APPROVE_REPLAN") == "1")
     args = parser.parse_args()
     if args.max_minutes is not None and (not math.isfinite(args.max_minutes) or args.max_minutes < 0):
         parser.error("--max-minutes must be finite and non-negative")
@@ -68,7 +70,7 @@ def main():
                     if blocked:
                         response = error(message["id"], -32010, BUDGET_MESSAGE) if "id" in message else None
                     elif service:
-                        response = dispatch(service, message)
+                        response = dispatch(service, message, allow_agent_approve_replan=args.allow_agent_approve_replan)
                     else:
                         response, meta = remote(args.url, args.token, message)
                         tools_hash = meta["tools_hash"]

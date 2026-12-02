@@ -17,7 +17,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request, build_opener
 
 from . import __version__
-from .local_config import add_local_options, load_verifier_config, resolve_local_paths
+from .local_config import add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .import_gap import NoRedirect
 from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import Verifier, VerifyResult
@@ -32,7 +32,8 @@ class VerifierWorker:
     def __init__(self, url, *, token=None, worker_id=None, backend=None, project_dir=None, l2_image=None,
                  max_concurrency=1, l1_timeout=None, l2_timeout=None, poll_wait=15, heartbeat_interval=15,
                  lean_bin=None, only_own=False, goldbach_repo=None, toolkit_dir=None, auto_update=False,
-                 update_source=None, update_cooldown=300, argv=None, upgrader=None, reexec=None):
+                 update_source=None, update_cooldown=300, argv=None, upgrader=None, reexec=None,
+                 l1_sandbox=None, l1_image=None, l1_memory_limit=None, unsafe_host_l1=False):
         if update_source is not None:
             build_upgrade_spec("1.0.0", update_source)
         if not math.isfinite(update_cooldown) or update_cooldown < 0:
@@ -54,7 +55,8 @@ class VerifierWorker:
         if not 0 <= poll_wait <= 30 or not math.isfinite(heartbeat_interval) or heartbeat_interval <= 0:
             raise ValueError("invalid poll wait or heartbeat interval")
         self.verifier = Verifier(backend=backend, project_dir=project_dir, l2_image=l2_image, lean_bin=lean_bin,
-                                 toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
+                                 l1_sandbox=l1_sandbox, l1_image=l1_image, l1_memory_limit=l1_memory_limit,
+                                 require_l1_sandbox=True, unsafe_host_l1=unsafe_host_l1, toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout)
         self.url = url.rstrip("/")
         self.token = token
@@ -155,7 +157,8 @@ class VerifierWorker:
         kwargs = dict(target_module=job["target_module"], allowed_imports=imports)
         if job["kind"] == "L2":
             return self.verifier.preflight(job["source"], job["expected_signature"], **kwargs)
-        return self.verifier.verify(job["source"], job["expected_signature"], allow_sorry=job["allow_sorry"], **kwargs)
+        return self.verifier.verify(job["source"], job["expected_signature"], allow_sorry=job["allow_sorry"],
+                                    audit_target=job.get("audit_target"), **kwargs)
 
     def run_once(self, wait_seconds=0):
         with self._lock:
@@ -254,6 +257,7 @@ class VerifierWorker:
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="proofmesh verifier-worker", description=__doc__)
     add_local_options(parser)
+    add_l1_options(parser)
     parser.add_argument("--url")
     parser.add_argument("--worker-id")
     parser.add_argument("--token")
@@ -287,7 +291,8 @@ def main(argv=None):
                                 lean_bin=paths["lean_bin"], toolkit_dir=paths["toolkit_dir"],
                                 goldbach_repo=paths["goldbach_repo"], auto_update=args.auto_update,
                                 update_source=args.update_source, update_cooldown=args.update_cooldown,
-                                argv=argv, **options)
+                                argv=argv, l1_sandbox=args.l1_sandbox, l1_image=args.l1_image,
+                                l1_memory_limit=args.l1_memory_limit, unsafe_host_l1=args.unsafe_host_l1, **options)
     except ValueError as exc:
         parser.error(str(exc))
     if args.once:

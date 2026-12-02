@@ -90,7 +90,8 @@ def run_flow(base, *, exercise_expiry=True):
             time.sleep(0.1)
     cursor = Client(base, "cursor", "cursor-demo")
     handoff = cursor.call("claim_node", node_id="sub_1")
-    if handoff["negative_cache"][0]["strategy_fingerprint"] != "direct":
+    delimiter = handoff["untrusted_data_delimiter"]
+    if handoff["negative_cache"][0]["strategy_fingerprint"] != f"<{delimiter}>\ndirect\n</{delimiter}>":
         raise ValueError("missing failure handoff")
     cursor.call("submit_refinement", node_id="sub_1", child_specs=[
         {"node_id": "sub_1_a", "statement": "2 + 2 ≤ 4"}, {"node_id": "sub_1_b", "statement": "4 ≤ 6"}],

@@ -227,8 +227,9 @@ def test_discovery_and_sources(layout, monkeypatch, tmp_path, capsys):
     assert paths == {**layout, "sources": dict.fromkeys(local_config.PATH_KEYS, "auto")}
     paths = local_config.discover_local_verifier_env(auto_discover=False)
     assert all(paths[k] is None for k in layout)
-    assert local_config.build_lean_env(layout["lean_bin"], {"PATH": "/test"}) == {
-        **local_config.CACHE_ENV, "PATH": os.pathsep.join((str(layout["lean_bin"]), "/test"))}
+    env = local_config.build_lean_env(layout["lean_bin"], base_env={"PATH": "/test"})
+    assert env["PATH"].split(os.pathsep)[0] == str(layout["lean_bin"])
+    assert "/test" not in env["PATH"].split(os.pathsep) and local_config.CACHE_ENV.items() <= env.items()
 
     cfg = tmp_path / "settings.json"
     cfg.write_text(json.dumps({"project_dir": str(layout["lean_project"])}))

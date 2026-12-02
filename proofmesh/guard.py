@@ -72,8 +72,14 @@ _FORBIDDEN_RE = re.compile(
     re.MULTILINE,
 )
 
+_LIMIT_OPTION_BOUNDS = {
+    "maxHeartbeats": (1, 400_000),
+    "maxRecDepth": (1, 4_096),
+    "synthInstance.maxSize": (1, 256),
+    "synthInstance.maxHeartbeats": (1, 80_000),
+}
 _LIMIT_OPTION_RE = re.compile(
-    r"set_option (?:maxRecDepth|maxHeartbeats|synthInstance\.maxSize|synthInstance\.maxHeartbeats) [0-9]+ in(?![A-Za-z0-9_])"
+    r"set_option\s+(maxRecDepth|maxHeartbeats|synthInstance\.maxSize|synthInstance\.maxHeartbeats)\s+([0-9]+)\s+in(?![A-Za-z0-9_])"
 )
 _SIMP_ATTR_RE = re.compile(r"@\[(?:local )?simp\]")
 _GLOBAL_SIMP_RE = re.compile(r"@\[simp\]")
@@ -86,7 +92,6 @@ _IMPORT_WORD_RE = re.compile(r"(?:^|[^A-Za-z0-9_])import(?:[^A-Za-z0-9_]|$)")
 _THEOREM_LINE_RE = re.compile(
     r"^\s*(?:@\[(?:local )?simp\] )?(?:(?:private|protected) )?theorem "
 )
-_COMMUNITY_MODULE_RE = re.compile(r"^Conjectures\.[A-Z][A-Za-z0-9]*\.[A-Z][A-Za-z0-9]*$")
 
 
 @dataclass(slots=True)
@@ -192,8 +197,7 @@ def check_lean_source(
                 "ResearchSupport.GRH" in allowed_imports
                 and mod.startswith("ResearchSupport.GRHSource.")
             )
-            community_ok = bool(_COMMUNITY_MODULE_RE.fullmatch(mod))
-            if mod == target_module or not (base_ok or listed_ok or community_ok):
+            if mod == target_module or not (base_ok or listed_ok):
                 errors.append(f"line {idx + 1}: import {mod} is not allowed")
         idx += 1
 
@@ -209,13 +213,31 @@ def check_lean_source(
                 f'line {rest_idx + 1}: the word "import" appears after the import header lines'
             )
 
+    # Mask only accepted commands, preserving original line numbers even when
+    # Lean whitespace separates the option, its value and "in" across lines.
+    previous_start = 0
+    option_line = 1
+
+    def check_limit(match):
+        nonlocal previous_start, option_line
+        option_line += source.count("\n", previous_start, match.start())
+        previous_start = match.start()
+        opt, val = match.groups()
+        lo, hi = _LIMIT_OPTION_BOUNDS[opt]
+        digits = val.lstrip("0") or "0"
+        if len(digits) > len(str(hi)) or not lo <= int(digits) <= hi:
+            errors.append(f"line {option_line}: set_option {opt} {val} out of allowed range [{lo}, {hi}]")
+            return match[0]
+        return "\n" * match[0].count("\n")
+
+    bounded_lines = _LIMIT_OPTION_RE.sub(check_limit, source).split("\n")
     theorem_count = 0
     for line_no, line in enumerate(lines, 1):
         if forbid_global_simp and _GLOBAL_SIMP_RE.search(line):
             errors.append(
                 f"line {line_no}: use @[local simp] instead of global @[simp] inside sub-lemma blocks"
             )
-        cleaned = _SIMP_ATTR_RE.sub("", _LIMIT_OPTION_RE.sub("", line))
+        cleaned = _SIMP_ATTR_RE.sub("", bounded_lines[line_no - 1])
         if allow_sorry:
             cleaned = re.sub(r"(?<![A-Za-z0-9_])sorry(?![A-Za-z0-9_])", "", cleaned)
         bad = _FORBIDDEN_RE.search(cleaned)

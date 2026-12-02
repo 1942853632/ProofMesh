@@ -117,13 +117,15 @@ def tool_definition(name):
         type="object", properties=fields, required=required, additionalProperties=False))
 
 
-def tools_for_role(role):
-    return DESCRIPTIONS if role in ("planner", "admin") else PROVER_TOOLS
+def tools_for_role(role, allow_agent_approve_replan=False):
+    if role not in ("planner", "admin"):
+        return PROVER_TOOLS
+    return [name for name in DESCRIPTIONS if name != "review_replan_proposal" or allow_agent_approve_replan]
 
 
 @lru_cache(maxsize=4)
-def tools_fingerprint(role="planner"):
-    definitions = [tool_definition(name) for name in sorted(tools_for_role(role))]
+def tools_fingerprint(role="planner", allow_agent_approve_replan=False):
+    definitions = [tool_definition(name) for name in sorted(tools_for_role(role, allow_agent_approve_replan))]
     encoded = json.dumps(definitions, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return hashlib.sha256(encoded).hexdigest()[:16]
 
@@ -132,7 +134,7 @@ def error(rpc_id, code, message):
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
 
 
-def dispatch(service, message, *, member_id=None, role="planner", roles=None):
+def dispatch(service, message, *, member_id=None, role="planner", roles=None, allow_agent_approve_replan=False):
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         return error(None, -32600, "Invalid Request")
     method = message["method"]
@@ -156,12 +158,15 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None):
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        names = tools_for_role(role)
+        names = tools_for_role(role, allow_agent_approve_replan)
         result = {"tools": [tool_definition(name) for name in names]}
     elif method == "tools/call":
         name, args = params.get("name"), params.get("arguments", {})
         if not isinstance(name, str) or name not in DESCRIPTIONS or not isinstance(args, dict):
             return error(rpc_id, -32602, "Unknown tool or invalid arguments")
+        if name == "review_replan_proposal" and not allow_agent_approve_replan:
+            return error(rpc_id, -32003, "review_replan_proposal requires human approval via Web Console or CLI "
+                         "unless --allow-agent-approve-replan is enabled")
         if name in PLANNER_TOOLS and role not in ("planner", "admin"):
             return error(rpc_id, -32003, "planner role required")
         tool = getattr(service, name)

@@ -6,6 +6,8 @@ from dataclasses import replace
 
 import pytest
 
+from test_v28_p0_security_2_4 import peer_value
+
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
 from proofmesh.service import ProofMeshService
@@ -27,7 +29,7 @@ def test_checkpoint_reclaim_and_stale_writer(service, caplog):
     assert claim["signature"] + " :=" in claim["template"]
     assert service.db.reclaim_expired_leases(claim["lease_expires_at"] - 1) == 0
     service.save_checkpoint("root", "first", "by sorry", "try trivial", release=True)
-    assert service.claim_node("root", "second")["draft_checkpoint"]["note"] == "try trivial"
+    assert peer_value(service.claim_node("root", "second")["draft_checkpoint"]["note"]) == "try trivial"
     assert service.verify_draft("root", "second", "by sorry")["ok"]
     assert not service.submit_proof("root", "second", "by sorry")["ok"]
     assert service.db.reclaim_expired_leases(time.time() + 30) == 1
@@ -127,10 +129,11 @@ def test_trusted_evidence_is_from_own_attempt(service, monkeypatch):
     service.verify_draft("root", "a", "by fail")
     service.report_failure("root", "a", "LOCAL_STUCK", "first", lean_error_digest="my guess")
     entry = service.claim_node("root", "b")["negative_cache"][0]
-    assert entry["[COMPILER-VERIFIED]"]["lean_error_digest"] == "actual diagnostic"
-    assert entry["[AGENT-HYPOTHESIS]"]["lean_error_digest"] == "my guess"
+    assert peer_value(entry["[COMPILER-VERIFIED]"]["lean_error_digest"]) == "actual diagnostic"
+    assert peer_value(entry["[AGENT-HYPOTHESIS]"]["lean_error_digest"]) == "my guess"
     service.report_failure("root", "b", "LOCAL_STUCK", "second")
-    assert not any(service.claim_node("root", "a", model_id="gpt-6")["negative_cache"][0]["[COMPILER-VERIFIED]"].values())
+    facts = service.claim_node("root", "a", model_id="gpt-6")["negative_cache"][0]["[COMPILER-VERIFIED]"]
+    assert all(peer_value(value) == "" for value in facts.values())
 
 
 def test_circuit_breaker_counts_families_not_reports(service):
@@ -150,7 +153,7 @@ def test_reopen_database_preserves_checkpoint_and_backend(service):
     try:
         with pytest.raises(ValueError, match="backend"):
             ProofMeshService(db, Verifier("lean")).claim_node("root", "two")
-        assert ProofMeshService(db, Verifier("mock")).claim_node("root", "two")["draft_checkpoint"]["partial_code"] == "by sorry"
+        assert peer_value(ProofMeshService(db, Verifier("mock")).claim_node("root", "two")["draft_checkpoint"]["partial_code"]) == "by sorry"
     finally:
         db.close()
 

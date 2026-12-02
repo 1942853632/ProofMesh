@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from dataclasses import asdict
 
 from . import __version__
-from .updater import is_newer_version
+from .updater import is_newer_version, parse_semver
 from .db import ProofMeshDB
 from .verifier import VerificationChecks, VerifyResult, configured_timeout, prepare_source
 
@@ -112,7 +112,7 @@ class RemoteVerifier(VerificationChecks):
         return pool_status(db or self.db, self.mode, self.backend, self.worker_stale_seconds)
 
     def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None):
-        kind = "L2" if l2 else ("AXIOMS" if audit_target else "L1")
+        kind = "L2" if l2 else ("AXIOMS" if audit_target and signature is None else "L1")
         backend = "docker" if l2 else self.backend
         allowed_imports = sorted(allowed_imports or ())
         source, guard, errors = prepare_source(source, signature, allow_sorry, target_module, allowed_imports,
@@ -202,15 +202,21 @@ class RemoteVerifier(VerificationChecks):
         if only_own and member_id is None:
             raise ValueError("only_own requires a member-scoped token")
         deadline = time.monotonic() + wait_seconds
-        slots = ",".join("?" for _ in kinds)
         with self._cond:
             with self.db.transaction() as conn:
                 touched = conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at)
                     VALUES(?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET last_heartbeat_at=excluded.last_heartbeat_at,
-                    backend=excluded.backend WHERE member_id IS excluded.member_id""",
+                    backend=excluded.backend WHERE member_id IS excluded.member_id RETURNING worker_version""",
                     (worker_id, member_id, backend, time.time()))
-                if not touched.rowcount:
+                worker = touched.fetchone()
+                if worker is None:
                     raise ValueError("worker_id registered to another member")
+            # Earlier workers ignore L1 audit targets and run directly on the host.
+            if backend == "lean" and (parse_semver(worker["worker_version"]) or ()) < (2, 8, 0):
+                kinds = [kind for kind in kinds if kind == "L2"]
+                if not kinds:
+                    raise ValueError("Lean L1 requires a heartbeat from a v2.8.0 or newer worker")
+            slots = ",".join("?" for _ in kinds)
             while not self._closed:
                 self.db.reclaim_expired_verification_jobs()
                 with self.db.transaction() as conn:

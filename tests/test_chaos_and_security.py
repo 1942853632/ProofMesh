@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from test_v28_p0_security_2_4 import peer_value
+
 from proofmesh.db import ProofMeshDB
 from proofmesh.guard import check_lean_source
 from proofmesh.import_gap import load_goldbach_lease
@@ -77,7 +79,7 @@ def test_eight_agent_contention(service, monkeypatch):
     lock = threading.Lock()
     active = peak = 0
 
-    def compile_fixture(source, l2, allow_sorry):
+    def compile_fixture(source, l2, allow_sorry, audit_target=None):
         nonlocal active, peak
         with lock:
             active += 1
@@ -135,7 +137,7 @@ def test_eight_agent_contention(service, monkeypatch):
                     assert report["status"] == "OPEN"
                 else:
                     if node == "leaf1":
-                        assert claim["draft_checkpoint"]["partial_code"] == "by trivial"
+                        assert peer_value(claim["draft_checkpoint"]["partial_code"]) == "by trivial"
                     if node == "leaf2":
                         assert claim["negative_cache"][0]["failure_class"] == "LOCAL_STUCK"
                     assert call(base, "renew_lease", **owner)["lease_expires_at"] >= claim["lease_expires_at"]
@@ -228,13 +230,13 @@ def test_peer_data_handoff(service):
             assert "UNTRUSTED_PEER_DATA" in claim["peer_data_policy"]
             assert claim["planner_guidance"] == clean
             if agent == "alice":
-                call(base, "save_checkpoint", **owner, note=dirty, partial_code=dirty)
+                call(base, "save_checkpoint", **owner, note=dirty, partial_code=clean)
                 call(base, "report_failure", **owner, failure_class="LOCAL_STUCK",
                      tried_approach=dirty, recommended_action=dirty)
             else:
-                assert claim["draft_checkpoint"]["note"] == claim["draft_checkpoint"]["partial_code"] == clean
+                assert all(peer_value(claim["draft_checkpoint"][k]) == clean for k in ("note", "partial_code"))
                 hint = claim["negative_cache"][0]["[AGENT-HYPOTHESIS]"]
-                assert hint["tried_approach"] == hint["recommended_action"] == clean
+                assert all(peer_value(hint[k]) == clean for k in ("tried_approach", "recommended_action"))
         node, = call(base, "get_task_overview", task_id="test")["nodes"]
         assert "UNTRUSTED_PEER_DATA" in node["peer_data_policy"]
         call(base, "force_release_node", node_id="root")

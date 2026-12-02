@@ -19,7 +19,7 @@ from .dashboard import PAGE
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
 from .invites import credential_pattern, member_roles, static_token_map
-from .local_config import add_local_options, load_verifier_config, resolve_local_paths
+from .local_config import add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .model_tiers import load_tier_overrides
 from .rpc import dispatch, error, tools_fingerprint
 from .service import ProofMeshService, authenticated_as, member_identifier
@@ -49,7 +49,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         if mcp:
             self.send_header("X-ProofMesh-Version", __version__)
-            self.send_header("X-ProofMesh-Tools-Hash", tools_fingerprint(self.role))
+            self.send_header("X-ProofMesh-Tools-Hash", tools_fingerprint(self.role, self.server.allow_agent_approve_replan))
         if status == 401:
             self.send_header("WWW-Authenticate", "Bearer")
         if status == 405:
@@ -123,7 +123,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, service.get_cluster_verifiers())
         if path == "/api/health":
             return self.reply(200, {"ok": True, "backend": service.verifier.backend,
-                                    "version": __version__, "tools_fingerprint": tools_fingerprint(self.role),
+                                    "version": __version__, "tools_fingerprint": tools_fingerprint(self.role, self.server.allow_agent_approve_replan),
+                                    "l1_sandbox": getattr(service.verifier, "active_sandbox", "remote"),
+                                    "unsafe_host_l1": getattr(service.verifier, "unsafe_host_l1", False),
                                     "verifier_mode": getattr(service.verifier, "mode", "local"),
                                     "role": self.role, "roles": sorted(self.roles), "member_id": self.member_id})
         if path == "/api/leaderboard":
@@ -209,7 +211,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, error(None, -32700, "Parse error"))
         service = self.server.service
         if path == "/mcp":
-            response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles)
+            response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles,
+                                allow_agent_approve_replan=self.server.allow_agent_approve_replan)
             return self.reply(202 if response is None else 200, response, mcp=True)
         try:
             if redeem:
@@ -290,7 +293,8 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
     daemon_threads = False
 
     def __init__(self, address, service, token=None, tokens=None, public_dashboard=None,
-                 public_live_cache_seconds=None):
+                 public_live_cache_seconds=None, allow_agent_approve_replan=False):
+        self.allow_agent_approve_replan = allow_agent_approve_replan
         if public_live_cache_seconds is None:
             public_live_cache_seconds = os.getenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", "0")
         self.public_live_cache_seconds = float(public_live_cache_seconds)
@@ -391,6 +395,9 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_local_options(parser)
+    add_l1_options(parser)
+    parser.add_argument("--allow-agent-approve-replan", action="store_true",
+                        default=os.getenv("PROOFMESH_ALLOW_AGENT_APPROVE_REPLAN") == "1")
     parser.add_argument("--affinity-grace", type=float, default=os.getenv("PROOFMESH_AFFINITY_GRACE", "3"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
@@ -431,13 +438,19 @@ def main(argv=None):
             concurrency = args.max_concurrent_checks
             if concurrency is None:
                 concurrency = config.get("max_concurrency")
+            with db.transaction(write=False) as conn:
+                issued = conn.execute("SELECT EXISTS(SELECT 1 FROM member_tokens) OR EXISTS(SELECT 1 FROM invite_codes)").fetchone()[0]
+            multi_member = bool(args.token or tokens or args.public_dashboard or issued
+                                or args.host not in ("localhost", "127.0.0.1", "::1"))
             verifier = Verifier(args.verifier_backend or config.get("backend"), max_concurrency=concurrency,
+                                require_l1_sandbox=multi_member, unsafe_host_l1=args.unsafe_host_l1,
+                                l1_sandbox=args.l1_sandbox, l1_image=args.l1_image, l1_memory_limit=args.l1_memory_limit,
                                 project_dir=paths["lean_project"], lean_bin=paths["lean_bin"],
                                 l2_image=args.l2_image or config.get("l2_image"), toolkit_dir=paths["toolkit_dir"],
                                 goldbach_repo=paths["goldbach_repo"], **timeouts)
         service = ProofMeshService(db, verifier, tier_overrides=overrides)
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard,
-                                 args.public_live_cache_seconds) as server:
+                                 args.public_live_cache_seconds, args.allow_agent_approve_replan) as server:
             logging.info("ProofMesh listening on %s:%d (%s %s)", args.host, server.server_port,
                          verifier.mode, verifier.backend)
             # Remote workers must be able to claim the seed task's glue check.

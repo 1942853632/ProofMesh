@@ -14,7 +14,7 @@ import pytest
 from proofmesh import cli
 from proofmesh.db import ProofMeshDB
 from proofmesh.local_config import discover_local_verifier_env
-from proofmesh.rpc import tool_definition
+from proofmesh.rpc import dispatch, tool_definition
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier
 from test_v02_ops import team_server
@@ -164,13 +164,20 @@ def test_proposal_review_and_credit(lean):
         assert not lean.list_replan_proposals("tree")["proposals"]
         first, second, third = [lean.propose_replan(**data)["proposal"] for _ in range(3)]
         assert first["target_version"] == 1 and first["proposer_tier"] == "B"
-        assert lean.list_replan_proposals("tree", "PENDING")["proposals"] == [third, second, first]
+        listed = lean.list_replan_proposals("tree", "PENDING")
+        delimiter = listed["untrusted_data_delimiter"]
+        for actual, expected in zip(listed["proposals"], [third, second, first], strict=True):
+            assert actual == dict(expected, rationale=f"<{delimiter}>\n保留 A\n</{delimiter}>")
         with pytest.raises(PermissionError):
             lean.review_replan_proposal(first["proposal_id"], "approve")
     with authenticated_as("planner", "other"), pytest.raises(PermissionError):
         lean.review_replan_proposal(first["proposal_id"], "reject")
     with authenticated_as("planner", "owner"):
-        rejected = lean.review_replan_proposal(first["proposal_id"], "reject", "later")["proposal"]
+        args = dict(proposal_id=first["proposal_id"], decision="reject", review_note="later")
+        msg = dict(jsonrpc="2.0", method="tools/call", id=1, params=dict(name="review_replan_proposal", arguments=args))
+        assert dispatch(lean, msg, member_id="owner")["error"]["code"] == -32003
+        result = dispatch(lean, msg, member_id="owner", allow_agent_approve_replan=True)["result"]
+        rejected = json.loads(result["content"][0]["text"])["proposal"]
         assert rejected["status"] == "REJECTED" and rejected["review_note"] == "later"
         accepted = lean.review_replan_proposal(second["proposal_id"], "approve")
         assert accepted["proposal"]["status"] == "APPROVED" and accepted["proposal"]["reviewed_by"] == "owner"
