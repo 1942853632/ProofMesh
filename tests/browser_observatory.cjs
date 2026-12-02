@@ -143,6 +143,7 @@ async function check() {
     assert(await page.locator('#windows-command-section').isVisible());
     await page.locator('#invite-client').selectOption('claude-code');
     assert((await page.locator('#windows-command').textContent()).includes('scope user proofmesh "'));
+    await page.locator('#invite-role').selectOption('prover');
     await page.locator('#invite-client').selectOption('cursor');
     assert(await page.locator('#windows-command-section').isHidden());
     await page.locator('#invite-url').fill(base);
@@ -162,6 +163,7 @@ async function check() {
       assert(admin.includes("'bob'") && admin.includes('proofmesh init-tokens'));
       assert(!(await page.locator('#invite').textContent()).includes(credential));
     }
+    await page.locator('#invite-role').selectOption('prover');
     await page.locator('#invite-client').selectOption('cursor');
     await page.locator('[data-copy="join-command"]').click();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), await page.locator('#join-command').textContent());
