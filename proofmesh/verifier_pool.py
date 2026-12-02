@@ -59,11 +59,14 @@ def validated_result(payload):
 
 
 def pool_status(db, mode, backend, worker_stale_seconds=90):
-    now = time.time()
-    jobs = dict.fromkeys(STATUSES, 0)
     with db.transaction(write=False) as conn:
-        workers = [dict(r) for r in conn.execute("SELECT * FROM verifier_workers ORDER BY worker_id")]
-        jobs.update(conn.execute("SELECT status, count(*) FROM verification_jobs GROUP BY status"))
+        return pool_snapshot(conn, mode, backend, worker_stale_seconds, time.time())
+
+
+def pool_snapshot(conn, mode, backend, worker_stale_seconds, now):
+    jobs = dict.fromkeys(STATUSES, 0)
+    workers = [dict(r) for r in conn.execute("SELECT * FROM verifier_workers ORDER BY worker_id")]
+    jobs.update(conn.execute("SELECT status, count(*) FROM verification_jobs GROUP BY status"))
     for worker in workers:
         worker["capabilities"] = json.loads(worker["capabilities"])
         worker["capabilities"].setdefault("only_own", False)

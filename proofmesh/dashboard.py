@@ -1,6 +1,6 @@
-"""Private blackboard view. User-supplied values only enter DOM text nodes."""
+"""Host observatory and private blackboard. User-supplied values only enter DOM text nodes."""
 
-PAGE = """<!doctype html>
+PAGE = r"""<!doctype html>
 <html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ProofMesh · 协作黑板</title>
 <style>
@@ -21,10 +21,45 @@ article{margin-top:10px;padding:10px 14px;border:1px solid var(--edge);border-in
 .table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;font:14px/1.5 ui-monospace,monospace}
 td,th{text-align:left;padding:8px;border-bottom:1px solid var(--edge)}th{color:var(--muted)}summary{cursor:pointer}
 output{display:block;color:#873a20}.note{color:var(--muted)}[hidden]{display:none!important}
+main{max-width:1280px}header{padding:12px 0 20px}header h1{color:#123e35}.badge:empty{display:none}
+nav{display:flex;gap:8px;margin:16px 0 24px;border-bottom:1px solid var(--edge);overflow:auto}
+nav a{white-space:nowrap;text-decoration:none;color:var(--muted);font-weight:600;padding:9px 12px;border-bottom:3px solid transparent}
+nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
+.kpis,.task-grid,.invite-fields,.pair{display:grid;gap:12px}
+.kpis{grid-template-columns:repeat(3,minmax(0,1fr));margin:12px 0 20px}
+.kpis article{margin:0;background:#fff;padding:16px;border-radius:8px;border-inline-start-color:var(--sea)}
+.kpis strong{display:block;font:600 clamp(1.4rem,3vw,2rem)/1.5 system-ui;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.kpis small,.feed small{color:var(--muted);display:block}.kpis h3{margin:0;font-size:.95rem}.pair{grid-template-columns:repeat(2,minmax(0,1fr))}
+.pair section{min-width:0;margin:0 0 12px}.task-grid,.invite-fields{grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr))}
+.task-grid article{display:grid;gap:6px;overflow-wrap:anywhere}.task-grid button{justify-self:start}.task-grid progress{width:100%}
+.invite-fields{margin:16px 0}.invite-fields input:not([type=checkbox]),.invite-fields select{display:block;width:100%}
+#alerts p{margin:8px 0;background:#f9eccf;border-left:4px solid #ac741b;padding:8px 12px}#alerts .bad{border-color:#b63930;background:#fce7e4}
+#alerts .info{border-color:#39847e;background:#e1f0eb}.feed{border-bottom:1px solid var(--edge);padding:8px 0;overflow-wrap:anywhere}
+#invite pre{background:#f5f8f6;padding:12px}output:not(:empty){margin:8px 0}
+@media(max-width:800px){.pair{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:540px){main{padding:12px}.kpis{grid-template-columns:1fr}section{padding:14px}nav{gap:0}nav a{padding:9px 6px}}
 </style></head><body><main>
-<header><h1>ProofMesh</h1><form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button></form></header>
-<div class="row toolbar"><label>任务 <select id="tasks"></select></label><button id="refresh">刷新</button><span id="identity"></span></div>
+<header>
+  <div class="row"><h1>ProofMesh</h1><span class="badge" id="host-clock">等待连接</span><span class="badge" id="host-mode"></span></div>
+  <form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><span id="identity"></span></form>
+</header>
+<nav aria-label="Host 控制台"><a href="#live">实时集群大屏</a><a href="#workbench">任务工作台</a><a href="#invite">快速拉人加入</a></nav>
 <output id="message" aria-live="polite"></output>
+<div id="live">
+<div class="row heading"><h2>集群概览</h2><small class="note" id="as-of"></small></div>
+<div id="alerts" aria-live="polite" hidden></div>
+<div class="kpis" id="kpis"></div>
+<section><h2>任务进度</h2><div class="task-grid" id="live-tasks"></div></section>
+<section><h2>成员贡献实时榜</h2><div id="live-members" class="table-wrap"></div>
+<details><summary>计分公式</summary><pre id="live-formula"></pre></details></section>
+<section><h2>Verifier 算力节点榜</h2><div class="table-wrap" id="live-workers"></div></section>
+<div class="pair"><section><h2>模型效率榜</h2><div class="table-wrap" id="live-models"></div></section>
+<section><h2>客户端效率榜</h2><div class="table-wrap" id="live-harnesses"></div></section></div>
+<div class="pair"><section><h2>最近完成成果</h2><div id="completions"></div></section>
+<section><h2>实时验证记录</h2><div id="live-runs"></div></section></div>
+</div>
+<div id="workbench" hidden>
+<div class="row toolbar"><label>任务 <select id="tasks"></select></label><button id="refresh">刷新</button></div>
 <section id="pool" hidden><h2>验证节点池 · Verifier Pool</h2><p id="pool-summary"></p>
 <div class="table-wrap"><table><thead><tr><th>验证节点</th><th>状态</th><th>后端</th><th>运行 / 并发槽</th>
 <th>通过</th><th>失败</th><th>平均 ms</th><th>模式</th></tr></thead><tbody id="workers"></tbody></table></div></section>
@@ -45,6 +80,22 @@ output{display:block;color:#873a20}.note{color:var(--muted)}[hidden]{display:non
 <section><h2>全黑板成员贡献榜</h2>
 <p class="note">[SERVER-MEASURED] 活跃时间从认领计至最后一次活动。[SELF-REPORTED] Token 用量由成员自报。</p>
 <div id="leaderboard" class="table-wrap"></div><details><summary>计分公式</summary><pre id="formula"></pre></details></section>
+</div></div>
+<div id="invite" hidden>
+<section><h2>快速接入</h2><div class="invite-fields" id="invite-fields">
+<label>Host 基址<input id="invite-url" type="url" required></label>
+<label>角色<select id="invite-role"><option value="prover">Prover（自动领题）</option><option value="planner">Planner（数学拆题）</option><option value="verifier">Verifier（贡献 Lean 算力）</option><option value="planner+verifier">Planner + Verifier（本机优先验证）</option><option value="prover+verifier">Prover + Verifier（本机优先验证）</option></select></label>
+<label id="client-field">客户端<select id="invite-client"><option value="codex">Codex CLI（推荐）</option><option value="claude-code">Claude Code</option><option value="cursor">Cursor</option></select></label>
+<label>成员 ID<input id="invite-member" placeholder="bob" maxlength="80"></label>
+<label id="model-field">模型 ID<input id="invite-model" value="gpt-5.4" maxlength="96"></label>
+<label id="task-field">任务 ID<input id="invite-task" placeholder="留空可自动跨题派发" maxlength="80"></label>
+<label id="own-field" hidden><input type="checkbox" id="invite-own"> 仅验证本人作业 (--only-own)</label></div>
+<p class="note">将私信收到的令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。双角色请在独立终端保持 Worker 运行。</p>
+<output id="invite-error"></output></section>
+<section><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><pre id="join-command"></pre></section>
+<section><div class="row heading"><h2>直接发给 Agent 的开箱提示词</h2><button data-copy="agent-prompt">复制提示词</button></div><pre id="agent-prompt"></pre></section>
+<section><div class="row heading"><h2>管理员发令牌参考命令</h2><button data-copy="admin-command">复制命令</button></div>
+<p class="note">在服务端私密执行。将新凭据合入 Host 使用的名单并重启服务，私信分发给对应成员。</p><pre id="admin-command"></pre></section>
 </div></main><script>
 const el = id => document.getElementById(id);
 const states = ['OPEN','LEASED','DECOMPOSED','VERIFIED','NEEDS_REPLAN','PRUNED'];
@@ -82,6 +133,7 @@ function plannerButton(title, path, getData) {
   return b;
 }
 function tick() {
+  drawClock();
   for (const timer of document.querySelectorAll('time[data-expiry]')) {
     timer.textContent = Math.max(0, Math.ceil(Number(timer.dataset.expiry) - Date.now()/1000)) + ' s';
   }
@@ -244,16 +296,194 @@ function renderPool(pool) {
   }));
   el('pool').hidden = false;
 }
+let tab = '', selectedTask = '', clockBase = null, lastLive = '';
+function clockText(seconds) {
+  const n = Math.max(0, Math.floor(seconds));
+  const time = [Math.floor(n/3600)%24, Math.floor(n/60)%60, n%60].map(v => String(v).padStart(2, '0')).join(':');
+  return (n >= 86400 ? Math.floor(n/86400) + 'd ' : '') + time;
+}
+function drawClock() {
+  if (clockBase === null) return;
+  const text = clockText((performance.now() - clockBase)/1000);
+  el('host-clock').textContent = '运行中 · ' + text;
+  if (el('live-clock')) el('live-clock').textContent = text;
+}
+function drawTable(id, columns, rows) {
+  const table = element('table');
+  const head = table.createTHead().insertRow();
+  for (const label of columns) head.append(element('th', label));
+  const body = table.createTBody();
+  for (const values of rows) {
+    const row = body.insertRow();
+    for (const value of values) row.append(element('td', value));
+  }
+  el(id).replaceChildren(rows.length ? table : element('p', '暂无记录', 'note'));
+}
+function feed(id, rows) {
+  el(id).replaceChildren(...rows.map(([title, detail]) => {
+    const item = element('div', title, 'feed');
+    item.append(element('small', detail));
+    return item;
+  }));
+  if (!rows.length) el(id).textContent = '暂无记录';
+}
+function renderLive(data) {
+  const {online, outcomes:o, runtime:r, tokens:t, leaderboards:b, recent_activity:a} = data;
+  const v = online.verifiers;
+  clockBase = performance.now() - 1000 * Math.max(0, r.server_time - r.host_started_at);
+  drawClock();
+  el('host-mode').textContent = v.verifier_mode + ' / ' + v.backend;
+  el('as-of').textContent = '更新于 ' + new Date(r.server_time*1000).toLocaleTimeString();
+  const view = JSON.stringify([online.total_nodes, online.planners.count, online.provers.count, v, o, t, b,
+    a.recent_completions, a.recent_verifications.map(run => run.run_id), data.tasks_summary, data.alerts, r.total_active_minutes]);
+  if (lastLive === view) return;
+  lastLive = view;
+  el('alerts').replaceChildren(...data.alerts.map(alert => element('p', alert.message, alert.severity)));
+  el('alerts').hidden = !data.alerts.length;
+  const kpis = [
+    ['在线节点总览', online.total_nodes, 'Planner ' + online.planners.count + ' · Prover ' + online.provers.count +
+      '（' + online.provers.active_leased_nodes + ' 个租约）', 'Verifier ' + v.online_workers + ' · 编译槽 ' + v.busy_slots + ' / ' + v.total_slots],
+    ['运行时长', '', '集群累计活跃 ' + r.total_active_minutes + ' 分钟', '[SERVER-MEASURED]'],
+    ['Token 消耗', t.self_reported_total.toLocaleString(), 'Input ' + t.self_reported_input + ' · Output ' + t.self_reported_output, '[SELF-REPORTED]'],
+    ['已做出成果', o.tasks_merged + ' / ' + o.tasks_total, '已合并定理 / 总任务 · 已验证叶子 ' + o.verified_leaves,
+      '已采纳拆分 ' + o.accepted_decompositions + ' · 已验证代码行 ' + o.verified_lines],
+    ['验证吞吐', r.verify_pass_rate_pct + '%', '通过 ' + r.verify_runs_passed + ' / ' + r.verify_runs_total + ' 次核验',
+      '累计编译 ' + r.total_compile_seconds + ' 秒 · 等待 ' + v.jobs.QUEUED],
+    ['协同与健康', o.open_nodes + ' 个开放节点', '租约 ' + o.leased_nodes + ' · 待重规划 ' + o.needs_replan_nodes,
+      '协助交接 ' + o.assisted_handoffs + ' · 有效重规划 ' + o.useful_replan_triggers]
+  ];
+  el('kpis').replaceChildren(...kpis.map(([title, value, line, note]) => {
+    const card = element('article'), metric = element('strong', value);
+    if (title === '运行时长') metric.id = 'live-clock';
+    card.append(element('h3', title), metric, element('small', line), element('small', note));
+    return card;
+  }));
+  drawClock();
+  el('live-tasks').replaceChildren(...data.tasks_summary.map(task => {
+    const card = element('article'), progress = element('progress'), button = element('button', '查看任务详情');
+    progress.max = task.total_leaves || 1;
+    progress.value = task.verified_leaves;
+    progress.setAttribute('aria-label', '已验证叶子');
+    button.onclick = () => { location.hash = 'workbench/' + encodeURIComponent(task.task_id); };
+    card.append(element('strong', task.module_name), element('small', task.task_id), element('span', task.status + ' · ' + (task.owner_planner || '未指定 Planner') +
+      ' · 优先级 ' + task.priority), progress, element('small', task.verified_leaves + ' / ' + task.total_leaves +
+      ' 叶子 · 待重规划 ' + task.needs_replan_nodes), button);
+    return card;
+  }));
+  if (!data.tasks_summary.length) el('live-tasks').textContent = '暂无任务';
+  drawTable('live-members', ['状态','成员','得分','占比','叶子','拆分','交接','活跃分钟','核验次数','自报 Token'],
+    b.members.map(m => [m.online ? '● 在线' : '○ 离线',m.member,m.total_score,m.share_pct+'%',m.verified_leaves,
+      m.accepted_decompositions,m.assisted_handoffs,m.active_minutes,m.verify_calls,m.self_reported_tokens]));
+  el('live-formula').textContent = b.scoring_formula;
+  drawTable('live-workers', ['状态','节点 ID','成员','后端','模式','忙 / 总槽位','完成 / 失败','平均 ms'],
+    b.verifiers.map(w => [w.status,w.worker_id,w.member_id || '—',w.backend,w.only_own ? '仅本人' : '共享',
+      w.active_jobs+' / '+w.max_concurrency,w.jobs_completed+' / '+w.jobs_failed,w.avg_compile_ms]));
+  for (const [name, key, label] of [['models','model_id','模型'],['harnesses','harness','客户端']])
+    drawTable('live-'+name, [label,'已验证叶子','拆分','活跃分钟','自报 Token'],
+      b[name].map(m => [m[key],m.verified_leaves,m.accepted_decompositions,m.active_minutes,m.self_reported_tokens]));
+  feed('completions', a.recent_completions.map(c => [c.member_key + ' · ' + c.outcome + ' · ' + c.node_id,
+    c.task_id + ' · ' + c.model_id + ' / ' + c.harness + ' · ' + new Date(c.ended_at*1000).toLocaleTimeString()]));
+  feed('live-runs', a.recent_verifications.map(v => [v.node_id + ' · ' + (v.ok ? '通过' : '失败'),
+    v.task_id + ' · ' + v.tier + ' / ' + v.backend + ' · ' + v.duration_ms + ' ms']));
+}
+function navigate() {
+  const [name, id] = location.hash.slice(1).split('/');
+  selectedTask = name === 'workbench' && id ? id : '';
+  tab = ['workbench','invite'].includes(name) ? name : 'live';
+  for (const link of document.querySelectorAll('nav a')) {
+    const target = link.hash.slice(1);
+    el(target).hidden = target !== tab;
+    if (target === tab) link.setAttribute('aria-current','page');
+    else link.removeAttribute('aria-current');
+  }
+  el('message').textContent = '';
+  el('workspace').hidden = true;
+  update();
+}
+function shellQuote(value) { return "'" + value.replaceAll("'", "'\"'\"'") + "'"; }
+function buildInvite() {
+  const roles = el('invite-role').value.split('+'), verifier = roles.includes('verifier');
+  const participant = roles[0] !== 'verifier', client = el('invite-client').value;
+  for (const id of ['client-field','model-field','task-field']) el(id).hidden = !participant;
+  el('own-field').hidden = !verifier;
+  const member = el('invite-member').value.trim() || 'bob', model = el('invite-model').value.trim() || 'gpt-5.4';
+  const task = el('invite-task').value.trim();
+  const blocks = ['join-command','agent-prompt','admin-command'];
+  try {
+    const url = new URL(el('invite-url').value);
+    if (!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
+      throw Error('请输入 HTTP(S) Host 基址，仅包含主机与部署路径');
+    if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,79}$/u.test(member)) throw Error('成员 ID 可使用字母、数字、点、下划线和短横线');
+    if (participant && !/^[A-Za-z0-9][A-Za-z0-9 ._:/+\-]{0,95}$/.test(model)) throw Error('请输入有效的模型 ID');
+    if (participant && task && !/^(?:[A-Za-z][A-Za-z0-9_]{0,79}|L-[a-z0-9]+(?:-[a-z0-9]+)*)$/.test(task)) throw Error('请输入有效的任务 ID');
+    const base = url.href.replace(/\/+$/, ''), mcp = base + '/mcp';
+    const commands = [];
+    if (participant && client === 'codex')
+      commands.push('codex mcp add proofmesh --url ' + shellQuote(mcp) + ' --bearer-token-env-var PROOFMESH_TOKEN');
+    if (participant && client === 'claude-code') {
+      const config = {type:'http', url:mcp, headers:{Authorization:'Bearer ${PROOFMESH_TOKEN}'}};
+      commands.push('claude mcp add-json --scope user proofmesh ' + shellQuote(JSON.stringify(config)));
+    }
+    if (participant && client === 'cursor') {
+      const config = {command:'proofmesh-mcp-stdio', args:['--url',mcp]};
+      const script = ['import json, pathlib, sys', 'p = pathlib.Path(".cursor/mcp.json")',
+        'p.parent.mkdir(exist_ok=True)', 'd = json.loads(p.read_text()) if p.exists() else {}',
+        'd.setdefault("mcpServers", {})["proofmesh"] = json.loads(sys.argv[1])',
+        'p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\\n")'].join('\n');
+      commands.push('python3 -c ' + shellQuote(script) + ' ' + shellQuote(JSON.stringify(config)));
+    }
+    if (verifier) {
+      const conf = '"$HOME/.config/proofmesh/verifier.json"';
+      commands.push('(test -f ' + conf + ' || proofmesh doctor --write-config ' + conf +
+        ') && proofmesh verifier-worker --config ' + conf + ' --url ' + shellQuote(base) +
+        (el('invite-own').checked ? ' --only-own' : ''));
+    }
+    const prompt = roles.includes('planner') ?
+      '以 Planner 身份通过 ProofMesh MCP ' + (task ? '检查任务 ' + task + ' 的进度，按需使用 replan_node。' :
+      '根据我提供的闭合命题使用 create_task 建题，检查拆分和进度。') :
+      '通过 ProofMesh MCP 调用 claim_next_node' + (task ? '，仅领取 task_ids=' + JSON.stringify([task]) : '，自动跨题领取开放节点') +
+      '。使用返回的 node_id，调用 verify_draft 检查，再用 submit_proof 提交；交接前用 save_checkpoint。';
+    const worker = '在有 Lean 的机器上运行上面的 verifier-worker，保持心跳并核验' +
+      (el('invite-own').checked ? '本人' : '已分配的') + '作业。';
+    el('join-command').textContent = commands.join(' &&\n');
+    el('agent-prompt').textContent = 'Host ' + base + '，成员 ' + member + '。' +
+      (participant ? prompt + ' 认领时使用 agent_id=' + member + '、model_id=' + model + '、harness=' + client + '。' : '') +
+      (verifier ? worker : '');
+    const flags = {planner:'--planner',prover:'--provers',verifier:'--verifiers'};
+    el('admin-command').textContent = 'proofmesh init-tokens ' + roles.map(r => flags[r] + ' ' + shellQuote(member)).join(' ') +
+      ' --out ' + shellQuote(member + '-invite.json');
+    el('invite-error').textContent = '';
+  } catch (e) {
+    el('invite-error').textContent = e.message;
+    for (const id of blocks) el(id).textContent = '';
+  }
+  for (const b of document.querySelectorAll('[data-copy]')) b.disabled = !el(b.dataset.copy).textContent;
+}
 async function update() {
   const seq = ++serial;
   loading = true;
+  let receivedSnapshot = false;
   try {
+    const snapshot = await api('/api/cluster/live');
+    if (seq !== serial) return;
+    receivedSnapshot = true;
+    renderLive(snapshot);
+    el('message').textContent = '';
+    el('live').hidden = tab !== 'live';
+    if (tab !== 'workbench') {
+      if (token) {
+        const health = await api('/api/health');
+        if (seq !== serial) return;
+        el('identity').replaceChildren(badge([(health.roles || [health.role]).join('+'), health.member_id].filter(Boolean).join(' · ')));
+      } else el('identity').replaceChildren(badge('访客'));
+      return;
+    }
     const [health, pool] = await Promise.all([api('/api/health'), api('/api/verifiers')]);
     if (seq !== serial) return;
     renderPool(pool);
     const tasks = health.role === 'verifier' ? [] : await api('/api/tasks');
     if (seq !== serial) return;
-    const old = el('tasks').value;
+    const old = selectedTask || el('tasks').value;
     el('tasks').replaceChildren(...tasks.map(t => {
       const opt = element('option', t.module_name);
       opt.value = t.task_id;
@@ -286,26 +516,59 @@ async function update() {
     el('tasks').replaceChildren();
     el('nodes').replaceChildren();
     lastView = '';
-    el('message').textContent = e.message;
+    if (!receivedSnapshot) {
+      clockBase = null;
+      el('host-clock').textContent = '未连接';
+      el('host-mode').textContent = '';
+      el('live').hidden = true;
+    }
+    if (tab !== 'invite') el('message').textContent = e.message.includes('token') ? '请输入有效的访问令牌以连接 Host' : e.message;
   } finally { if (seq === serial) loading = false; }
 }
 async function copy(id) {
   try {
-    await navigator.clipboard.writeText(el(id).textContent);
+    if (navigator.clipboard) await navigator.clipboard.writeText(el(id).textContent);
+    else {
+      const field = element('textarea');
+      field.value = el(id).textContent;
+      document.body.append(field);
+      field.select();
+      const copied = document.execCommand('copy');
+      field.remove();
+      if (!copied) throw Error();
+    }
     el('message').textContent = '已复制';
   } catch { el('message').textContent = '剪贴板不可用，请手动复制'; }
 }
-el('copy-proof').onclick = () => copy('proof');
-el('copy-credits').onclick = () => copy('credits');
+const emptyWorkbench = el('workbench').cloneNode(true);
+function bindWorkbench() {
+  el('copy-proof').onclick = () => copy('proof');
+  el('copy-credits').onclick = () => copy('credits');
+  el('tasks').onchange = () => { location.hash = 'workbench/' + encodeURIComponent(el('tasks').value); };
+  el('refresh').onclick = update;
+}
 el('auth').onsubmit = e => {
   e.preventDefault();
   token = el('token').value;
-  el('workspace').hidden = true;
+  el('workbench').replaceWith(emptyWorkbench.cloneNode(true));
+  el('workbench').hidden = tab !== 'workbench';
+  bindWorkbench();
+  ++serial;
+  lastView = lastLive = '';
+  clockBase = null;
+  el('host-clock').textContent = '等待连接';
+  el('host-mode').textContent = el('message').textContent = '';
+  el('pool').hidden = el('live').hidden = true;
+  el('identity').replaceChildren();
   update();
 };
-el('tasks').onchange = () => { el('workspace').hidden = true; update(); };
-el('refresh').onclick = update;
-update();
+bindWorkbench();
+el('invite-url').value = window.location.origin;
+el('invite-fields').oninput = buildInvite;
+for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => copy(b.dataset.copy);
+window.addEventListener('hashchange', navigate);
+buildInvite();
+navigate();
 setInterval(tick, 1000);
 setInterval(() => { if (!document.hidden && !loading) update(); }, 5000);
 </script></body></html>"""

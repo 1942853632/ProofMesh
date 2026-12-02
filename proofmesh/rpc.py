@@ -5,7 +5,8 @@ import json
 import sqlite3
 
 from . import __version__
-from .db import FAILURE_CLASSES
+from .attribution import canonical_member
+from .db import FAILURE_CLASSES, touch_presence
 from .service import ProofMeshService, authenticated_as
 
 PROVER_TOOLS = {
@@ -89,7 +90,7 @@ def error(rpc_id, code, message):
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
 
 
-def dispatch(service, message, *, member_id=None, role="planner"):
+def dispatch(service, message, *, member_id=None, role="planner", roles=None):
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         return error(None, -32600, "Invalid Request")
     method = message["method"]
@@ -128,7 +129,13 @@ def dispatch(service, message, *, member_id=None, role="planner"):
             if not isinstance(agent, str) or (agent != member_id and not agent.startswith(member_id + ":")):
                 return error(rpc_id, -32003, "agent_id does not belong to authenticated member")
         try:
-            with authenticated_as(role, member_id):
+            agent = args.get("agent_id")
+            member = member_id or (canonical_member(agent) if isinstance(agent, str) else None)
+            if member:
+                with service.db.transaction() as conn:
+                    touch_presence(conn, member, role=role if member_id else "prover",
+                                   roles=roles if member_id else None, action=name)
+            with authenticated_as(role, member_id, roles):
                 value = tool(**args)
             result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "isError": False}
             if isinstance(value, dict) and value.get("ok") is False:

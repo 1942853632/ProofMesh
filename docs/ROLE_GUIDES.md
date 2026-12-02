@@ -110,3 +110,9 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
 `doctor`、`verifier-worker` 与本地模式的 `serve` 共用配置。可用 `--config` 或 `PROOFMESH_VERIFIER_CONFIG` 指定文件。默认依次查找当前目录的 `proofmesh-verifier.json` 和 `~/.config/proofmesh/verifier.json`。路径设置依次取自命令行、配置文件、环境变量和自动发现；配置中的相对路径以该文件所在目录为基准。自动发现识别常见的 Goldbach 和 toolkit 检出、Lean 4.36.0 工具链与现成的 Mathlib 缓存。用 `--no-auto-discover` 关闭目录探测。
 
 `doctor --write-config` 新建权限为 0600 的文件，仅保存环境路径、已配置的 L2 镜像和 `"token_env": "PROOFMESH_TOKEN"`。可在文件里补充 `url`、`worker_id`、`backend`、`only_own`、`max_concurrency` 和超时设置。若已设置 Host 基址环境变量 `PROOFMESH_URL`，启动 Worker 时可以省略 `--url`。含明文 `token` 的配置必须只对文件所有者开放。
+
+### 用 Host 邀请成员
+
+打开 Host 的 `/live#invite`，选择角色与客户端，填写成员 ID、实际模型 ID，以及可选的任务 ID。复制接入命令和 Agent 提示词。留空任务 ID 时，Prover 使用 `claim_next_node` 跨题领取。兼任 Verifier 的成员可在独立终端启动 Worker，勾选「仅验证本人作业」可生成 `--only-own` 参数。Cursor 的命令在项目目录配置 stdio 代理，需要先安装 ProofMesh。
+
+房主在私有终端执行生成的 `init-tokens` 命令，将新条目合入 Host 使用的令牌文件并重启服务，再私信分发。成员将令牌设为本机的 `PROOFMESH_TOKEN` 环境变量。房主可用 `proofmesh serve --tokens-file members.json --public-dashboard` 让访客直接看 `/live`。终端运行 `proofmesh live --url "$PROOFMESH_URL"` 查看在线人数、编译槽位与告警，追加 `--json` 可读取 `GET /api/cluster/live` 的完整快照。

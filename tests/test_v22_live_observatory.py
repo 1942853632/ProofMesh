@@ -1,0 +1,249 @@
+"""Host observatory contracts, including public/private projections of the same state."""
+
+import json
+import secrets
+import sqlite3
+import time
+from contextlib import closing
+from urllib.error import HTTPError
+
+import pytest
+
+from proofmesh import cli
+from proofmesh.db import ProofMeshDB, SCHEMA, touch_presence
+from proofmesh.service import ProofMeshService
+from proofmesh.verifier import Verifier
+from proofmesh.verifier_pool import RemoteVerifier
+from test_mcp_and_merger import http, rpc
+from test_v02_ops import team_server
+from test_v03_planner_and_flex import success
+from test_v20a_multi_planner_dispatch import roster, task
+
+
+@pytest.fixture
+def svc(tmp_path, monkeypatch):
+    monkeypatch.delenv("PROOFMESH_PUBLIC_DASHBOARD", raising=False)
+    monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
+    with closing(ProofMeshDB(tmp_path / "live.db")) as db:
+        yield ProofMeshService(db, Verifier("mock"))
+
+
+def snapshot(base, token=None):
+    return json.loads(http(base, "/api/cluster/live", token=token)[1])
+
+
+def test_live_roles_counters_activity_and_worker_ranking(svc):
+    keys, tokens = roster(alice="planner", lead="admin", bob="prover", gpu="verifier")
+    tokens[keys["alice"]]["roles"] = ["verifier", "planner"]
+    svc.create_task(**task("done"))
+    svc.claim_node("doneRoot", "bob:draft", model_id="gpt-5.4", harness="codex")
+    svc.save_checkpoint("doneRoot", "bob:draft", "by trivial", release=True, input_tokens=4)
+    svc.claim_next_node("kim", model_id="gpt-5.4", harness="cursor")
+    assert not svc.verify_draft("doneRoot", "kim", "by fail")["ok"]
+    assert svc.submit_proof("doneRoot", "kim", "by trivial", input_tokens=10, output_tokens=8)["ok"]
+    svc.create_task(**task("open"))
+    svc.claim_node("openRoot", "old:window", harness="codex", model_id="gpt-5.4")
+    with svc.db.transaction() as conn:
+        conn.execute("UPDATE member_presence SET last_seen_at=0 WHERE member_key='old'")
+        conn.execute("UPDATE contribution_sessions SET active_seconds=60")
+        conn.execute("UPDATE verifications SET duration_ms=125")
+        touch_presence(conn, "offline", role="planner", now=0)
+    svc.verifier = RemoteVerifier(svc.db, "mock")
+    for name, own in [("shared", False), ("personal", True), ("stale", False)]:
+        svc.verifier.record_heartbeat(name, member_id="gpu", backend="mock", max_concurrency=3,
+                                      active_jobs=1, capabilities={"only_own": own})
+    with svc.db.transaction() as conn:
+        conn.execute("UPDATE verifier_workers SET jobs_completed=2,jobs_failed=1,total_compile_ms=240 WHERE worker_id='shared'")
+        conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0,jobs_completed=99 WHERE worker_id='stale'")
+    with team_server(svc, tokens) as base:
+        http(base, "/api/tasks", task("planned"), keys["alice"])
+        success(base, keys["lead"], "get_leaderboard")
+        success(base, keys["bob"], "list_open_nodes", task_id="planned")
+        data = snapshot(base, keys["gpu"])
+    online = data["online"]
+    assert online["window_seconds"] == 300 and online["total_nodes"] == 7
+    assert online["planners"]["count"] == 2
+    assert [(p["member"], p["roles"]) for p in online["planners"]["members"]] == [
+        ("alice", ["planner", "verifier"]), ("lead", ["admin"])]
+    assert online["provers"]["count"] == 3 and online["provers"]["active_leased_nodes"] == 1
+    members = {p["member"]: p for p in online["provers"]["members"]}
+    assert members["old"]["leased_nodes"] == 1 and members["bob"]["model_id"] == "gpt-5.4"
+    assert members["bob"]["harness"] == "codex" and members["bob"]["last_action"] == "list_open_nodes"
+    v = online["verifiers"]
+    assert (v["online_workers"], v["total_workers"], v["busy_slots"], v["total_slots"]) == (2, 3, 2, 6)
+    runtime = data["runtime"]
+    assert runtime["server_time"] >= runtime["host_started_at"] and runtime["uptime_seconds"] >= 0
+    assert (runtime["total_active_minutes"], runtime["total_compile_seconds"]) == (3, 0.25)
+    assert (runtime["verify_runs_passed"], runtime["verify_runs_total"], runtime["verify_pass_rate_pct"]) == (1, 2, 50)
+    assert data["tokens"] == dict(self_reported_total=22, self_reported_input=14, self_reported_output=8)
+    assert data["outcomes"] == dict(tasks_total=3, tasks_active=2, tasks_merged=1, tasks_preflight_passed=0,
+                                    tasks_failed=0, verified_leaves=1, verified_lines=1, accepted_decompositions=0,
+                                    assisted_handoffs=1, useful_replan_triggers=0, open_nodes=1,
+                                    leased_nodes=1, needs_replan_nodes=0)
+    board = data["leaderboards"]
+    assert all(m["online"] for m in board["members"])
+    assert [w["worker_id"] for w in board["verifiers"]] == ["shared", "personal", "stale"]
+    assert board["verifiers"][0]["avg_compile_ms"] == 80 and board["verifiers"][1]["only_own"]
+    assert board["models"][0]["model_id"] == "gpt-5.4"
+    assert {h["harness"] for h in board["harnesses"]} == {"codex", "cursor"}
+    recent = data["recent_activity"]
+    assert [r["ok"] for r in recent["recent_verifications"]] == [True, False]
+    assert [(c["outcome"], c["member_key"]) for c in recent["recent_completions"]] == [("VERIFIED", "kim")]
+    tasks = {t["task_id"]: t for t in data["tasks_summary"]}
+    assert tasks["planned"]["owner_planner"] == "alice" and tasks["done"]["verified_leaves"] == 1
+
+
+def test_alerts_and_expiry_reconciliation(svc):
+    svc.create_task(**task("parent", count=3))
+    svc.claim_node("parent0", "expiring")
+    svc.claim_node("parent1", "expired")
+    for member, family in [("p", "gpt"), ("q", "claude")]:
+        svc.claim_node("parent2", member, model_family=family)
+        svc.report_failure("parent2", member, "STATEMENT_FALSE", "counterexample")
+    svc.verifier = RemoteVerifier(svc.db, "mock")
+    with svc.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id='parent0'", (time.time()+150,))
+        conn.execute("UPDATE nodes SET lease_expires_at=0 WHERE node_id='parent1'")
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+                        VALUES('waiting','L1','mock','private job source',0)""")
+    data = svc.get_cluster_live(public=True)
+    alerts = {a["code"]: a for a in data["alerts"]}
+    assert {k: v["severity"] for k, v in alerts.items()} == dict(NEEDS_REPLAN="warn", VERIFIER_BACKLOG="bad",
+                                                               EXPIRING_LEASES="info")
+    assert "parent0" in alerts["EXPIRING_LEASES"]["message"] and "parent1" not in str(alerts)
+    assert data["outcomes"]["open_nodes"] == data["outcomes"]["needs_replan_nodes"] == 1
+    assert data["online"]["provers"]["active_leased_nodes"] == 1
+    svc.verifier.record_heartbeat("online", backend="mock")
+    assert "VERIFIER_BACKLOG" not in str(svc.get_cluster_live()["alerts"])
+
+
+def test_public_projection_and_private_routes(svc, monkeypatch):
+    keys, tokens = roster(peer="prover", v="verifier", admin="admin")
+    svc.create_task(**{**task("done"), "frozen_statement": "True /\\ True"})
+    svc.claim_node("doneRoot", "peer")
+    svc.submit_proof("doneRoot", "peer", "by exact And.intro trivial trivial")
+    svc.create_task(**task("pending", owner_planner=keys["admin"]))
+    svc.claim_node("pendingRoot", "peer")
+    svc.set_node_guidance("pendingRoot", "private planner advice")
+    svc.save_checkpoint("pendingRoot", "peer", "private partial proof", note="private checkpoint")
+    svc.report_failure("pendingRoot", "peer", "LOCAL_STUCK", "private strategy", lean_error_digest="private failure")
+    with svc.db.transaction() as conn:
+        conn.execute("UPDATE verifications SET lean_error_digest='private diagnostic',verifiable_fact='private fact'")
+    with team_server(svc, tokens) as base, pytest.raises(HTTPError) as denied:
+        snapshot(base)
+    assert denied.value.code == 401
+    monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
+    with team_server(svc, tokens) as base:
+        for credential in (None, "pm_" + secrets.token_urlsafe()):
+            public = snapshot(base, credential)
+            assert public["leaderboards"]["members"] and public["outcomes"]["verified_leaves"] == 1
+            encoded = json.dumps(public)
+            for forbidden in ("statement", "merged_source", "planner_guidance", "draft_checkpoint", "negative_cache",
+                              "lean_error_digest", "verifiable_fact", "lease_epoch", "lease_expires_at", "Bearer ",
+                              "private ", "True /", "And.intro", *keys.values()):
+                assert forbidden not in encoded
+        for key in keys.values():
+            assert snapshot(base, key)["recent_activity"]["recent_verifications"][0]["lean_error_digest"] == "private diagnostic"
+        for path, payload in [("/api/tasks", None), ("/api/tasks/done/merged", None), ("/mcp", rpc("tools/list"))]:
+            with pytest.raises(HTTPError) as denied:
+                http(base, path, payload)
+            assert denied.value.code == 401
+
+
+def test_routes_and_cli(svc, tmp_path, capsys):
+    keys, tokens = roster(ops="admin")
+    svc.verifier = RemoteVerifier(svc.db, "mock")
+    with team_server(svc, tokens) as base:
+        for path in ("/", "/live", "/status"):
+            code, body = http(base, path)
+            page = body.decode()
+            assert code == 200 and "innerHTML" not in page
+            for label in ("验证吞吐", "在线节点总览", "任务工作台", "快速拉人加入", "管理员发令牌参考命令",
+                          "验证节点池", "本任务成员贡献", "全黑板成员贡献榜", "集群调度队列", "element('td', value)"):
+                assert label in page
+        for source in (["--db", str(tmp_path / "live.db")], ["--url", base, "--token", keys["ops"]]):
+            assert cli.main(["live", *source, "--json"]) == 0
+            data = json.loads(capsys.readouterr().out)
+            assert data["online"]["verifiers"]["verifier_mode"] == "remote"
+            assert data["runtime"]["verify_pass_rate_pct"] == 0
+            assert cli.main(["live", *source]) == 0 and "ProofMesh Live" in capsys.readouterr().out
+
+
+def test_presence_migration_and_idempotent_refresh(tmp_path):
+    path = tmp_path / "previous.db"
+    before, _, after = SCHEMA.partition("CREATE TABLE IF NOT EXISTS member_presence")
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript(before + after.split(");", 1)[1])
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='member_presence'").fetchone()
+    with closing(ProofMeshDB(path)) as db, db.transaction() as conn:
+        touch_presence(conn, "member", role="prover", harness="codex", model_id="m", now=1)
+    with closing(ProofMeshDB(path)) as db, db.transaction() as conn:
+        touch_presence(conn, "member", role="prover", model_id="unknown", action="renew_lease", now=2)
+        [row] = conn.execute("SELECT * FROM member_presence").fetchall()
+        assert (row["last_seen_at"], row["harness"], row["model_id"], row["last_action"]) == (2, "codex", "m", "renew_lease")
+
+
+def test_prover_activity_and_recent_limits(svc):
+    svc.create_task(**task("tree"))
+    svc.claim_next_node("ada:window", model_id="gpt-5.4", harness="codex")
+
+    def last_action():
+        [member] = svc.get_cluster_live()["online"]["provers"]["members"]
+        assert member["member"] == "ada" and member["model_id"] == "gpt-5.4" and member["harness"] == "codex"
+        return member["last_action"]
+
+    assert last_action() == "claim_next_node"
+    svc.renew_lease("treeRoot", "ada:window")
+    assert last_action() == "renew_lease"
+    for _ in range(13):
+        svc.verify_draft("treeRoot", "ada:window", "by trivial")
+    assert last_action() == "verify_draft"
+    svc.save_checkpoint("treeRoot", "ada:window", "by trivial")
+    assert last_action() == "save_checkpoint"
+    svc.report_failure("treeRoot", "ada:window", "LOCAL_STUCK", "try splitting")
+    assert last_action() == "report_failure"
+    # An unnamed single bearer token attributes activity to the canonical prover identity.
+    shared = "pm_" + secrets.token_urlsafe()
+    with team_server(svc, token=shared) as base:
+        success(base, shared, "claim_node", node_id="treeRoot", agent_id="ada:next")
+        assert last_action() == "claim_node"
+        success(base, shared, "submit_refinement", node_id="treeRoot", agent_id="ada:next",
+                child_specs=[{"node_id": n, "statement": "True"} for n in ("left", "right")],
+                glue_proof="by exact left")
+    assert last_action() == "submit_refinement"
+    for node in ("left", "right"):
+        svc.claim_node(node, "ada")
+        svc.submit_proof(node, "ada", "by trivial")
+    assert last_action() == "submit_proof"
+    assert not svc.claim_next_node("ada")["dispatched"]
+    data = svc.get_cluster_live(public=True)
+    assert data["outcomes"]["accepted_decompositions"] == 1
+    recent = data["recent_activity"]
+    assert len(recent["recent_verifications"]) == 12
+    assert [row["run_id"] for row in recent["recent_verifications"]] == list(range(16, 4, -1))
+    assert [row["outcome"] for row in recent["recent_completions"]] == ["VERIFIED", "VERIFIED", "DECOMPOSED"]
+
+
+def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
+    import os
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    cache = Path.home() / ".cache/ms-playwright"
+    binary = os.getenv("PROOFMESH_TEST_CHROMIUM") or next(cache.glob(
+        "chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell"), None)
+    if not (node and binary) or subprocess.run(
+            [node, "-e", "require.resolve('playwright')"], capture_output=True).returncode:
+        pytest.skip("optional browser check requires local Chromium, Node and Playwright")
+    keys, tokens = roster(ops="admin")
+    member = '<b id="browser-injection">peer</b>'
+    svc.create_task(**task("first"))
+    svc.claim_node("firstRoot", member)
+    svc.create_task(**task("second"))
+    monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
+    with team_server(svc, tokens) as base:
+        subprocess.run([node, str(Path(__file__).with_name("browser_observatory.cjs"))],
+                       input=json.dumps(dict(base=base, credential=keys["ops"], member=member, binary=str(binary))),
+                       text=True, check=True, timeout=60)

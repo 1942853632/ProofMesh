@@ -144,3 +144,9 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 入队事务把请求成员写入 `verification_jobs.preferred_member_id`。具名请求使用鉴权身份，匿名兼容模式的证明操作取 `agent_id` 的成员部分。若该成员有心跳有效且检查种类、后端和空槽均匹配的节点，入队时把 `affinity_until` 设为当前时间加上 `--affinity-grace`（默认 3 秒，亦可用 `PROOFMESH_AFFINITY_GRACE`）。其余作业立即允许共享节点领取。长轮询在宽限期到点时醒来。仅本人节点始终按成员过滤。认领、完成、过期与回收更新活动槽位，Worker 心跳同步本机负载。
 
 本地模式 Host 与 Worker 通过同一配置和目录发现逻辑选择 Lean、Goldbach 工程、Mathlib 缓存与 toolkit。发现只探测固定的工程标志、工具链文件和缓存路径。配置示例见[独立验证节点](ROLE_GUIDES.md#独立验证节点)。
+
+### Host 实时观测
+
+`GET /api/cluster/live` 先回收过期租约，再在同一 SQLite 读事务内汇总任务、贡献会话、核验记录与 Worker 心跳。`member_presence` 持久记录成员最近一次调用，默认在线窗口为 300 秒。有效租约的持有者也计入在线 Prover。总节点按成员去重后加上在线 Worker，同一成员贡献的独立 Worker 单独计数，离线 Worker 的槽位不计入容量。Host uptime 从当前进程启动计时，累计活跃分钟取各会话认领至最后活动的时间，核验耗时按运行记录求和，自报 Token 独立统计。
+
+`--public-dashboard`（或 `PROOFMESH_PUBLIC_DASHBOARD=1`）仅开放匿名观测快照。投影包括成员和 Worker 标识、模型、任务元数据和统计，排除命题、源码、草稿、失败详情与作业载荷。私有工作台和 MCP 要求有效凭据。命令行 `proofmesh live --db PATH --json` 使用相同的聚合逻辑，离线查询的 uptime 为零。

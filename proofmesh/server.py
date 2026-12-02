@@ -9,11 +9,12 @@ import re
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from .dashboard import PAGE
-from .db import ProofMeshDB
+from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
 from .local_config import add_local_options, load_verifier_config, resolve_local_paths
 from .rpc import dispatch, error
@@ -56,38 +57,55 @@ class Handler(BaseHTTPRequestHandler):
         if data:
             self.wfile.write(data)
 
-    def allowed(self):
+    def allowed(self, *, public_live=False):
         origin = self.headers.get("Origin")
         if origin and origin not in self.server.origins:
             self.reply(403, {"error": "origin denied"})
             return False
         self.role, self.roles, self.member_id = "planner", frozenset({"planner"}), None
-        if self.server.credentials:
+        self.public_view = False
+        if self.server.credentials or self.server.public_dashboard:
             supplied = self.headers.get("Authorization", "").encode()
             matched = None
             for secret, identity in self.server.credentials.items():
                 if hmac.compare_digest(supplied, ("Bearer " + secret).encode()):
                     matched = identity
             if matched is None:
+                if public_live and self.server.public_dashboard:
+                    self.public_view = True
+                    return True
                 self.reply(401, {"error": "bearer token required"})
                 return False
             self.role, self.roles, self.member_id = matched
         path = urlsplit(self.path).path
         if self.roles == {"verifier"} and not (
-                (self.command == "GET" and path in ("/api/health", "/api/verifiers")) or path.startswith("/api/verifiers/")):
+                (self.command == "GET" and path in ("/api/health", "/api/verifiers", "/api/cluster/live")) or path.startswith("/api/verifiers/")):
             self.reply(403, {"error": "verifier role restricted to worker endpoints"})
             return False
         return True
 
+    def planner_presence(self, action):
+        if self.member_id and self.role in ("planner", "admin"):
+            with self.server.service.db.transaction() as conn:
+                touch_presence(conn, self.member_id, role=self.role, roles=self.roles, action=action)
+
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path == "/" and not self.headers.get("Authorization"):
+        if path in ("/live", "/status") or (path == "/" and not self.headers.get("Authorization")):
             return self.reply(200, PAGE, html=True)
-        if not self.allowed():
+        if not self.allowed(public_live=path == "/api/cluster/live"):
             return
         service = self.server.service
         if path == "/":
             return self.reply(200, PAGE, html=True)
+        if path.startswith("/api/") and not self.public_view:
+            self.planner_presence("view_cluster" if path == "/api/cluster/live" else "view_blackboard")
+        if path == "/api/cluster/live":
+            snapshot = service.get_cluster_live(host_started_at=self.server.started_at, public=self.public_view)
+            if self.public_view and self.server.credential_pattern:
+                # A member can accidentally use a credential as a display name or tag.
+                snapshot = self.server.redact_public_metadata(snapshot)
+            return self.reply(200, snapshot)
         if path == "/api/verifiers":
             return self.reply(200, service.get_cluster_verifiers())
         if path == "/api/health":
@@ -150,7 +168,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, error(None, -32700, "Parse error"))
         service = self.server.service
         if path == "/mcp":
-            response = dispatch(service, data, member_id=self.member_id, role=self.role)
+            response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles)
             return self.reply(202 if response is None else 200, response)
         try:
             if worker_route:
@@ -170,7 +188,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     value = pool.claim_job(member_id=self.member_id, **data)
                 return self.reply(200, value)
-            with authenticated_as(self.role, self.member_id):
+            self.planner_presence(node_route[3] if node_route else "update_task_policy" if policy_route else "create_task")
+            with authenticated_as(self.role, self.member_id, self.roles):
                 if policy_route:
                     return self.reply(200, service.update_task_policy(policy_route[1], **data))
                 if node_route:
@@ -196,7 +215,10 @@ class Handler(BaseHTTPRequestHandler):
 class ProofMeshHTTPServer(ThreadingHTTPServer):
     daemon_threads = False
 
-    def __init__(self, address, service, token=None, tokens=None):
+    def __init__(self, address, service, token=None, tokens=None, public_dashboard=None):
+        self.started_at = time.time()
+        self.public_dashboard = (os.getenv("PROOFMESH_PUBLIC_DASHBOARD") == "1"
+                                 if public_dashboard is None else public_dashboard)
         self.credentials = {}
         if tokens is not None:
             if not isinstance(tokens, dict) or not tokens:
@@ -212,6 +234,10 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
                 self.credentials[secret] = (role, roles, member)
         if token:
             self.credentials[token] = ("planner", frozenset({"planner"}), None)
+        self.credential_pattern = None
+        if self.public_dashboard and self.credentials:
+            secrets = sorted(self.credentials, key=len, reverse=True)
+            self.credential_pattern = re.compile("|".join(map(re.escape, secrets)))
         super().__init__(address, Handler)
         self.service = service
         with service.db.transaction() as conn:
@@ -225,6 +251,15 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.stop_reconciler = threading.Event()
         self.worker = threading.Thread(target=self._reconcile, daemon=True, name="lease-reconciler")
         self.worker.start()
+
+    def redact_public_metadata(self, value):
+        if isinstance(value, str):
+            return self.credential_pattern.sub("[redacted]", value)
+        if isinstance(value, list):
+            return [self.redact_public_metadata(item) for item in value]
+        if isinstance(value, dict):
+            return {k: self.redact_public_metadata(v) for k, v in value.items()}
+        return value
 
     def _reconcile(self):
         interval = min(30, max(1, self.service.db.lease_ttl // 3))
@@ -257,6 +292,8 @@ def main(argv=None):
     parser.add_argument("--max-concurrent-checks", type=int, help="maximum concurrent compiler processes")
     parser.add_argument("--token", default=os.environ.get("PROOFMESH_TOKEN"))
     parser.add_argument("--tokens-file", default=os.getenv("PROOFMESH_TOKENS_FILE"))
+    parser.add_argument("--public-dashboard", action="store_true", default=os.getenv("PROOFMESH_PUBLIC_DASHBOARD") == "1",
+                        help="allow anonymous access to the sanitized live snapshot")
     parser.add_argument("--seed-demo", action="store_true")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
@@ -282,7 +319,7 @@ def main(argv=None):
                                 l2_image=args.l2_image or config.get("l2_image"), toolkit_dir=paths["toolkit_dir"],
                                 goldbach_repo=paths["goldbach_repo"], **timeouts)
         service = ProofMeshService(db, verifier)
-        with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens) as server:
+        with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard) as server:
             logging.info("ProofMesh listening on %s:%d (%s %s)", args.host, server.server_port,
                          verifier.mode, verifier.backend)
             # Remote workers must be able to claim the seed task's glue check.

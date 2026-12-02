@@ -142,6 +142,8 @@ def init_tokens(args):
             if roles and (role != "verifier" or role in roles):
                 raise ValueError("member names must be unique")
             roles.append(role)
+    if not members:
+        raise ValueError("at least one member is required")
     tokens = {}
     for member, roles in members.items():
         identity = {"member_id": member, "role": roles[0]}
@@ -166,7 +168,7 @@ def read_payload(args, resource=""):
     if args.url:
         if urlsplit(args.url).scheme not in {"http", "https"}:
             raise ValueError("expected an HTTP(S) server URL")
-        paths = {"verifiers": "/api/verifiers", "leaderboard": "/api/leaderboard", "dispatch-queue": "/api/dispatch/queue"}
+        paths = {"live": "/api/cluster/live", "verifiers": "/api/verifiers", "leaderboard": "/api/leaderboard", "dispatch-queue": "/api/dispatch/queue"}
         url = args.url.rstrip("/") + paths.get(resource, "/api/tasks")
         if task is not None:
             url += "/" + quote(task, safe="")
@@ -191,6 +193,8 @@ def read_payload(args, resource=""):
             verifier = Verifier(backends[0] if len(backends) == 1 else None)
             return ProofMeshService(db, verifier).get_dispatch_queue()
         service = ProofMeshService(db)
+        if resource == "live":
+            return service.get_cluster_live()
         if resource == "leaderboard":
             return service.get_leaderboard()
         if task is None:
@@ -277,6 +281,24 @@ def leaderboard(args):
         print(data["leaderboard_markdown"])
 
 
+def live(args):
+    data = read_payload(args, "live")
+    if args.json:
+        print_json(data)
+        return
+    online, runtime, outcomes = data["online"], data["runtime"], data["outcomes"]
+    pool = online["verifiers"]
+    print(f"ProofMesh Live ({pool['verifier_mode']}, {pool['backend']})  uptime {runtime['uptime_seconds']}s")
+    print(f"Online: {online['planners']['count']} planners, {online['provers']['count']} provers, "
+          f"{pool['online_workers']} verifiers ({pool['busy_slots']}/{pool['total_slots']} slots)")
+    print(f"Active: {runtime['total_active_minutes']} min  Compile: {runtime['total_compile_seconds']}s  "
+          f"Pass: {runtime['verify_pass_rate_pct']}% of {runtime['verify_runs_total']} runs")
+    print(f"Merged: {outcomes['tasks_merged']}/{outcomes['tasks_total']}  Verified leaves: {outcomes['verified_leaves']}")
+    print(f"Tokens [SELF-REPORTED]: {data['tokens']['self_reported_total']}")
+    for alert in data["alerts"]:
+        print(alert["code"], alert["message"])
+
+
 def dispatch_queue(args):
     data = read_payload(args, "dispatch-queue")
     if args.json:
@@ -338,7 +360,7 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=doctor)
     p = commands.add_parser("init-tokens", help="generate private member credentials")
-    p.add_argument("--planner", required=True)
+    p.add_argument("--planner")
     p.add_argument("--provers")
     p.add_argument("--admins")
     p.add_argument("--verifiers")
@@ -348,9 +370,9 @@ def main(argv=None):
     p.set_defaults(run=init_tokens)
     for command, handler in (("status", status), ("export-merged", export_merged),
                              ("credits", credits), ("leaderboard", leaderboard), ("verifiers", verifiers),
-                             ("dispatch-queue", dispatch_queue)):
+                             ("dispatch-queue", dispatch_queue), ("live", live)):
         p = commands.add_parser(command)
-        if command not in ("leaderboard", "dispatch-queue", "verifiers"):
+        if command not in ("leaderboard", "dispatch-queue", "verifiers", "live"):
             p.add_argument("task_id", nargs="?" if command == "status" else None)
         source = p.add_mutually_exclusive_group(required=True)
         source.add_argument("--db", type=Path)

@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS contribution_sessions (
 );
 CREATE INDEX IF NOT EXISTS contrib_task_member ON contribution_sessions(task_id, member_key);
 CREATE INDEX IF NOT EXISTS contrib_node_epoch ON contribution_sessions(node_id, lease_epoch);
+CREATE TABLE IF NOT EXISTS member_presence (
+    member_key TEXT PRIMARY KEY, role TEXT NOT NULL, roles TEXT NOT NULL DEFAULT '[]',
+    harness TEXT NOT NULL DEFAULT 'unknown', model_id TEXT NOT NULL DEFAULT 'unknown',
+    last_seen_at REAL NOT NULL, last_action TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS verifier_workers (
     worker_id TEXT PRIMARY KEY, member_id TEXT, backend TEXT NOT NULL,
     max_concurrency INTEGER NOT NULL DEFAULT 1, active_jobs INTEGER NOT NULL DEFAULT 0,
@@ -102,6 +107,18 @@ def sqlite_count(value):
     # SQLite coerces oversized decimal TEXT in INTEGER columns to lossy REAL.
     # Decimal bytes preserve exact counts beyond int64 and round-trip via int().
     return value if value < 2**63 else str(value).encode("ascii")
+
+
+def touch_presence(conn, member_key, *, role, roles=None, harness=None, model_id=None, action="", now=None):
+    if not member_key:
+        return
+    conn.execute("""INSERT INTO member_presence(member_key, role, roles, harness, model_id, last_seen_at, last_action)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(member_key) DO UPDATE SET
+        role=excluded.role, roles=excluded.roles, last_seen_at=excluded.last_seen_at, last_action=excluded.last_action,
+        harness=COALESCE(NULLIF(excluded.harness,'unknown'),member_presence.harness),
+        model_id=COALESCE(NULLIF(excluded.model_id,'unknown'),member_presence.model_id)""",
+        (member_key, role, json.dumps(sorted(set(roles or ()) | {role})), harness or "unknown", model_id or "unknown",
+         time.time() if now is None else now, action))
 
 
 def start_session(conn, node, epoch, agent_id, model_id, model_family, harness, harness_version, now):

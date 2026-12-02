@@ -8,6 +8,19 @@ ProofMesh 让不同时在线的 Codex CLI、Claude Code 和 Cursor 成员接力�
 
 一台机器即可兼任房主、Planner 和 Prover。Planner 使用同一 MCP 端点自主证明、拆分 1–8 个子引理、写指导意见、回收租约，以及取回合并证明和鸣谢。可把单人模式或相应团队角色的提示词直接交给 Codex。[五分钟角色指南](docs/ROLE_GUIDES.md)
 
+## Host 实时集群大屏
+
+打开 Host 的 `/live` 或 `/status` 查看在线 Planner、Prover、Verifier 和编译槽位、累计运行指标、成果榜及验证动态。点击任务卡片进入工作台，在「快速拉人加入」按角色生成接入命令。页面每 5 秒刷新，Host 运行时长每秒更新。
+
+房主可用 `proofmesh serve --db team.sqlite3 --tokens-file members.json --public-dashboard` 开放匿名大屏，或设置 `PROOFMESH_PUBLIC_DASHBOARD=1`。公开数据包含成员、任务名、贡献量与运行状态，证明内容和 MCP 仍需令牌。默认启用令牌的 Host 也要求大屏访客登录。
+
+```sh
+proofmesh live --url "$PROOFMESH_URL"         # 终端摘要，可从环境读取 PROOFMESH_TOKEN
+proofmesh live --db team.sqlite3 --json       # 离线快照
+```
+
+集成监控可读取 `GET /api/cluster/live`。URL 使用 Host 基址，MCP 客户端另加 `/mcp`。
+
 ## Codex CLI 快速接入
 
 从团队取得 MCP 地址 `PROOFMESH_URL`、成员令牌 `PROOFMESH_TOKEN` 和成员 ID；定向参与时再取得任务 ID。私有服务可任选一种连接方式。在启动 Codex 的 shell 中设置环境变量。

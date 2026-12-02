@@ -15,10 +15,10 @@ from contextvars import ContextVar
 from dataclasses import asdict
 
 from .attribution import canonical_member, infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
-from .db import FAILURE_CLASSES, ProofMeshDB, sqlite_count, start_session
+from .db import FAILURE_CLASSES, ProofMeshDB, sqlite_count, start_session, touch_presence
 from .guard import MAX_PROOF_BYTES, check_lean_source, normalize_sublemma_hygiene, visible_source
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
-from .verifier_pool import pool_status, verification_requester
+from .verifier_pool import pool_snapshot, pool_status, verification_requester
 from .verifier import Verifier
 
 IDENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}")
@@ -132,19 +132,33 @@ def dispatch_flag(value):
     return value
 
 
+def task_summaries(conn):
+    return [task_metadata(row) for row in conn.execute("""
+        WITH active AS (SELECT task_id,node_id,parent_node_id,status FROM nodes WHERE status != 'PRUNED'),
+        parents AS (SELECT DISTINCT parent_node_id FROM active WHERE parent_node_id IS NOT NULL)
+        SELECT t.task_id,t.module_name,t.status,t.backend,t.owner_planner,t.co_planners,t.priority,
+               t.tags,t.dispatch_enabled,COUNT(*) FILTER (WHERE n.status='OPEN') AS open_nodes,
+               COUNT(*) FILTER (WHERE n.status='NEEDS_REPLAN') AS needs_replan_nodes,
+               COUNT(*) FILTER (WHERE n.status='LEASED') AS leased_nodes,
+               COUNT(*) FILTER (WHERE n.status='VERIFIED' AND p.parent_node_id IS NULL) AS verified_leaves,
+               COUNT(n.node_id) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves
+        FROM tasks t LEFT JOIN active n USING(task_id) LEFT JOIN parents p ON p.parent_node_id=n.node_id
+        GROUP BY t.task_id ORDER BY t.task_id""")]
+
+
 def task_metadata(row):
     return {**row, "tags": json.loads(row["tags"]), "co_planners": json.loads(row["co_planners"]),
             "dispatch_enabled": bool(row["dispatch_enabled"])}
 
 
 # Local service and stdio callers are trusted. HTTP credentials are scoped to a single call.
-_identity = ContextVar("proofmesh_identity", default=("planner", None))
+_identity = ContextVar("proofmesh_identity", default=("planner", None, ()))
 _UNSET = object()
 
 
 @contextmanager
-def authenticated_as(role, member_id):
-    token = _identity.set((role, member_id))
+def authenticated_as(role, member_id, roles=None):
+    token = _identity.set((role, member_id, roles or (role,)))
     try:
         with verification_requester(member_id):
             yield
@@ -152,9 +166,15 @@ def authenticated_as(role, member_id):
         _identity.reset(token)
 
 
+def touch_prover(conn, agent_id, action, harness, model_id):
+    role, member, roles = _identity.get()
+    touch_presence(conn, member or canonical_member(agent_id), role=role if member else "prover",
+                   roles=roles if member else None, harness=harness, model_id=model_id, action=action)
+
+
 def assert_can_manage_task(conn, task_id, *, change_members=False):
     task = required(conn, "SELECT owner_planner,co_planners FROM tasks WHERE task_id=?", task_id)
-    role, member = _identity.get()
+    role, member, _ = _identity.get()
     if role == "admin" or (role == "planner" and member is None):
         return
     if role == "planner":
@@ -440,7 +460,7 @@ class ProofMeshService:
     def create_task(self, module_name, frozen_statement, imports=None, task_id=None, root_node_id=None,
                     child_specs=None, glue_proof=None, helpers="", allowed_imports=None, shared_prelude: str = "",
                     owner_planner=None, co_planners=None, priority=10, tags=None, dispatch_enabled=True):
-        role, member = _identity.get()
+        role, member, _ = _identity.get()
         if role not in ("planner", "admin"):
             raise PermissionError("planner role required")
         if role == "planner" and member is not None:
@@ -653,18 +673,112 @@ class ProofMeshService:
             return self.verifier.pool_status()
         return pool_status(self.db, "local", self.verifier.backend)
 
+    def get_cluster_live(self, *, host_started_at=None, online_window_seconds=300, public=False):
+        self.db.reclaim_expired_leases()
+        with self.db.transaction(write=False) as conn:
+            now = time.time()
+            started = now if host_started_at is None else host_started_at
+            # The persisted Host configuration also describes the pool for offline CLI readers.
+            host = conn.execute("SELECT mode,backend,worker_stale_seconds FROM verifier_host").fetchone()
+            if host is None:
+                host = (getattr(self.verifier, "mode", "local"), self.verifier.backend,
+                        getattr(self.verifier, "worker_stale_seconds", 90))
+            pool = pool_snapshot(conn, *host, now)
+            report = _build_contribution_report(conn)
+            summary_keys = ("task_id", "module_name", "status", "owner_planner", "priority", "tags",
+                            "dispatch_enabled", "open_nodes", "leased_nodes", "verified_leaves", "total_leaves",
+                            "needs_replan_nodes")
+            tasks = [{key: task[key] for key in summary_keys} for task in task_summaries(conn)]
+            merged = conn.execute("SELECT COUNT(merged_source) FROM tasks").fetchone()[0]
+            runs, passed, duration = conn.execute("""SELECT count(*),coalesce(sum(ok),0),
+                coalesce(sum(duration_ms),0) FROM verifications""").fetchone()
+            active = conn.execute("SELECT coalesce(sum(active_seconds),0) FROM contribution_sessions").fetchone()[0]
+            presence = [dict(row) for row in conn.execute("""SELECT * FROM member_presence
+                WHERE last_seen_at >= ? ORDER BY member_key""", (now - online_window_seconds,))]
+            leases = list(conn.execute("""SELECT n.node_id,n.claimed_by,n.harness,n.model_id,
+                n.lease_expires_at,coalesce(p.last_seen_at,s.last_activity_at) AS last_seen_at,
+                coalesce(p.last_action,'claim_node') AS last_action FROM nodes n LEFT JOIN contribution_sessions s
+                ON s.node_id=n.node_id AND s.lease_epoch=n.lease_epoch AND s.outcome='ACTIVE'
+                LEFT JOIN member_presence p ON p.member_key=s.member_key
+                WHERE n.status='LEASED' AND n.lease_expires_at>? ORDER BY n.node_id""", (now,)))
+            # Only these columns cross the public boundary. Worker capabilities and job payloads stay private.
+            diagnostic_columns = "" if public else ",v.lean_error_digest,v.verifiable_fact"
+            recent_runs = [{**r, "ok": bool(r["ok"])} for r in conn.execute(f"""SELECT v.run_id,n.task_id,
+                v.node_id,v.tier,v.backend,v.ok,v.duration_ms,v.peak_rss_mb{diagnostic_columns}
+                FROM verifications v JOIN nodes n USING(node_id) ORDER BY run_id DESC LIMIT 12""")]
+            completions = [{**r, "reported_total_tokens": int(r["reported_total_tokens"])} for r in conn.execute("""
+                SELECT task_id,node_id,member_key,model_id,harness,outcome,ended_at,reported_total_tokens
+                FROM contribution_sessions WHERE outcome IN ('VERIFIED','DECOMPOSED')
+                ORDER BY ended_at DESC,session_id DESC LIMIT 10""")]
+
+        planners, provers = [], {}
+        for row in presence:
+            roles = json.loads(row["roles"])
+            identity = dict(member=row["member_key"], last_seen_at=row["last_seen_at"], last_action=row["last_action"])
+            if "planner" in roles or "admin" in roles:
+                planners.append(dict(**identity, roles=roles))
+            if "prover" in roles:
+                provers[row["member_key"]] = dict(**identity, model_id=row["model_id"], harness=row["harness"],
+                                                 leased_nodes=0)
+        for lease in leases:
+            member = canonical_member(lease["claimed_by"])
+            prover = provers.setdefault(member, dict(member=member, harness=lease["harness"], model_id=lease["model_id"],
+                                                      last_seen_at=lease["last_seen_at"], last_action=lease["last_action"],
+                                                      leased_nodes=0))
+            prover["leased_nodes"] += 1
+        online_members = {p["member"] for p in planners} | provers.keys()
+        workers = []
+        for w in pool["workers"]:
+            attempts = w["jobs_completed"] + w["jobs_failed"]
+            worker = {key: w[key] for key in ("worker_id", "member_id", "status", "backend", "active_jobs",
+                                               "max_concurrency", "jobs_completed", "jobs_failed")}
+            workers.append(dict(**worker, only_own=bool(w["capabilities"].get("only_own")),
+                                avg_compile_ms=round(w["total_compile_ms"] / attempts, 1) if attempts else 0,
+                                total_compile_seconds=w["total_compile_ms"] / 1000))
+        workers.sort(key=lambda w: (w["status"] != "ONLINE", -w["jobs_completed"], w["worker_id"]))
+        online_workers = [w for w in workers if w["status"] == "ONLINE"]
+        verifiers = dict(online_workers=len(online_workers), total_workers=len(workers),
+                         busy_slots=sum(w["active_jobs"] for w in online_workers),
+                         total_slots=sum(w["max_concurrency"] for w in online_workers),
+                         verifier_mode=pool["verifier_mode"], backend=pool["backend"], jobs=pool["jobs"])
+        totals = report.pop("totals")
+        for member in report["members"]:
+            member["online"] = member["member"] in online_members
+        outcomes = {k: totals[k] for k in ("verified_leaves", "accepted_decompositions", "verified_lines",
+                                            "assisted_handoffs", "useful_replan_triggers")}
+        statuses = Counter(t["status"] for t in tasks)
+        outcomes.update(tasks_total=len(tasks), tasks_active=statuses["ACTIVE"], tasks_merged=merged,
+                        tasks_preflight_passed=statuses["PREFLIGHT_PASSED"],
+                        tasks_failed=sum(n for s, n in statuses.items() if s.endswith("FAILED")))
+        for key in ("open_nodes", "leased_nodes", "needs_replan_nodes"):
+            outcomes[key] = sum(t[key] for t in tasks)
+        alerts = []
+        if outcomes["needs_replan_nodes"]:
+            alerts.append(dict(severity="warn", code="NEEDS_REPLAN",
+                               message=f'请 Planner 复查 {outcomes["needs_replan_nodes"]} 个 NEEDS_REPLAN 节点'))
+        if pool["verifier_mode"] == "remote" and pool["jobs"]["QUEUED"] and not online_workers:
+            alerts.append(dict(severity="bad", code="VERIFIER_BACKLOG",
+                               message=f'{pool["jobs"]["QUEUED"]} 个验证作业等待中，请启动 Verifier Worker'))
+        expiring = [r["node_id"] for r in leases if r["lease_expires_at"] <= now + 180]
+        if expiring:
+            alerts.append(dict(severity="info", code="EXPIRING_LEASES", message="请及时续租或交接：" + "、".join(expiring)))
+        return dict(runtime=dict(server_time=now, host_started_at=started, uptime_seconds=max(0, int(now - started)),
+                                 total_active_minutes=round(active / 60, 2), total_compile_seconds=duration / 1000,
+                                 verify_runs_total=runs, verify_runs_passed=passed,
+                                 verify_pass_rate_pct=round(100 * passed / runs, 1) if runs else 0.0),
+                    online=dict(window_seconds=online_window_seconds, total_nodes=len(online_members) + len(online_workers),
+                                planners=dict(count=len(planners), members=planners),
+                                provers=dict(count=len(provers), members=[provers[m] for m in sorted(provers)],
+                                             active_leased_nodes=len(leases)), verifiers=verifiers),
+                    tokens=dict(self_reported_total=totals["self_reported_tokens"],
+                                self_reported_input=sum(m["self_reported_input_tokens"] for m in report["members"]),
+                                self_reported_output=sum(m["self_reported_output_tokens"] for m in report["members"])),
+                    outcomes=outcomes, alerts=alerts, tasks_summary=tasks, leaderboards=dict(**report, verifiers=workers),
+                    recent_activity=dict(recent_verifications=recent_runs, recent_completions=completions))
+
     def list_tasks(self):
         with self.db.transaction(write=False) as conn:
-            return [task_metadata(row) for row in conn.execute("""
-                WITH active AS (SELECT task_id,node_id,parent_node_id,status FROM nodes WHERE status != 'PRUNED'),
-                parents AS (SELECT DISTINCT parent_node_id FROM active WHERE parent_node_id IS NOT NULL)
-                SELECT t.task_id,t.module_name,t.status,t.backend,t.owner_planner,t.co_planners,t.priority,
-                       t.tags,t.dispatch_enabled,COUNT(*) FILTER (WHERE n.status='OPEN') AS open_nodes,
-                       COUNT(*) FILTER (WHERE n.status='LEASED') AS leased_nodes,
-                       COUNT(*) FILTER (WHERE n.status='VERIFIED' AND p.parent_node_id IS NULL) AS verified_leaves,
-                       COUNT(n.node_id) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves
-                FROM tasks t LEFT JOIN active n USING(task_id) LEFT JOIN parents p ON p.parent_node_id=n.node_id
-                GROUP BY t.task_id ORDER BY t.task_id""")]
+            return task_summaries(conn)
 
     def get_task_overview(self, task_id):
         with self.db.transaction(write=False) as conn:
@@ -770,6 +884,7 @@ class ProofMeshService:
                                       available_minutes, max_verify_attempts, token_budget)
         self.db.reclaim_expired_leases()
         with self.db.transaction() as conn:
+            touch_prover(conn, agent_id, "claim_node", options["harness"], options["model_id"])
             return self._lease_node(conn, node_id, **options)
 
     @staticmethod
@@ -883,6 +998,7 @@ class ProofMeshService:
         tags = set(unique_list(required_tags, "required_tags", normalized_tag, 16))
         self.db.reclaim_expired_leases()
         with self.db.transaction() as conn:
+            touch_prover(conn, agent_id, "claim_next_node", options["harness"], options["model_id"])
             _, queue = self._dispatch_candidates(conn, family, tags, 1, preferred_task_id, included, excluded)
             if not queue:
                 return {"dispatched": False, "node_id": None, "reason": "no claimable open nodes"}
@@ -907,6 +1023,7 @@ class ProofMeshService:
     def renew_lease(self, node_id, agent_id):
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
+            touch_prover(conn, agent_id, 'renew_lease', node["harness"], node["model_id"])
             now = time.time()
             until = lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"])
             conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?", (until, node_id))
@@ -969,6 +1086,8 @@ class ProofMeshService:
     def _verify(self, node_id, agent_id, body, *, helpers="", draft=False, specs=None, tokens=(0, 0, 0)):
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
+            action = "verify_draft" if draft else "submit_proof" if specs is None else "submit_refinement"
+            touch_prover(conn, agent_id, action, node["harness"], node["model_id"])
             children = [] if specs is None else child_nodes(
                 specs, node["imports"], node["module_name"], node["allowed_imports"], min_children=2, max_children=4)
             if children:
@@ -1057,6 +1176,7 @@ class ProofMeshService:
                           helpers=string(helpers, "helpers", MAX_PROOF_BYTES, empty=True))
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
+            touch_prover(conn, agent_id, 'save_checkpoint', node["harness"], node["model_id"])
             for key in ("note", "partial_code", "helpers"):
                 checkpoint[key] = clean_peer_text(checkpoint[key])
             now = time.time()
@@ -1083,6 +1203,7 @@ class ProofMeshService:
         fingerprint = (clean_peer_text(strategy_fingerprint).strip() or approach.casefold())[:96]
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
+            touch_prover(conn, agent_id, 'report_failure', node["harness"], node["model_id"])
             family = node["model_family"] if model_family == "unknown" else string(model_family, "model_family")
             if node["model_family"] not in ("unknown", family):
                 raise ValueError("model family differs from claim")
