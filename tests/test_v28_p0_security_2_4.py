@@ -154,7 +154,7 @@ def test_dashboard_templates():
     prompt = PAGE.split("const lines = [", 1)[1].split("el('agent-prompt').textContent", 1)[0]
     assert all(cmd not in prompt for cmd in ("codex mcp add", "claude mcp add-json", "pip install"))
     assert all(word not in PAGE for word in ("innerHTML", "outerHTML", "insertAdjacentHTML", "localStorage", "sessionStorage"))
-    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.9.0" in PAGE
+    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.10.0" in PAGE
 
 
 def test_cli_startup_requires_sandbox(tmp_path, monkeypatch):

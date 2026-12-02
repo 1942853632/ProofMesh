@@ -571,7 +571,7 @@ function buildInvite() {
       commands.push('workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"');
     }
     if (client === 'cursor' || verifier)
-      commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.9.0');
+      commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.10.0');
     if (participant && client === 'codex')
       commands.push('codex mcp add proofmesh --url ' + shellQuote(mcp) + ' --bearer-token-env-var PROOFMESH_TOKEN');
     if (participant && client === 'claude-code') {

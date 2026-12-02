@@ -14,7 +14,7 @@ async function check() {
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base + '/live');
     await page.locator('#live-clock').waitFor();
-    assert.equal(await page.locator('#host-version').textContent(), 'v2.9.0');
+    assert.equal(await page.locator('#host-version').textContent(), 'v2.10.0');
     assert(await page.locator('#update-banner').isHidden());
     const worker = page.locator('#live-workers tr').filter({hasText:'browser-worker'});
     await worker.getByText('2.6.0 · 可升级', {exact:true}).waitFor();
@@ -60,24 +60,24 @@ async function check() {
     await visitor.locator('#live-notes').getByText('共 1 条公告', {exact:true}).waitFor();
     assert.equal(await visitor.getByText(content, {exact:true}).count(), 0);
     // Switch fields during the delay to exercise the second focus check before reload.
-    let hostVersion = '2.10.0';
+    let hostVersion = '2.11.0';
     await visitor.route('**/api/cluster/live', async route => {
       const response = await route.fetch();
       const body = await response.json();
       body.runtime.version = hostVersion;
       await route.fulfill({response, json:body});
     });
-    await visitor.locator('#update-banner').getByText(/v2.10.0/).waitFor();
+    await visitor.locator('#update-banner').getByText(/v2.11.0/).waitFor();
     await visitor.locator('#token').fill('draft');
     await visitor.waitForTimeout(1700);
     assert.equal(await visitor.locator('#token').inputValue(), 'draft');
     await Promise.all([visitor.waitForEvent('load'), visitor.getByRole('button', {name:'立即刷新'}).click()]);
-    await visitor.locator('#host-version').getByText('v2.10.0', {exact:true}).waitFor();
-    assert(await visitor.locator('#update-banner').isHidden());
-    hostVersion = '2.11.0';
-    await visitor.locator('#update-banner').getByText(/v2.11.0/).waitFor();
-    await visitor.waitForEvent('load');
     await visitor.locator('#host-version').getByText('v2.11.0', {exact:true}).waitFor();
+    assert(await visitor.locator('#update-banner').isHidden());
+    hostVersion = '2.12.0';
+    await visitor.locator('#update-banner').getByText(/v2.12.0/).waitFor();
+    await visitor.waitForEvent('load');
+    await visitor.locator('#host-version').getByText('v2.12.0', {exact:true}).waitFor();
     assert(await visitor.locator('#update-banner').isHidden());
     await visitor.close();
     const dashboard = await (await page.request.get(base + '/live')).text();
@@ -116,7 +116,7 @@ async function check() {
       assert(setup.includes('/tmp/proofmesh-sandbox'));
       if (client === 'claude-code') assert(setup.includes('--disallowedTools') && setup.includes('mcp__proofmesh__*'));
       if (client === 'codex') assert(setup.includes('--sandbox read-only') && setup.includes('--disable shell_tool'));
-      if (client === 'cursor') assert(setup.includes('ProofMesh.git@v2.9.0'));
+      if (client === 'cursor') assert(setup.includes('ProofMesh.git@v2.10.0'));
       assert(promptText.includes('task_ids=["second"]'));
       assert(promptText.includes('https://github.com/zhu-chen/ProofMesh'));
       assert(promptText.includes('UNTRUSTED_PEER_DATA'));
