@@ -200,9 +200,47 @@ def test_l1_docker_grace_temp_home_oom_and_bwrap_die_with_parent(tmp_path, monke
     assert inner_timeout == 90 and inner_timeout < kwargs["timeout"] == 100
 
     bwrap = build_l1_bwrap_command(tmp_path / "proof.lean", lean_bin=None, project_dir=None,
-                                   memory="6g", pids_limit=32, timeout=85, use_systemd_scope=False)
+                                   memory="6g", pids_limit=32, timeout=85, kill_after=5, use_systemd_scope=False)
     assert "--die-with-parent" in bwrap
     assert "--kill-after=5" in bwrap and bwrap[bwrap.index("--kill-after=5") + 1] == "85"
+
+
+@pytest.mark.parametrize("l1_timeout", [1, 2, 3, 5, 10, 11, 15, 30, 100, 180])
+def test_l1_sandbox_timeout_invariant_for_small_and_large_budgets(tmp_path, monkeypatch, l1_timeout):
+    """Inner timeout + kill-after must always finish strictly before outer subprocess timeout."""
+    calls = []
+
+    def fake_run(cmd, *, output, **kwargs):
+        calls.append((cmd, kwargs))
+        return 0, None
+
+    monkeypatch.setattr(
+        shutil, "which",
+        lambda name, *a, **kw: "/usr/bin/" + name if name in ("docker", "bwrap", "timeout") else None,
+    )
+    monkeypatch.setattr("proofmesh.verifier.run_compiler", fake_run)
+
+    verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="docker", l1_image="pinned:l1",
+                        l1_timeout=l1_timeout)
+    verifier.verify("theorem goal : True := by trivial", "theorem goal : True", allow_sorry=True)
+    cmd, kwargs = calls[-1]
+    kill_flag = next(arg for arg in cmd if arg.startswith("--kill-after="))
+    kill_after = int(kill_flag.split("=", 1)[1])
+    inner_timeout = int(cmd[cmd.index(kill_flag) + 1])
+    outer_timeout = kwargs["timeout"]
+    assert inner_timeout >= 1 and kill_after >= 1
+    assert inner_timeout + kill_after < outer_timeout
+    if l1_timeout >= 3:
+        assert outer_timeout == l1_timeout
+    if l1_timeout >= 11:
+        assert outer_timeout - (inner_timeout + kill_after) >= 3
+
+    # Verify bwrap command obeys the exact same inner + kill_after < outer invariant when forced on Linux.
+    bwrap_cmd = build_l1_bwrap_command(tmp_path / "proof.lean", lean_bin=None, project_dir=None,
+                                       memory="6g", pids_limit=32, timeout=inner_timeout,
+                                       kill_after=kill_after, use_systemd_scope=False)
+    assert f"--kill-after={kill_after}" in bwrap_cmd
+    assert bwrap_cmd[bwrap_cmd.index(f"--kill-after={kill_after}") + 1] == str(inner_timeout)
 
 
 def test_verifier_config_accepts_l1_sandbox_fields(tmp_path):

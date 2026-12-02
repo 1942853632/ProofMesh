@@ -52,7 +52,26 @@ def prepare_source(source, signature, allow_sorry, target_module, allowed_import
     return source, guard, errors
 
 
-def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_limit):
+def _sandbox_timeouts(total_timeout, *, max_kill_after=5, max_grace=15):
+    """Split total_timeout into (inner, kill_after, outer) with inner + kill_after < outer."""
+    if total_timeout >= max_kill_after + 6:
+        kill_after = max_kill_after
+        grace = max(kill_after + 3, min(max_grace, total_timeout // 10))
+        inner = total_timeout - grace
+        outer = total_timeout
+    elif total_timeout >= 3:
+        kill_after = min(max_kill_after, max(1, total_timeout // 4))
+        teardown = max(1, min(3, (total_timeout - kill_after) // 3))
+        inner = max(1, total_timeout - kill_after - teardown)
+        outer = max(total_timeout, inner + kill_after + 1)
+    else:
+        inner = 1
+        kill_after = 1
+        outer = inner + kill_after + 1
+    return inner, kill_after, outer
+
+
+def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_limit, kill_after=5):
     return [
         "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
         "--pids-limit", str(pids_limit), "--cpus", str(cpus), "--memory", memory, "--memory-swap", memory,
@@ -60,7 +79,7 @@ def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_l
         "--user", "1000:1000", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=128m",
         "--env", "LAKE_ARTIFACT_CACHE=true", "--env", "LAKE_RESTORE_ARTIFACTS=true",
         "--mount", f"type=bind,src={Path(source_path).resolve()},dst=/proof.lean,readonly",
-        image, "timeout", "--kill-after=5", str(timeout), "lake", "env", "lean", "--threads=2",
+        image, "timeout", f"--kill-after={kill_after}", str(timeout), "lake", "env", "lean", "--threads=2",
         *LEAN_OPTIONS, "/proof.lean",
     ]
 
@@ -79,7 +98,8 @@ def _probe(command, systemd=False):
         return False
 
 
-def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_limit, timeout=None, use_systemd_scope=True):
+def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_limit,
+                           timeout=None, kill_after=5, use_systemd_scope=True):
     env = build_lean_env(lean_bin, temp_home="/tmp")
     command = []
     systemd = shutil.which("systemd-run", path=env["PATH"])
@@ -102,7 +122,7 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
     inner = [lake, "env", "lean", *LEAN_OPTIONS, "/tmp/proof.lean"]
     if timeout is not None:
         timeout_bin = shutil.which("timeout", path=env["PATH"]) or "timeout"
-        inner = [timeout_bin, "--kill-after=5", str(timeout), *inner]
+        inner = [timeout_bin, f"--kill-after={kill_after}", str(timeout), *inner]
     return [*command, *inner]
 
 
@@ -319,6 +339,7 @@ class Verifier(VerificationChecks):
                 source += f"\n#print axioms {audit_target}\n"
             path.write_text(source, encoding="utf-8")
             use_local_wait4 = not l2
+            outer_timeout = self.l2_timeout if l2 else self.l1_timeout
             if l2:
                 # The container runs as an unprivileged user.
                 path.chmod(0o644)
@@ -326,20 +347,20 @@ class Verifier(VerificationChecks):
                 cmd = build_l2_command(path, self.l2_image, timeout=self.l2_timeout - grace)
             elif self.active_sandbox == "docker":
                 path.chmod(0o644)
-                grace = min(15, max(1, self.l1_timeout // 10))
-                cmd = build_l1_docker_command(path, self.l1_image, timeout=max(1, self.l1_timeout - grace),
-                                              memory=self.l1_memory_limit, cpus=self.l1_cpus,
-                                              pids_limit=self.l1_pids_limit)
+                inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(self.l1_timeout)
+                cmd = build_l1_docker_command(path, self.l1_image, timeout=inner_timeout,
+                                              kill_after=kill_after, memory=self.l1_memory_limit,
+                                              cpus=self.l1_cpus, pids_limit=self.l1_pids_limit)
                 use_local_wait4 = False
             elif self.active_sandbox == "bwrap":
-                grace = min(15, max(1, self.l1_timeout // 10))
+                inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(self.l1_timeout)
                 cmd = build_l1_bwrap_command(path, lean_bin=self.lean_bin, project_dir=self.project_dir,
                                              memory=self.l1_memory_limit, pids_limit=self.l1_pids_limit,
-                                             timeout=max(1, self.l1_timeout - grace))
+                                             timeout=inner_timeout, kill_after=kill_after)
             else:
                 cmd = ["lake", "env", "lean", *LEAN_OPTIONS, str(path)]
             code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
-                                      timeout=self.l2_timeout if l2 else self.l1_timeout, local=use_local_wait4,
+                                      timeout=outer_timeout, local=use_local_wait4,
                                       lean_bin=self.lean_bin, temp_home=home_dir)
             output.seek(0)
             diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
