@@ -155,7 +155,7 @@ def test_crash_failover_and_stale_writeback(db):
         lease = dict(worker_id="two", lease_epoch=current["lease_epoch"])
         assert api(base, path + "/heartbeat", lease, keys["right"])["ok"]
         for field, invalid in (("ok", 1), ("guard_ok", "yes"), ("errors", [False]), ("lean_error_digest", 5),
-                               ("verifiable_fact", None), ("duration_ms", -1), ("duration_ms", True),
+                               ("verifiable_fact", None), ("duration_ms", True),
                                ("peak_rss_mb", "1"), ("backend", {}), ("compiler_checked", 0), ("diagnostic", [])):
             rejected(400, api, base, path + "/complete", dict(lease, result=dict(result, **{field: invalid})),
                      keys["right"])

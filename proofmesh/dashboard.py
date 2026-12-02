@@ -328,7 +328,7 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
     item.append(element('strong', p.target_node_id + ' · ' + p.proposer_member + ' [' + p.proposer_tier + ']'),
       element('p', '保留：' + (p.keep_children.join('、') || '无') + ' · 新增：' +
         (p.child_specs.map(c => c.node_id).join('、') || '无')), element('pre', p.rationale));
-    if (canManage) {
+    if (canManage && (health.role === 'admin' || health.member_id === null || health.allow_agent_approve_replan)) {
       const path = base + '/proposals/' + encodeURIComponent(p.proposal_id) + '/review';
       item.append(plannerButton('采纳重拆', path, () => ({decision:'approve'})),
         plannerButton('拒绝', path, () => ({decision:'reject'})));

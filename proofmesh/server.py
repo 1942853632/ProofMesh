@@ -33,6 +33,27 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(30)
 
+    def handle_one_request(self):
+        self.request_slot = None
+        try:
+            super().handle_one_request()
+        finally:
+            if self.request_slot is not None:
+                self.request_slot.release()
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        worker = self.command == "POST" and urlsplit(self.path).path.startswith("/api/verifiers/")
+        if worker and self.server.worker_reserve:
+            return True
+        if not self.server.client_connections.acquire(blocking=False):
+            self.close_connection = True
+            self.reply(503, {"error": "connection limit reached"})
+            return False
+        self.request_slot = self.server.client_connections
+        return True
+
     def _client_ip(self):
         peer = self.client_address[0]
         hops = self.server.trust_proxy_hops
@@ -92,7 +113,8 @@ class Handler(BaseHTTPRequestHandler):
             return True
         self.trusted_verifier = True  # Local host mode without credentials.
         matched = None
-        if self.server.credentials or self.server.public_dashboard or self.server.has_dynamic_tokens():
+        if (self.server.credentials or self.server.public_dashboard or self.server.has_dynamic_tokens()
+                or self.server.has_any_invites()):
             self.trusted_verifier = False
             supplied = self.headers.get("Authorization", "").encode()
             for secret, identity in self.server.credentials.items():
@@ -127,12 +149,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path in ("/live", "/status") or (path == "/" and not self.headers.get("Authorization")):
+        shell = path in ("/", "/live", "/status")
+        if shell and not self.headers.get("Authorization") and (
+                self.server.public_dashboard or not self.server.has_any_invites()):
             return self.reply(200, PAGE, html=True)
         if not self.allowed(public_live=path in ("/api/cluster/live", "/api/models/tiers")):
             return
         service = self.server.service
-        if path == "/":
+        if shell:
             return self.reply(200, PAGE, html=True)
         if path.startswith("/api/") and not self.public_view:
             self.planner_presence("view_cluster" if path == "/api/cluster/live" else "view_blackboard")
@@ -141,9 +165,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/admin/tokens":
             return self.reply(200, service.list_member_tokens(static_identities=self.server.credentials.values()))
         if path == "/api/cluster/live":
-            if self.public_view and self.server.public_live_cache_seconds:
+            public = self.public_view or self.roles <= VERIFIER_ROLES
+            if public and self.server.public_live_cache_seconds:
                 return self.reply(200, self.server.cached_public_live())
-            snapshot = service.get_cluster_live(host_started_at=self.server.started_at, public=self.public_view)
+            snapshot = service.get_cluster_live(host_started_at=self.server.started_at, public=public)
             # Previously stored display names, tags or notes may contain a current credential.
             return self.reply(200, self.server.redact_public_metadata(snapshot))
         if path == "/api/verifiers":
@@ -154,6 +179,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "l1_sandbox": getattr(service.verifier, "active_sandbox", "remote"),
                                     "unsafe_host_l1": getattr(service.verifier, "unsafe_host_l1", False),
                                     "verifier_mode": getattr(service.verifier, "mode", "local"),
+                                    **({"allow_agent_approve_replan": True} if self.server.allow_agent_approve_replan else {}),
                                     "role": self.role, "roles": sorted(self.roles), "member_id": self.member_id})
         if path == "/api/leaderboard":
             return self.reply(200, service.get_leaderboard())
@@ -213,13 +239,16 @@ class Handler(BaseHTTPRequestHandler):
         node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release|routing)", path)
         policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
         proposals = re.fullmatch(r"/api/tasks/([^/]+)/proposals", path)
-        review = re.fullmatch(r"/api/tasks/([^/]+)/proposals/([^/]+)/review", path)
+        review = re.fullmatch(r"/api/tasks/([^/]+)/(?:replan-)?proposals/([^/]+)/review", path)
         notes_route = re.fullmatch(r"/api/tasks/([^/]+)/notes", path)
         job_route = re.fullmatch(r"/api/verifiers/jobs/([^/]+)/(heartbeat|complete)", path)
         worker_route = path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim") or job_route
         if (path not in ("/mcp", "/api/tasks") and not
                 (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or create_invite or revoke)):
             return self.reply(404, {"error": "not found"})
+        if (review and not self.server.allow_agent_approve_replan and self.role != "admin"
+                and (self.role, self.member_id) != ("planner", None)):
+            return self.reply(403, {"error": "replan review requires an admin or the host planner"})
         if worker_route:
             if not self.trusted_verifier and self.roles.isdisjoint(VERIFIER_ROLES):
                 return self.reply(403, {"error": "verifier role required"})
@@ -349,7 +378,9 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         if type(trust_proxy_hops) is not int or trust_proxy_hops < 0:
             raise ValueError("trust_proxy_hops must be a nonnegative integer")
         self.trust_proxy_hops = trust_proxy_hops
-        self.connections = threading.BoundedSemaphore(max_connections)
+        self.worker_reserve = 4 if getattr(service.verifier, "mode", "local") == "remote" else 0
+        self.connections = threading.BoundedSemaphore(max_connections + self.worker_reserve)
+        self.client_connections = threading.BoundedSemaphore(max_connections)
         self.allow_agent_approve_replan = allow_agent_approve_replan
         if public_live_cache_seconds is None:
             public_live_cache_seconds = os.getenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", "0")
@@ -384,6 +415,10 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.invite_counts = Counter()
         super().__init__(address, Handler)
         self.service = service
+        if self.credentials or self.public_dashboard:
+            self.service.static_members = self.reserved_members
+        else:
+            self.service.static_members = None
         self.service.host_credential_pattern = self.credential_pattern
         with service.db.transaction() as conn:
             conn.execute("""INSERT OR REPLACE INTO verifier_host(singleton,mode,backend,worker_stale_seconds)
@@ -410,6 +445,10 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         # Once a token has been issued, revoking the last one must not reopen anonymous access.
         with self.service.db.transaction(write=False) as conn:
             return conn.execute("SELECT 1 FROM member_tokens LIMIT 1").fetchone() is not None
+
+    def has_any_invites(self):
+        with self.service.db.transaction(write=False) as conn:
+            return conn.execute("SELECT 1 FROM invite_codes LIMIT 1").fetchone() is not None
 
     def allow_invite_attempt(self, ip):
         with self.invite_lock:
@@ -487,7 +526,7 @@ def main(argv=None):
     try:
         if args.host not in ("127.0.0.1", "::1", "localhost") and not (args.token or tokens):
             with db.transaction(write=False) as conn:
-                if not conn.execute("SELECT 1 FROM member_tokens LIMIT 1").fetchone():
+                if not conn.execute("SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
                     parser.error("refusing to bind non-loopback host without authentication")
         config = (load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
                   if args.verifier_mode == "local" or args.config else {})

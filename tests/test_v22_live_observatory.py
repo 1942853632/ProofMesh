@@ -146,7 +146,8 @@ def test_public_projection_and_private_routes(svc, monkeypatch):
                               "lean_error_digest", "verifiable_fact", "lease_epoch", "lease_expires_at", "Bearer ",
                               "private ", "True /", "And.intro", *keys.values()):
                 assert forbidden not in encoded
-        for key in keys.values():
+        assert "lean_error_digest" not in snapshot(base, keys["v"])["recent_activity"]["recent_verifications"][0]
+        for key in (keys["peer"], keys["admin"]):
             assert snapshot(base, key)["recent_activity"]["recent_verifications"][0]["lean_error_digest"] == "private diagnostic"
         for path, payload in [("/api/tasks", None), ("/api/tasks/done/merged", None), ("/mcp", rpc("tools/list"))]:
             with pytest.raises(HTTPError) as denied:

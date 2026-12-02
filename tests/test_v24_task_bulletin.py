@@ -87,7 +87,8 @@ def test_mcp_bulletin_crosses_siblings_and_paginates(service, monkeypatch):
             assert claim["task_bulletin"] == [broadcast] and claim["untrusted_notes_count"] == 21
             assert claim["peer_data_policy"] == PEER_POLICY
             assert "UNTRUSTED_PEER_DATA" in PEER_POLICY
-        assert success(base, keys["alice"], "get_task_overview", task_id="tree")["recent_notes"] == notes[-20:]
+        overview = success(base, keys["alice"], "get_task_overview", task_id="tree")
+        assert unpack_notes(dict(overview, notes=overview["recent_notes"])) == notes[-20:]
         assert service.get_cluster_live()["recent_activity"]["recent_notes"] == [foreign, *notes[:-20:-1]]
 
 

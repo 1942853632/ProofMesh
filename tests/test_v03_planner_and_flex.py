@@ -80,7 +80,7 @@ def test_one_host_plans_and_proves_in_parallel(service, mode):
         assert manage("verify_draft", node_id="first", agent_id="alice", proof_body="by trivial")["ok"]
         manage("save_checkpoint", node_id="second", agent_id=owners[1], partial_code="by trivial")
         manage("force_release_node", node_id="second", reason="window closed")
-        work[1] = ("second", "replacement", planner)
+        work[1] = ("second", "alice:replacement", planner)
         assert peer_value(claim(work[1])["draft_checkpoint"]["partial_code"]) == "by trivial"
 
         manage("replan_node", node_id="branch", child_specs=children("oldLeaf"), glue_proof="by exact oldLeaf")

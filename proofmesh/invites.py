@@ -167,7 +167,10 @@ class InviteService:
             if row["role"] not in {"prover", "planner"} or json.loads(row["roles"]) != [row["role"]]:
                 raise PermissionError("invite role is no longer available")
             if member_id.lower() in {m.lower() for m in reserved_members} or conn.execute(
-                    "SELECT 1 FROM member_tokens WHERE lower(member_id)=lower(?) LIMIT 1", (member_id,)).fetchone():
+                    """SELECT 1 FROM member_tokens WHERE member_id=? COLLATE NOCASE
+                       UNION ALL SELECT 1 FROM tasks WHERE owner_planner=? COLLATE NOCASE
+                       UNION ALL SELECT 1 FROM tasks, json_each(tasks.co_planners) AS co
+                                 WHERE co.value=? COLLATE NOCASE LIMIT 1""", (member_id, member_id, member_id)).fetchone():
                 raise FileExistsError("member_id is already registered")
             conn.execute("UPDATE invite_codes SET uses_count=uses_count+1 WHERE invite_id=? AND uses_count<max_uses",
                          (row["invite_id"],))
