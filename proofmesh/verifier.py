@@ -79,27 +79,81 @@ def _probe(command, systemd=False):
         return False
 
 
-def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_limit, use_systemd_scope=True):
-    env = build_lean_env(lean_bin, temp_home="/tmp")
-    command = []
-    systemd = shutil.which("systemd-run", path=env["PATH"])
-    if use_systemd_scope and systemd and _probe((systemd, "--user", "--quiet", "--scope", "-p", "MemoryMax=512M", "true"), True):
-        command += [systemd, "--user", "--quiet", "--scope", "-p", f"MemoryMax={memory.upper()}",
-                    "-p", "MemorySwapMax=0", "-p", f"TasksMax={pids_limit}"]
-    command += ["bwrap", "--unshare-all", "--clearenv", "--ro-bind", "/", "/", "--dev", "/dev",
-                "--proc", "/proc", "--tmpfs", "/tmp"]
-    # A test or operator project may itself live under the private tmpfs mount.
-    for directory in (project_dir, lean_bin):
-        if directory and Path("/tmp") in Path(directory).resolve().parents:
-            path = str(Path(directory).resolve())
+_BWRAP_RUNTIME = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc/ld.so.cache",
+                  "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/alternatives", "/etc/localtime")
+
+
+def _bwrap_rootfs(executable="bwrap"):
+    command = [executable, "--unshare-all", "--clearenv", "--tmpfs", "/", "--dev", "/dev",
+               "--proc", "/proc", "--tmpfs", "/tmp"]
+    for path in _BWRAP_RUNTIME:
+        if Path(path).exists():
             command += ["--ro-bind", path, path]
+    return command
+
+
+# systemd may accept resource properties for a controller that isn't delegated.
+# Check the kernel's limits inside the actual scope before starting any payload.
+_SCOPE_EXEC = """
+import os
+import sys
+from pathlib import Path
+
+memory, pids, cpus = map(int, sys.argv[1:4])
+try:
+    path = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::"))
+    group = Path("/sys/fs/cgroup") / path.lstrip("/")
+    quota, period = map(int, (group / "cpu.max").read_text().split())
+    bounded = (0 < quota <= cpus * period
+               and int((group / "memory.max").read_text()) <= memory
+               and int((group / "memory.swap.max").read_text()) == 0
+               and int((group / "pids.max").read_text()) <= pids)
+except (OSError, ValueError, StopIteration):
+    bounded = False
+if not bounded:
+    sys.exit("L1 bwrap scope has missing or ineffective resource limits")
+os.execvp(sys.argv[4], sys.argv[4:])
+"""
+
+
+def _scope_command(memory, cpus, pids_limit):
+    unit = 1024 ** 3 if memory[-1].lower() == "g" else 1024 ** 2
+    return ("systemd-run", "--user", "--quiet", "--scope", "-p", f"MemoryMax={memory.upper()}",
+            "-p", "MemorySwapMax=0", "-p", f"TasksMax={pids_limit}", "-p", f"CPUQuota={cpus * 100}%",
+            sys.executable, "-I", "-S", "-c", _SCOPE_EXEC, str(int(memory[:-1]) * unit), str(pids_limit), str(cpus))
+
+
+def _bwrap_mount(path):
+    home = Path.home().resolve()
+    private_dirs = (home / ".config", home / ".ssh", home / ".elan/toolchains")
+    if home.is_relative_to(path) or any(directory.resolve().is_relative_to(path) for directory in private_dirs):
+        raise ValueError(f"refusing broad or private L1 sandbox mount: {path}")
+    return ["--ro-bind", str(path), str(path)]
+
+
+def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_limit, cpus=2,
+                           use_systemd_scope=True):
+    env = build_lean_env(lean_bin, temp_home="/tmp")
+    command = list(_scope_command(memory, cpus, pids_limit)) if use_systemd_scope else []
+    command += _bwrap_rootfs()
+    lake = find_lake_in_dir(lean_bin) or shutil.which("lake", path=env["PATH"])
+    if lake:
+        # Invoke the physical binary so linked elan toolchains need no parent or sibling mounts.
+        lake = Path(lake).resolve()
+        if not any(lake.is_relative_to(path) for path in _BWRAP_RUNTIME):
+            prefix = lake.parent.parent
+            if lake.parent.name == "bin" and (prefix / "lib/lean").is_dir():
+                command += _bwrap_mount(prefix)
+            else:
+                command += _bwrap_mount(lake)
+            env = build_lean_env(lake.parent, temp_home="/tmp")
+    if project_dir:
+        command += _bwrap_mount(Path(project_dir).resolve())
     command += ["--ro-bind", str(Path(source_path).resolve()), "/tmp/proof.lean"]
     for name, value in env.items():
         command += ["--setenv", name, value]
-    if project_dir:
-        command += ["--chdir", str(Path(project_dir).resolve())]
-    lake = find_lake_in_dir(lean_bin) or "lake"
-    return [*command, lake, "env", "lean", *LEAN_OPTIONS, "/tmp/proof.lean"]
+    command += ["--remount-ro", "/", "--chdir", str(Path(project_dir).resolve()) if project_dir else "/tmp"]
+    return [*command, str(lake or "lake"), "env", "lean", *LEAN_OPTIONS, "/tmp/proof.lean"]
 
 
 def build_l2_command(source_path, image, timeout=900):
@@ -193,7 +247,7 @@ class Verifier(VerificationChecks):
     def __init__(self, backend=None, project_dir=None, l2_image=None, max_concurrency=None,
                  l1_timeout=None, l2_timeout=None, lean_bin=None, goldbach_repo=None, toolkit_dir=None, *,
                  l1_sandbox=None, l1_image=None, l1_memory_limit=None, l1_pids_limit=64, l1_cpus=2,
-                 unsafe_host_l1=False, require_l1_sandbox=False):
+                 unsafe_host_l1=False, require_l1_sandbox=False, allow_unsafe_host_env=True):
         self.l1_timeout = configured_timeout(l1_timeout, "l1_timeout", 180)
         self.l2_timeout = configured_timeout(l2_timeout, "l2_timeout", 930)
         if max_concurrency is None:
@@ -220,8 +274,10 @@ class Verifier(VerificationChecks):
             raise ValueError("l1_memory_limit must be a positive size such as 8g or 512m")
         self.l1_pids_limit = configured_timeout(l1_pids_limit, "l1_pids_limit", 64)
         self.l1_cpus = configured_timeout(l1_cpus, "l1_cpus", 2)
-        self.unsafe_host_l1 = unsafe_host_l1 or os.getenv("PROOFMESH_UNSAFE_HOST_L1") == "1"
+        self.unsafe_host_l1 = unsafe_host_l1 or (allow_unsafe_host_env
+                                                 and os.getenv("PROOFMESH_UNSAFE_HOST_L1") == "1")
         self.require_l1_sandbox = require_l1_sandbox
+        self.use_systemd_scope = True
         self.active_sandbox = self.resolve_l1_sandbox() if self.backend == "lean" else "none"
         if self.unsafe_host_l1:
             logging.warning("UNSAFE HOST L1 enabled: Lean may execute directly on the verifier host")
@@ -235,17 +291,18 @@ class Verifier(VerificationChecks):
             if not (self.l1_image and docker):
                 raise ValueError("L1 Docker requires an L1 image and the docker executable")
             return mode
-        if mode == "bwrap":
-            if not bwrap:
-                raise ValueError("L1 bwrap requires Linux and the bwrap executable")
-            return mode
-        if mode == "auto":
-            if self.l1_image and docker:
-                return "docker"
-            if bwrap and _probe((bwrap, "--unshare-all", "--clearenv", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "/bin/true")):
-                return "bwrap"
-        elif mode != "none":
+        if mode not in ("bwrap", "auto", "none"):
             raise ValueError("unknown L1 sandbox mode")
+        if mode == "auto" and self.l1_image and docker:
+            return "docker"
+        if mode in ("bwrap", "auto") and bwrap and _probe((*_bwrap_rootfs(bwrap), "--chdir", "/", "/bin/true")):
+            scope = _scope_command(self.l1_memory_limit, self.l1_cpus, self.l1_pids_limit)
+            self.use_systemd_scope = _probe((*scope, "/bin/true"), systemd=True)
+            if not self.use_systemd_scope and not self.unsafe_host_l1:
+                raise ValueError("L1 bwrap requires systemd-run --user --scope with memory, PID and CPU limits")
+            return "bwrap"
+        if mode == "bwrap":
+            raise ValueError("L1 bwrap requires Linux and a working bwrap executable")
         if (self.require_l1_sandbox or mode == "none") and not self.unsafe_host_l1:
             raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
         return "none"
@@ -319,7 +376,8 @@ class Verifier(VerificationChecks):
                                               pids_limit=self.l1_pids_limit)
             elif self.active_sandbox == "bwrap":
                 cmd = build_l1_bwrap_command(path, lean_bin=self.lean_bin, project_dir=self.project_dir,
-                                             memory=self.l1_memory_limit, pids_limit=self.l1_pids_limit)
+                                             memory=self.l1_memory_limit, pids_limit=self.l1_pids_limit,
+                                             cpus=self.l1_cpus, use_systemd_scope=self.use_systemd_scope)
             else:
                 cmd = ["lake", "env", "lean", *LEAN_OPTIONS, str(path)]
             code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,

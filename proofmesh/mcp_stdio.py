@@ -7,9 +7,10 @@ import os
 import sys
 import time
 from urllib.error import URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener
 
 from .db import ProofMeshDB
+from .import_gap import NoRedirect
 from .rpc import dispatch, error
 from .service import ProofMeshService
 from .verifier import Verifier
@@ -24,7 +25,7 @@ def remote(url, token, message):
     if token:
         headers["Authorization"] = "Bearer " + token
     req = Request(url, data=json.dumps(message).encode(), headers=headers)
-    with urlopen(req, timeout=1100) as response:
+    with build_opener(NoRedirect()).open(req, timeout=1100) as response:
         meta = {"version": response.headers.get("X-ProofMesh-Version"),
                 "tools_hash": response.headers.get("X-ProofMesh-Tools-Hash")}
         return (None if response.status == 202 else json.load(response)), meta
