@@ -104,6 +104,9 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None):
     params = message.get("params", {})
     if not isinstance(params, dict):
         return error(rpc_id, -32602, "Expected object params")
+    if method in ("initialize", "ping", "tools/list") and member_id:
+        with service.db.transaction() as conn:
+            touch_presence(conn, member_id, role=role, roles=roles, action=method)
     if method == "initialize":
         version = params.get("protocolVersion")
         result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],

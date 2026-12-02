@@ -18,9 +18,11 @@ CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", 
                "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval", "only_own"}
 
 
-def load_verifier_config(config_path=None):
+def load_verifier_config(config_path=None, *, auto_discover=True):
     path = config_path if config_path is not None else os.getenv("PROOFMESH_VERIFIER_CONFIG")
     if path is None:
+        if not auto_discover:
+            return {}
         path = next((p for p in DEFAULT_CONFIG_PATHS if p.is_file()), None)
         if path is None:
             return {}
@@ -75,7 +77,13 @@ def is_lean_project(path):
 def find_lake_in_dir(directory):
     if directory is None:
         return None
-    return shutil.which("lake", path=str(directory))
+    directory = Path(directory)
+    names = ("lake.exe", "lake.cmd", "lake.bat", "lake") if sys.platform == "win32" else ("lake",)
+    for name in names:
+        candidate = directory / name
+        if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
+            return str(candidate)
+    return None
 
 
 def _project_rank(project):

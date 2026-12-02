@@ -303,7 +303,8 @@ def main(argv=None):
         parser.error("expected token map")
     db = ProofMeshDB(args.db, args.lease_ttl)
     try:
-        config = load_verifier_config(args.config) if args.verifier_mode == "local" or args.config else {}
+        config = (load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
+                  if args.verifier_mode == "local" or args.config else {})
         timeouts = {key: getattr(args, key) if getattr(args, key) is not None else config.get(key)
                     for key in ("l1_timeout", "l2_timeout")}
         if args.verifier_mode == "remote":

@@ -33,7 +33,7 @@ def print_json(value):
 
 
 def doctor(args):
-    config = load_verifier_config(args.config)
+    config = load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
     paths = resolve_local_paths(args, config)
     sources = paths["sources"]
     checks = {}
@@ -341,6 +341,8 @@ def smoke_test(args):
 
 
 def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "verifier-worker":
         return worker.main(argv[1:])

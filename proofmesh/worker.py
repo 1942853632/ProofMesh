@@ -179,7 +179,7 @@ def main(argv=None):
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)
     try:
-        config = load_verifier_config(args.config)
+        config = load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
         paths = resolve_local_paths(args, config)
         keys = ("backend", "worker_id", "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait",
                 "heartbeat_interval", "only_own", "l2_image")
