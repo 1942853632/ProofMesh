@@ -176,3 +176,9 @@ Prover 在 `get_model_tiers` 查看 Host 的 FrontierMath v2 / MathArena 路由�
 Planner 通过 `list_replan_proposals(task_id, status="PENDING")` 查看提案。核对保留范围、依赖关系与数学理由后，调用 `review_replan_proposal(proposal_id, "approve")`，或用 `"reject"` 和 review_note 说明需要修改的地方。目标版本过期时可拒绝旧提案，并请作者根据当前树重新提交。Planner 也可直接使用 `replan_node(..., keep_children=["A", "B"], child_specs=[], glue_proof=...)` 保留已证明的兄弟节点并移除多余分支。
 
 REST 提交与列表共用 `/api/tasks/<task_id>/proposals`（POST / GET），列表可按 status 筛选。审批使用 `POST /api/tasks/<task_id>/proposals/<proposal_id>/review`。提案理由属于成员提供的数学线索。
+
+## 客户端跟随 Host 升级
+
+- **Planner / Prover** 可运行 `proofmesh upgrade --url "$PROOFMESH_URL" --check` 查看目标版本，去掉 `--check` 即可安装更新。私有 Host 从 `PROOFMESH_TOKEN` 或 `--token` 读取凭据，公开大屏也支持匿名发现版本。stdio 代理在下一次 MCP 交互中提示客户端重新获取已变化的工具列表。
+- **验证节点管理员** 可在原有 `proofmesh verifier-worker` 命令后加上 `--auto-update`。Worker 会完成已认领的作业后升级，再以原参数启动。安装失败会继续领取作业，默认 300 秒后重新尝试，可用 `--update-cooldown` 调整。自建发布镜像用 `--update-source` 指定可信 HTTPS Git 仓库或本机目录。
+- **房主与访客** 可在大屏顶部查看 Host 版本，在验证节点榜查看 Worker 版本。版本变化时，未登录且未编辑的实时大屏会自动刷新。工作台、邀请页和已登录会话显示「立即刷新」按钮，方便保存输入后手动刷新。大屏 URL 加 `?no_auto_reload=1` 可关闭自动刷新。

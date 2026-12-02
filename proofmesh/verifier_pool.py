@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
 
+from . import __version__
+from .updater import is_newer_version
 from .db import ProofMeshDB
 from .verifier import VerificationChecks, VerifyResult, configured_timeout, prepare_source
 
@@ -71,6 +73,7 @@ def pool_snapshot(conn, mode, backend, worker_stale_seconds, now):
         worker["capabilities"] = json.loads(worker["capabilities"])
         worker["capabilities"].setdefault("only_own", False)
         online = now - worker["last_heartbeat_at"] <= worker_stale_seconds
+        worker["update_available"] = is_newer_version(worker["worker_version"], __version__)
         worker["status"] = "ONLINE" if online else "STALE"
     return dict(verifier_mode=mode, backend=backend, jobs=jobs, workers=workers,
                 online_workers=sum(w["status"] == "ONLINE" for w in workers))
@@ -164,7 +167,12 @@ class RemoteVerifier(VerificationChecks):
                     self.db.reclaim_expired_verification_jobs()
 
     def record_heartbeat(self, worker_id, *, member_id=None, backend, max_concurrency=1, active_jobs=0,
-                         capabilities=None):
+                         capabilities=None, worker_version="unknown"):
+        if not isinstance(worker_version, str) or len(worker_version.encode()) > 40:
+            raise ValueError("worker_version must be a string of at most 40 bytes")
+        worker_version = worker_version.strip() or "unknown"
+        if not worker_version.isprintable():
+            raise ValueError("invalid worker_version")
         worker_identity(worker_id, backend)
         if (type(max_concurrency) is not int or type(active_jobs) is not int
                 or not 1 <= max_concurrency < 2**63 or not 0 <= active_jobs <= max_concurrency
@@ -173,14 +181,15 @@ class RemoteVerifier(VerificationChecks):
         with self.db.transaction() as conn:
             now = time.time()
             updated = conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,max_concurrency,
-                active_jobs,capabilities,last_heartbeat_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(worker_id)
+                active_jobs,capabilities,last_heartbeat_at,worker_version) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(worker_id)
                 DO UPDATE SET backend=excluded.backend,max_concurrency=excluded.max_concurrency,
-                active_jobs=excluded.active_jobs,capabilities=excluded.capabilities,
+                active_jobs=excluded.active_jobs,capabilities=excluded.capabilities,worker_version=excluded.worker_version,
                 last_heartbeat_at=excluded.last_heartbeat_at WHERE member_id IS excluded.member_id""",
-                (worker_id, member_id, backend, max_concurrency, active_jobs, json.dumps(capabilities or {}), now))
+                (worker_id, member_id, backend, max_concurrency, active_jobs, json.dumps(capabilities or {}), now, worker_version))
             if not updated.rowcount:
                 raise ValueError("worker_id registered to another member")
-        return dict(ok=True, worker_id=worker_id, server_time=now)
+        return dict(ok=True, worker_id=worker_id, server_time=now, host_version=__version__,
+                    update_available=is_newer_version(worker_version, __version__), target_tag=f"v{__version__}")
 
     def claim_job(self, worker_id, *, member_id=None, backend, kinds=("L1", "AXIOMS"), wait_seconds=0, only_own=False):
         worker_identity(worker_id, backend)

@@ -41,8 +41,10 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 @media(max-width:800px){.pair{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:540px){main{padding:12px}.kpis{grid-template-columns:1fr}section{padding:14px}nav{gap:0}nav a{padding:9px 6px}}
 </style></head><body><main>
+<section id="update-banner" role="status" hidden><span id="update-message"></span>
+  <button type="button" id="reload-page">立即刷新</button></section>
 <header>
-  <div class="row"><h1>ProofMesh</h1><span class="badge" id="host-clock">等待连接</span><span class="badge" id="host-mode"></span></div>
+  <div class="row"><h1>ProofMesh</h1><span class="badge" id="host-clock">等待连接</span><span class="badge" id="host-mode"></span><span class="badge" id="host-version"></span></div>
   <form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button><span id="identity"></span></form>
 </header>
 <nav aria-label="Host 控制台"><a href="#live">实时集群大屏</a><a href="#workbench">任务工作台</a><a href="#invite">快速拉人加入</a></nav>
@@ -436,8 +438,25 @@ function feed(id, rows) {
   }));
   if (!rows.length) el(id).textContent = '暂无记录';
 }
+let seenVersion = '', reloadTimer;
+function safeToReload() {
+  return tab === 'live' && !token && !document.activeElement?.matches('input,textarea,select') &&
+    !new URLSearchParams(location.search).getAll('no_auto_reload').includes('1');
+}
+function showHostVersion(version) {
+  if (!version) return;
+  el('host-version').textContent = 'v' + version;
+  if (seenVersion && seenVersion !== version) {
+    el('update-message').textContent = 'Host 已更新至 v' + version + '，刷新页面即可使用新版本。';
+    el('update-banner').hidden = false;
+    clearTimeout(reloadTimer);
+    if (safeToReload()) reloadTimer = setTimeout(() => { if (safeToReload()) window.location.reload(); }, 1500);
+  }
+  seenVersion = version;
+}
 function renderLive(data) {
   const {online, outcomes:o, runtime:r, tokens:t, leaderboards:b, recent_activity:a} = data;
+  showHostVersion(r.version);
   const v = online.verifiers;
   clockBase = performance.now() - 1000 * Math.max(0, r.server_time - r.host_started_at);
   drawClock();
@@ -491,8 +510,9 @@ function renderLive(data) {
     b.members.map(m => [m.online ? '● 在线' : '○ 离线',m.member,m.total_score,m.share_pct+'%',m.verified_leaves,
       m.accepted_decompositions,m.assisted_handoffs,m.active_minutes,m.verify_calls,m.self_reported_tokens]));
   el('live-formula').textContent = b.scoring_formula;
-  drawTable('live-workers', ['状态','节点 ID','成员','后端','模式','忙 / 总槽位','完成 / 失败','平均 ms'],
-    b.verifiers.map(w => [w.status,w.worker_id,w.member_id || '—',w.backend,w.only_own ? '仅本人' : '共享',
+  drawTable('live-workers', ['状态','节点 ID','成员','后端','版本','模式','忙 / 总槽位','完成 / 失败','平均 ms'],
+    b.verifiers.map(w => [w.status,w.worker_id,w.member_id || '—',w.backend,
+      (w.worker_version || 'unknown') + (w.update_available ? ' · 可升级' : ''),w.only_own ? '仅本人' : '共享',
       w.active_jobs+' / '+w.max_concurrency,w.jobs_completed+' / '+w.jobs_failed,w.avg_compile_ms]));
   function modelWithTier(m) {
     const group = element('span', m.model_id + ' ');
@@ -828,6 +848,7 @@ el('auth').onsubmit = e => {
   update();
 };
 bindWorkbench();
+el('reload-page').onclick = () => window.location.reload();
 el('invite-url').value = window.location.origin;
 el('invite-fields').oninput = buildInvite;
 for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => copy(b.dataset.copy);

@@ -16,10 +16,11 @@ import time
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
-from . import import_gap, server, worker
+from . import __version__, import_gap, server, updater, worker
 from .attribution import normalize_model_id
 from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
 from .db import NOTE_KINDS, ProofMeshDB
@@ -176,6 +177,39 @@ def request_json(args, path, data=None):
     request = Request(args.url.rstrip("/") + path, data=body, headers=headers)
     with build_opener(import_gap.NoRedirect).open(request, timeout=30) as response:
         return json.load(response)
+
+
+def upgrade(args):
+    if args.url is None and args.version is None and args.source is None:
+        raise ValueError("upgrade requires --url, --version, or --source")
+    target = args.version
+    if args.url is not None and target is None:
+        try:
+            metadata = request_json(args, "/api/health")
+        except HTTPError as exc:
+            exc.close()
+            if exc.code != 401:
+                raise
+            snapshot = request_json(args, "/api/cluster/live")
+            metadata = snapshot.get("runtime") if isinstance(snapshot, dict) else None
+        target = updater.normalize_version(metadata.get("version") if isinstance(metadata, dict) else None)
+    elif target is not None:
+        target = updater.normalize_version(target)
+    spec = updater.build_upgrade_spec(target, args.source)
+    newer = updater.is_newer_version(__version__, target)
+    result = dict(ok=True, previous_version=__version__, target_version=target, spec=spec, update_available=newer)
+    # A Host can advertise a newer release. Only an explicit local choice may reinstall or downgrade.
+    if not args.check and (args.url is None or args.version is not None or newer):
+        result.update(updater.perform_upgrade(target, source=args.source))
+    if args.json:
+        print_json(result)
+    else:
+        print(f"Current {__version__} | Target {target or spec} | Update available: {newer if target else 'unknown'}")
+        if result.get("installed_version"):
+            print("Installed", result["installed_version"])
+        if result.get("error"):
+            print(result["error"], file=sys.stderr)
+    return 0 if result["ok"] else 1
 
 
 def notes(args):
@@ -528,6 +562,14 @@ def main(argv=None):
     commands.add_parser("verifier-worker", help="run an outbound verifier worker")
     commands.add_parser("serve", help="start the HTTP and MCP server")
     commands.add_parser("import-gap", help="import a Goldbach lease")
+    p = commands.add_parser("upgrade", help="check or install a trusted ProofMesh release")
+    p.add_argument("--url", help="Host base URL for version discovery")
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--version", help="explicit release version")
+    p.add_argument("--source", help="trusted local directory or HTTPS git repository")
+    p.add_argument("--check", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=upgrade)
     p = commands.add_parser("tiers", help="inspect the math capability rubric or classify models")
     p.add_argument("models", nargs="*")
     source = p.add_mutually_exclusive_group()

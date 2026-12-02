@@ -241,6 +241,7 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
     lean_bin = discover_local_verifier_env()["lean_bin"]
     if lean_bin:
         svc.verifier = Verifier("lean", lean_bin=lean_bin)
+    RemoteVerifier(svc.db, "mock").record_heartbeat("browser-worker", backend="mock", worker_version="2.6.0")
     keys, tokens = roster(ops="admin")
     member = '<b id="browser-injection">peer</b>'
     svc.create_task(**task("first"))

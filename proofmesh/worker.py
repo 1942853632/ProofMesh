@@ -6,15 +6,20 @@ import logging
 import math
 import os
 import socket
+import subprocess
+import sys
 import threading
+import time
 from dataclasses import asdict
 from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, build_opener
 
+from . import __version__
 from .local_config import add_local_options, load_verifier_config, resolve_local_paths
 from .import_gap import NoRedirect
+from .updater import build_upgrade_spec, is_newer_version, normalize_version, perform_upgrade
 from .verifier import Verifier, VerifyResult
 from .verifier_pool import worker_identity
 
@@ -26,7 +31,20 @@ TRANSPORT_ERRORS = (OSError, HTTPException, ValueError)
 class VerifierWorker:
     def __init__(self, url, *, token=None, worker_id=None, backend=None, project_dir=None, l2_image=None,
                  max_concurrency=1, l1_timeout=None, l2_timeout=None, poll_wait=15, heartbeat_interval=15,
-                 lean_bin=None, only_own=False, goldbach_repo=None, toolkit_dir=None):
+                 lean_bin=None, only_own=False, goldbach_repo=None, toolkit_dir=None, auto_update=False,
+                 update_source=None, update_cooldown=300, argv=None, upgrader=None, reexec=None):
+        if update_source is not None:
+            build_upgrade_spec("1.0.0", update_source)
+        if not math.isfinite(update_cooldown) or update_cooldown < 0:
+            raise ValueError("update cooldown must be finite and nonnegative")
+        self.auto_update = auto_update
+        self.update_source = update_source
+        self.update_cooldown = update_cooldown
+        self._argv = list(argv or ())
+        self._upgrader = upgrader or perform_upgrade
+        self._reexec = reexec or self._restart
+        self._pending_update = None
+        self._update_cooldown_until = 0
         if type(only_own) is not bool:
             raise ValueError("only_own must be boolean")
         self.only_own = only_own
@@ -49,7 +67,8 @@ class VerifierWorker:
         self.stop_event = threading.Event()
         self._threads = []
         self._active = 0
-        self._lock = threading.Lock()
+        self._in_flight = 0  # Includes long polls that may still return a leased job.
+        self._lock = threading.Condition()
         self._opener = build_opener(NoRedirect)
 
     def _post(self, path, payload, timeout=10):
@@ -67,9 +86,58 @@ class VerifierWorker:
     def _heartbeat(self):
         with self._lock:
             active = self._active
-        self._post("heartbeat", dict(worker_id=self.worker_id, backend=self.verifier.backend,
-                                     max_concurrency=self.max_concurrency, active_jobs=active,
-                                     capabilities={"kinds": self.kinds, "only_own": self.only_own}))
+        response = self._post("heartbeat", dict(worker_id=self.worker_id, backend=self.verifier.backend,
+                              max_concurrency=self.max_concurrency, active_jobs=active, worker_version=__version__,
+                              capabilities={"kinds": self.kinds, "only_own": self.only_own}))
+        if (self.auto_update and isinstance(response, dict) and response.get("update_available") is True
+                and is_newer_version(__version__, response.get("host_version"))):
+            with self._lock:
+                if time.monotonic() >= self._update_cooldown_until:
+                    self._pending_update = normalize_version(response["host_version"])
+
+    def _restart(self):
+        command = [sys.executable, "-m", "proofmesh.cli", "verifier-worker", *self._argv]
+        # Keep the original cwd for relative CLI paths, but import the verified
+        # installation even if the worker was started from an older checkout.
+        if os.name == "nt":
+            env = dict(os.environ, PYTHONSAFEPATH="1")
+            env.pop("PYTHONPATH", None)
+            subprocess.Popen(command, env=env)
+        else:
+            os.environ["PYTHONSAFEPATH"] = "1"
+            os.environ.pop("PYTHONPATH", None)
+            os.execv(sys.executable, command)
+
+    def _drain_and_upgrade(self):
+        with self._lock:
+            target = self._pending_update
+            if not target:
+                return
+            # Continue regular heartbeats during long compiles.
+            self._lock.wait_for(lambda: not self._in_flight or self.stop_event.is_set(),
+                                timeout=self.heartbeat_interval)
+            if self._in_flight or self.stop_event.is_set():
+                return
+        try:
+            result = self._upgrader(target, source=self.update_source)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            result = {"ok": False, "error": str(exc)}
+        if not result["ok"]:
+            LOG.warning("Upgrade to %s failed: %s", target, result.get("error"))
+            with self._lock:
+                self._update_cooldown_until = time.monotonic() + self.update_cooldown
+                self._pending_update = None
+                self._lock.notify_all()
+            return
+        with self._lock:
+            if self.stop_event.is_set():
+                return
+            self.stop_event.set()
+            self._lock.notify_all()
+        for thread in self._threads:
+            if thread is not threading.current_thread():
+                thread.join()
+        self._reexec()
 
     def _keep_lease(self, done, path, ownership, ttl):
         while not done.wait(max(1, ttl / 3)):
@@ -90,6 +158,18 @@ class VerifierWorker:
         return self.verifier.verify(job["source"], job["expected_signature"], allow_sorry=job["allow_sorry"], **kwargs)
 
     def run_once(self, wait_seconds=0):
+        with self._lock:
+            if self._pending_update or self.stop_event.is_set():
+                return False
+            self._in_flight += 1
+        try:
+            return self._claim_and_execute(wait_seconds)
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+                self._lock.notify_all()
+
+    def _claim_and_execute(self, wait_seconds):
         job = self._post("jobs/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
                          kinds=self.kinds, wait_seconds=wait_seconds, only_own=self.only_own), timeout=wait_seconds + 10)["job"]
         if job is None:
@@ -129,9 +209,15 @@ class VerifierWorker:
             try:
                 if heartbeat:
                     self._heartbeat()
-                    self.stop_event.wait(self.heartbeat_interval)
-                elif not self.run_once(self.poll_wait) and not self.poll_wait:
-                    self.stop_event.wait(0.1)
+                    if self._pending_update:
+                        self._drain_and_upgrade()
+                    else:
+                        self.stop_event.wait(self.heartbeat_interval)
+                elif not self.run_once(self.poll_wait):
+                    with self._lock:
+                        self._lock.wait_for(lambda: not self._pending_update or self.stop_event.is_set())
+                    if not self.poll_wait:
+                        self.stop_event.wait(0.1)
                 delay = 1
             except TRANSPORT_ERRORS as exc:
                 LOG.warning("%s failed (%s), retrying in %ss", "Heartbeat" if heartbeat else "Claim or completion",
@@ -143,15 +229,17 @@ class VerifierWorker:
         if self._threads:
             return self
         self.stop_event.clear()
-        self._threads = [threading.Thread(target=self._loop, kwargs={"heartbeat": True}, name="proofmesh-heartbeat")]
-        self._threads.extend(threading.Thread(target=self._loop, name=f"proofmesh-slot-{i}")
-                             for i in range(self.max_concurrency))
+        self._threads = [threading.Thread(target=self._loop, name=f"proofmesh-slot-{i}")
+                         for i in range(self.max_concurrency)]
+        self._threads.append(threading.Thread(target=self._loop, kwargs={"heartbeat": True}, name="proofmesh-heartbeat"))
         for thread in self._threads:
             thread.start()
         return self
 
     def stop(self):
-        self.stop_event.set()
+        with self._lock:
+            self.stop_event.set()
+            self._lock.notify_all()
         for thread in self._threads:
             thread.join()
         self._threads.clear()
@@ -177,6 +265,10 @@ def main(argv=None):
     parser.add_argument("--poll-wait", type=float)
     parser.add_argument("--heartbeat-interval", type=float)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--auto-update", action="store_true")
+    parser.add_argument("--update-source", help="trusted local directory or HTTPS git repository")
+    parser.add_argument("--update-cooldown", type=float, default=300)
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
     try:
         config = load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
@@ -193,11 +285,14 @@ def main(argv=None):
             token = os.getenv(config.get("token_env", "PROOFMESH_TOKEN"))
         worker = VerifierWorker(url, token=token, project_dir=paths["lean_project"],
                                 lean_bin=paths["lean_bin"], toolkit_dir=paths["toolkit_dir"],
-                                goldbach_repo=paths["goldbach_repo"], **options)
+                                goldbach_repo=paths["goldbach_repo"], auto_update=args.auto_update,
+                                update_source=args.update_source, update_cooldown=args.update_cooldown,
+                                argv=argv, **options)
     except ValueError as exc:
         parser.error(str(exc))
     if args.once:
         worker._heartbeat()
+        worker._drain_and_upgrade()
         worker.run_once()
     else:
         try:

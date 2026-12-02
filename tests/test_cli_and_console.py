@@ -16,10 +16,11 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from proofmesh import cli
+from proofmesh import __version__, cli
 from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.server import ProofMeshHTTPServer
+from proofmesh.rpc import tools_fingerprint
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 
@@ -194,7 +195,8 @@ def test_health_roles_and_recent_task_scoped_runs(blackboard):
                 return json.load(r)
         for role in tokens:
             assert get("/api/health", tokens[role]) == {"ok": True, "backend": "mock", "verifier_mode": "local",
-                                                        "role": role, "roles": [role], "member_id": role + "-one"}
+                                                        "role": role, "roles": [role], "member_id": role + "-one",
+                                                        "version": __version__, "tools_fingerprint": tools_fingerprint(role)}
         runs = get("/api/tasks/first/verifications", tokens["prover"])
         assert len(runs) == 30 and all(r["node_id"] == "fact" for r in runs)
         assert runs == sorted(runs, key=lambda r: -r["run_id"])

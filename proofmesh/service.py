@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
 
+from . import __version__
 from .attribution import canonical_member, infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
 from .db import FAILURE_CLASSES, NOTE_KINDS, ProofMeshDB, sqlite_count, start_session, touch_presence
 from .guard import MAX_PROOF_BYTES, check_lean_source, normalize_sublemma_hygiene, visible_source
@@ -1012,7 +1013,7 @@ class ProofMeshService(InviteService):
         for w in pool["workers"]:
             attempts = w["jobs_completed"] + w["jobs_failed"]
             worker = {key: w[key] for key in ("worker_id", "member_id", "status", "backend", "active_jobs",
-                                               "max_concurrency", "jobs_completed", "jobs_failed")}
+                                               "max_concurrency", "jobs_completed", "jobs_failed", "worker_version", "update_available")}
             workers.append(dict(**worker, only_own=bool(w["capabilities"].get("only_own")),
                                 avg_compile_ms=round(w["total_compile_ms"] / attempts, 1) if attempts else 0,
                                 total_compile_seconds=w["total_compile_ms"] / 1000))
@@ -1034,6 +1035,9 @@ class ProofMeshService(InviteService):
         for key in ("open_nodes", "leased_nodes", "needs_replan_nodes"):
             outcomes[key] = sum(t[key] for t in tasks)
         alerts = []
+        outdated = [w["worker_id"] for w in online_workers if w["update_available"]]
+        if outdated:
+            alerts.append(dict(severity="info", code="WORKER_OUTDATED", message="验证节点可升级：" + "、".join(outdated)))
         if pending:
             alerts.append(dict(severity="warn", code="PENDING_REPLAN_PROPOSALS", message=f"{pending} 项重拆提案待审批"))
         if outcomes["needs_replan_nodes"]:
@@ -1046,7 +1050,7 @@ class ProofMeshService(InviteService):
         if expiring:
             alerts.append(dict(severity="info", code="EXPIRING_LEASES", message="请及时续租或交接：" + "、".join(expiring)))
         return dict(model_tiers_summary=self.model_tiers_summary,
-                    runtime=dict(server_time=now, host_started_at=started, uptime_seconds=max(0, int(now - started)),
+                    runtime=dict(version=__version__, server_time=now, host_started_at=started, uptime_seconds=max(0, int(now - started)),
                                  total_active_minutes=round(active / 60, 2), total_compile_seconds=duration / 1000,
                                  verify_runs_total=runs, verify_runs_passed=passed,
                                  verify_pass_rate_pct=round(100 * passed / runs, 1) if runs else 0.0),

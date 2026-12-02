@@ -25,7 +25,9 @@ def remote(url, token, message):
         headers["Authorization"] = "Bearer " + token
     req = Request(url, data=json.dumps(message).encode(), headers=headers)
     with urlopen(req, timeout=1100) as response:
-        return None if response.status == 202 else json.load(response)
+        meta = {"version": response.headers.get("X-ProofMesh-Version"),
+                "tools_hash": response.headers.get("X-ProofMesh-Tools-Hash")}
+        return (None if response.status == 202 else json.load(response)), meta
 
 
 def main():
@@ -44,10 +46,12 @@ def main():
         parser.error("--max-calls must be non-negative")
     started = time.monotonic()
     calls = 0
+    last_tools_hash = None
     db = ProofMeshDB(args.db) if args.db else None
     try:
         service = ProofMeshService(db, Verifier(args.verifier_backend)) if db else None
         for line in sys.stdin.buffer:
+            notify = False
             try:
                 message = json.loads(line)
             except (ValueError, RecursionError):
@@ -63,8 +67,15 @@ def main():
                         blocked = capped and isinstance(params, dict) and params.get("name") in BUDGETED_TOOLS
                     if blocked:
                         response = error(message["id"], -32010, BUDGET_MESSAGE) if "id" in message else None
+                    elif service:
+                        response = dispatch(service, message)
                     else:
-                        response = dispatch(service, message) if service else remote(args.url, args.token, message)
+                        response, meta = remote(args.url, args.token, message)
+                        tools_hash = meta["tools_hash"]
+                        if tools_hash:
+                            listed = isinstance(message, dict) and message.get("method") == "tools/list"
+                            notify = last_tools_hash is not None and tools_hash != last_tools_hash and not listed
+                            last_tools_hash = tools_hash
                 except (OSError, ValueError, URLError) as exc:
                     print(f"Proxy error: {exc}", file=sys.stderr)
                     response = (None if isinstance(message, dict) and "id" not in message
@@ -72,6 +83,9 @@ def main():
                                            -32603, "Proxy request failed"))
             if response is not None:
                 sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+            if notify:
+                sys.stdout.buffer.write(b'{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n')
+            if response is not None or notify:
                 sys.stdout.buffer.flush()
     finally:
         if db:

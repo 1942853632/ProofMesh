@@ -117,7 +117,7 @@ CREATE TABLE IF NOT EXISTS member_presence (
     last_seen_at REAL NOT NULL, last_action TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS verifier_workers (
-    worker_id TEXT PRIMARY KEY, member_id TEXT, backend TEXT NOT NULL,
+    worker_id TEXT PRIMARY KEY, member_id TEXT, backend TEXT NOT NULL, worker_version TEXT NOT NULL DEFAULT 'unknown',
     max_concurrency INTEGER NOT NULL DEFAULT 1, active_jobs INTEGER NOT NULL DEFAULT 0,
     capabilities TEXT NOT NULL DEFAULT '{}', last_heartbeat_at REAL NOT NULL,
     jobs_completed INTEGER NOT NULL DEFAULT 0, jobs_failed INTEGER NOT NULL DEFAULT 0,
@@ -185,6 +185,9 @@ class ProofMeshDB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
         with self.transaction() as conn:
+            worker_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifier_workers)")}
+            if "worker_version" not in worker_columns:
+                conn.execute("ALTER TABLE verifier_workers ADD COLUMN worker_version TEXT NOT NULL DEFAULT 'unknown'")
             job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verification_jobs)")}
             for name, definition in (("preferred_member_id", "TEXT"), ("affinity_until", "REAL")):
                 if name not in job_columns:

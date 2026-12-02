@@ -1,8 +1,10 @@
 """Shared stateless JSON-RPC dispatcher for HTTP and stdio."""
 
+import hashlib
 import inspect
 import json
 import sqlite3
+from functools import lru_cache
 
 from . import __version__
 from .attribution import canonical_member
@@ -115,6 +117,17 @@ def tool_definition(name):
         type="object", properties=fields, required=required, additionalProperties=False))
 
 
+def tools_for_role(role):
+    return DESCRIPTIONS if role in ("planner", "admin") else PROVER_TOOLS
+
+
+@lru_cache(maxsize=4)
+def tools_fingerprint(role="planner"):
+    definitions = [tool_definition(name) for name in sorted(tools_for_role(role))]
+    encoded = json.dumps(definitions, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
 def error(rpc_id, code, message):
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
 
@@ -139,11 +152,11 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None):
     if method == "initialize":
         version = params.get("protocolVersion")
         result = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
-                      capabilities={"tools": {}}, serverInfo={"name": "ProofMesh", "version": __version__})
+                      capabilities={"tools": {"listChanged": True}}, serverInfo={"name": "ProofMesh", "version": __version__})
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        names = DESCRIPTIONS if role in ("planner", "admin") else PROVER_TOOLS
+        names = tools_for_role(role)
         result = {"tools": [tool_definition(name) for name in names]}
     elif method == "tools/call":
         name, args = params.get("name"), params.get("arguments", {})

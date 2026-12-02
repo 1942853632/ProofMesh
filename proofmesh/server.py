@@ -4,6 +4,7 @@ import argparse
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -13,13 +14,14 @@ from collections import Counter, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+from . import __version__
 from .dashboard import PAGE
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
 from .invites import credential_pattern, member_roles, static_token_map
 from .local_config import add_local_options, load_verifier_config, resolve_local_paths
 from .model_tiers import load_tier_overrides
-from .rpc import dispatch, error
+from .rpc import dispatch, error, tools_fingerprint
 from .service import ProofMeshService, authenticated_as, member_identifier
 from .verifier import Verifier
 from .verifier_pool import LeaseConflict, RemoteVerifier
@@ -33,13 +35,21 @@ class Handler(BaseHTTPRequestHandler):
         # Request targets can contain credentials in paths or query parameters.
         logging.getLogger(__name__).debug("HTTP request handled")
 
-    def reply(self, status, value=None, *, html=False):
-        data = b"" if value is None else (value.encode() if html else json.dumps(value, ensure_ascii=False).encode())
+    def reply(self, status, value=None, *, html=False, mcp=False):
+        if isinstance(value, bytes):
+            data = value
+        elif value is None:
+            data = b""
+        else:
+            data = (value if html else json.dumps(value, ensure_ascii=False)).encode()
         self.send_response(status)
         self.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if mcp:
+            self.send_header("X-ProofMesh-Version", __version__)
+            self.send_header("X-ProofMesh-Tools-Hash", tools_fingerprint(self.role))
         if status == 401:
             self.send_header("WWW-Authenticate", "Bearer")
         if status == 405:
@@ -104,6 +114,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/admin/tokens":
             return self.reply(200, service.list_member_tokens(static_identities=self.server.credentials.values()))
         if path == "/api/cluster/live":
+            if self.public_view and self.server.public_live_cache_seconds:
+                return self.reply(200, self.server.cached_public_live())
             snapshot = service.get_cluster_live(host_started_at=self.server.started_at, public=self.public_view)
             # Previously stored display names, tags or notes may contain a current credential.
             return self.reply(200, self.server.redact_public_metadata(snapshot))
@@ -111,6 +123,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, service.get_cluster_verifiers())
         if path == "/api/health":
             return self.reply(200, {"ok": True, "backend": service.verifier.backend,
+                                    "version": __version__, "tools_fingerprint": tools_fingerprint(self.role),
                                     "verifier_mode": getattr(service.verifier, "mode", "local"),
                                     "role": self.role, "roles": sorted(self.roles), "member_id": self.member_id})
         if path == "/api/leaderboard":
@@ -197,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
         service = self.server.service
         if path == "/mcp":
             response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles)
-            return self.reply(202 if response is None else 200, response)
+            return self.reply(202 if response is None else 200, response, mcp=True)
         try:
             if redeem:
                 if not isinstance(data, dict) or set(data) != {"code", "member_id"}:
@@ -276,7 +289,16 @@ class Handler(BaseHTTPRequestHandler):
 class ProofMeshHTTPServer(ThreadingHTTPServer):
     daemon_threads = False
 
-    def __init__(self, address, service, token=None, tokens=None, public_dashboard=None):
+    def __init__(self, address, service, token=None, tokens=None, public_dashboard=None,
+                 public_live_cache_seconds=None):
+        if public_live_cache_seconds is None:
+            public_live_cache_seconds = os.getenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", "0")
+        self.public_live_cache_seconds = float(public_live_cache_seconds)
+        if not math.isfinite(self.public_live_cache_seconds) or self.public_live_cache_seconds < 0:
+            raise ValueError("public live cache TTL must be finite and nonnegative")
+        self._public_live_lock = threading.Lock()
+        self._public_live_expires = 0
+        self._public_live_data = None
         self.started_at = time.time()
         self.public_dashboard = (os.getenv("PROOFMESH_PUBLIC_DASHBOARD") == "1"
                                  if public_dashboard is None else public_dashboard)
@@ -314,6 +336,15 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.stop_reconciler = threading.Event()
         self.worker = threading.Thread(target=self._reconcile, daemon=True, name="lease-reconciler")
         self.worker.start()
+
+    def cached_public_live(self):
+        with self._public_live_lock:
+            if self._public_live_data is None or time.monotonic() >= self._public_live_expires:
+                snapshot = self.service.get_cluster_live(host_started_at=self.started_at, public=True)
+                redacted = self.redact_public_metadata(snapshot)
+                self._public_live_data = json.dumps(redacted, ensure_ascii=False).encode()
+                self._public_live_expires = time.monotonic() + self.public_live_cache_seconds
+            return self._public_live_data
 
     def has_dynamic_tokens(self):
         # Once a token has been issued, revoking the last one must not reopen anonymous access.
@@ -375,6 +406,7 @@ def main(argv=None):
     parser.add_argument("--token", default=os.environ.get("PROOFMESH_TOKEN"))
     parser.add_argument("--tokens-file", default=os.getenv("PROOFMESH_TOKENS_FILE"))
     parser.add_argument("--model-tiers-file", default=os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
+    parser.add_argument("--public-live-cache-seconds", type=float, help="TTL for serialized anonymous snapshots")
     parser.add_argument("--public-dashboard", action="store_true", default=os.getenv("PROOFMESH_PUBLIC_DASHBOARD") == "1",
                         help="allow anonymous access to the sanitized live snapshot")
     parser.add_argument("--seed-demo", action="store_true")
@@ -404,7 +436,8 @@ def main(argv=None):
                                 l2_image=args.l2_image or config.get("l2_image"), toolkit_dir=paths["toolkit_dir"],
                                 goldbach_repo=paths["goldbach_repo"], **timeouts)
         service = ProofMeshService(db, verifier, tier_overrides=overrides)
-        with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard) as server:
+        with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard,
+                                 args.public_live_cache_seconds) as server:
             logging.info("ProofMesh listening on %s:%d (%s %s)", args.host, server.server_port,
                          verifier.mode, verifier.backend)
             # Remote workers must be able to claim the seed task's glue check.

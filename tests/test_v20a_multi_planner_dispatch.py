@@ -11,10 +11,11 @@ from urllib.error import HTTPError
 
 import pytest
 
-from proofmesh import cli
+from proofmesh import __version__, cli
 from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
+from proofmesh.rpc import tools_fingerprint
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 from test_mcp_and_merger import http, rpc
@@ -99,7 +100,8 @@ def test_isolation_and_delegation(service, transport):
         with pytest.raises(PermissionError):
             invoke("peer", "update_task_policy", task_id="legacy", priority=1)
         assert json.loads(http(base, "/api/health", token=keys["local"])[1]) == {
-            "ok": True, "backend": "mock", "verifier_mode": "local", "role": "planner", "roles": ["planner"], "member_id": None}
+            "ok": True, "backend": "mock", "verifier_mode": "local", "role": "planner", "roles": ["planner"],
+            "member_id": None, "version": __version__, "tools_fingerprint": tools_fingerprint("planner")}
         for member, expected in (("peer", 14), ("alice", 27), ("lead", 27)):
             assert len(json.loads(http(base, "/mcp", rpc("tools/list"), keys[member])[1])["result"]["tools"]) == expected
 
