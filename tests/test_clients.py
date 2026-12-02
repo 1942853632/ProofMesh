@@ -439,3 +439,168 @@ def test_new_harness_names_are_accepted_by_the_server_contract():
     for bad in ("DeepSeek", "MiniMax"):
         with pytest.raises(ValueError):
             normalize_harness(bad)
+
+
+ADDED_CLIENTS = [
+    ("claude-desktop", "stdio", "~/Library/Application Support/Claude/claude_desktop_config.json", "claude-desktop"),
+    ("windsurf", "remote", "~/.codeium/windsurf/mcp_config.json", "windsurf"),
+    ("kiro", "remote", "~/.kiro/settings/mcp.json", "kiro"),
+    ("junie", "stdio", "~/.junie/mcp/mcp.json", "junie"),
+    ("visual-studio", "stdio", ".mcp.json", "visual-studio"),
+    ("crush", "remote", "~/.config/crush/crush.json", "crush"),
+    ("amp", "remote", "~/.config/amp/settings.json", "amp"),
+    ("factory-droid", "remote", "~/.factory/mcp.json", "factory-droid"),
+    ("warp", "stdio", "~/.warp/.mcp.json", "warp"),
+    ("5ire", "stdio", "~/Library/Application Support/5ire/mcp.json", "other"),
+    ("jan", "stdio", "~/Library/Application Support/Jan/data/mcp_config.json", "other"),
+    ("librechat", "remote", "librechat.yaml", "other"),
+    ("kilo-code", "remote", "~/.config/kilo/kilo.jsonc", "kilo-code"),
+    ("augment-code", "remote", "~/.augment/settings.json", "augment-code"),
+    ("trae", "stdio", ".trae/mcp.json", "trae"),
+    ("qoder", "stdio", "~/.qoder-cn/mcp.json", "qoder"),
+    ("codebuddy", "remote", "~/.codebuddy/.mcp.json", "codebuddy"),
+    ("comate", "stdio", "~/.comate/mcp.json", "comate"),
+]
+
+
+@pytest.mark.parametrize("client_id,transport,config_path,harness", ADDED_CLIENTS)
+def test_added_client_contracts(client_id, transport, config_path, harness):
+    client = clients.find(client_id)
+    assert client.transport == transport
+    assert client.config_path == config_path
+    assert client.harness_id == harness
+    assert client.docs.startswith("https://")
+    rendered = clients.render(client)
+    payload = rendered["payload"]
+    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    assert "http://127.0.0.1:8765/mcp" in text, client_id
+
+
+def test_added_client_specific_shapes():
+    windsurf = clients.render(clients.find("windsurf"))["payload"]["mcpServers"]["proofmesh"]
+    assert windsurf["serverUrl"] == "http://127.0.0.1:8765/mcp"
+    assert windsurf["headers"]["Authorization"] == "Bearer ${env:PROOFMESH_TOKEN}"
+
+    amp = clients.render(clients.find("amp"))["payload"]
+    assert set(amp) == {"amp.mcpServers"}
+    assert amp["amp.mcpServers"]["proofmesh"]["url"] == "http://127.0.0.1:8765/mcp"
+
+    visual_studio = clients.render(clients.find("visual-studio"))["payload"]["servers"]["proofmesh"]
+    assert visual_studio["type"] == "stdio"
+    assert visual_studio["args"][:1] == ["--url"]
+
+    crush = clients.render(clients.find("crush"))["payload"]["mcp"]["proofmesh"]
+    assert crush["type"] == "http" and crush["url"].endswith("/mcp")
+
+    kilo = clients.render(clients.find("kilo-code"))["payload"]["mcp"]["proofmesh"]
+    assert kilo["headers"]["Authorization"] == "Bearer {env:PROOFMESH_TOKEN}"
+    assert kilo["type"] == "remote" and kilo["enabled"] is True
+    kilo_stdio = clients.render(clients.find("kilo-code"), "stdio")["payload"]["mcp"]["proofmesh"]
+    assert kilo_stdio["type"] == "local"
+    assert kilo_stdio["command"][0] == clients.STDIO_PROXY
+
+    librechat = clients.render(clients.find("librechat"))["payload"]
+    assert "type: streamable-http" in librechat
+    assert "Bearer ${PROOFMESH_TOKEN}" in librechat
+
+    desktop = clients.render(clients.find("claude-desktop"))["payload"]["mcpServers"]["proofmesh"]
+    assert desktop == {"command": clients.STDIO_PROXY, "args": ["--url", "http://127.0.0.1:8765/mcp"]}
+
+    codebuddy = clients.render(clients.find("codebuddy"))["payload"]["mcpServers"]["proofmesh"]
+    assert codebuddy["type"] == "http" and codebuddy["url"].endswith("/mcp")
+
+
+def test_cross_platform_path_notes(capsys):
+    desktop = clients.find("claude-desktop")
+    assert "APPDATA" in desktop.path_note and "Linux" in desktop.path_note
+    spec = next(spec for spec in clients.invite_clients() if spec["id"] == "claude-desktop")
+    assert "APPDATA" in spec["path_note"]
+    assert cli.main(["connect", "--client", "claude-desktop"]) == 0
+    assert "APPDATA" in capsys.readouterr().out
+
+
+def test_zcode_and_step_code_adapters():
+    zcode = clients.find("zcode")
+    assert zcode.transport == "stdio"
+    assert zcode.config_path == "~/.zcode/cli/config.json"
+    assert zcode.scope == "user"
+    assert zcode.root == ("mcp", "servers")
+    assert zcode.harness_id == "zcode"
+    rendered = clients.render(zcode)["payload"]
+    entry = rendered["mcp"]["servers"]["proofmesh"]
+    assert entry["type"] == "stdio"
+    assert entry["command"] == clients.STDIO_PROXY
+    assert entry["args"] == ["--url", "http://127.0.0.1:8765/mcp"]
+    default_text = _stdio_text(clients.render(zcode, "stdio"), zcode)
+    assert "--token-env" not in default_text and "--token-file" not in default_text
+    custom = _stdio_text(clients.render(zcode, "stdio", token_env="MESH_TOKEN",
+                                        token_file="D:/private/token"), zcode)
+    assert "--token-env" in custom and "MESH_TOKEN" in custom
+    assert "--token-file" in custom and "D:/private/token" in custom
+    with pytest.raises(ValueError, match="stdio"):
+        clients.render(zcode, "remote")
+
+    step = clients.find("step-code")
+    assert step.transport == "command"
+    assert step.config_path == "~/.stepcode/config.toml"
+    assert step.harness_id == "step-code"
+    remote = clients.render(step)["payload"]
+    assert remote[:4] == ["step", "mcp", "add", "proofmesh"]
+    assert "--url" in remote and "http://127.0.0.1:8765/mcp" in remote
+    assert "--bearer-token-env-var" in remote and "PROOFMESH_TOKEN" in remote
+    default_stdio = clients.render(step, "stdio")["payload"]
+    assert clients.STDIO_PROXY in default_stdio
+    assert "--token-env" not in default_stdio and "--token-file" not in default_stdio
+    custom_stdio = clients.render(step, "stdio", token_env="MESH_TOKEN",
+                                  token_file="D:/private/token")["payload"]
+    assert "--token-env" in custom_stdio and "MESH_TOKEN" in custom_stdio
+    assert "--token-file" in custom_stdio and "D:/private/token" in custom_stdio
+
+
+def test_step_code_harness_is_accepted_by_the_server_contract():
+    from proofmesh.attribution import normalize_harness
+
+    assert normalize_harness("Step Code") == "step-code"
+    for bad in ("StepCode", "Step"):
+        with pytest.raises(ValueError):
+            normalize_harness(bad)
+
+
+def test_workbuddy_adapter_contract():
+    client = clients.find("workbuddy")
+    assert client.transport == "stdio"
+    assert client.config_path == "~/.workbuddy/mcp.json"
+    assert client.scope == "user"
+    assert client.harness_id == "workbuddy"
+    rendered = clients.render(client)["payload"]
+    entry = rendered["mcpServers"]["proofmesh"]
+    assert entry["command"] == clients.STDIO_PROXY
+    assert entry["args"] == ["--url", "http://127.0.0.1:8765/mcp"]
+    default_text = _stdio_text(clients.render(client, "stdio"), client)
+    assert "--token-env" not in default_text and "--token-file" not in default_text
+    custom = _stdio_text(clients.render(client, "stdio", token_env="MESH_TOKEN",
+                                        token_file="D:/private/token"), client)
+    assert "--token-env" in custom and "MESH_TOKEN" in custom
+    assert "--token-file" in custom and "D:/private/token" in custom
+    with pytest.raises(ValueError, match="stdio"):
+        clients.render(client, "remote")
+
+
+def test_workbuddy_harness_is_accepted_by_the_server_contract():
+    from proofmesh.attribution import normalize_harness
+
+    assert normalize_harness("WorkBuddy") == "workbuddy"
+    for bad in ("Work Buddy", "WorkBuddy Code"):
+        with pytest.raises(ValueError):
+            normalize_harness(bad)
+
+
+def test_codex_label_covers_chatgpt_desktop_and_codex_cli():
+    codex = clients.find("codex")
+    assert codex.harness_id == "codex"
+    assert "ChatGPT" in codex.label and "Codex" in codex.label
+    assert "config.toml" in codex.note
+    assert codex.transport == "command"
+    remote = clients.render(codex)["payload"]
+    assert remote[:4] == ["codex", "mcp", "add", "proofmesh"]
+    assert "--bearer-token-env-var" in remote and "PROOFMESH_TOKEN" in remote

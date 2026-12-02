@@ -697,6 +697,73 @@ class ProofMeshService(InviteService):
             return dict(task_id=task_id, peer_policy=PEER_POLICY, latest_note_id=latest or 0,
                         notes=notes, untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}")
 
+    def list_failure_history(self, task_id, node_id=None, version=None, failure_class=None,
+                             strategy_fingerprint=None, limit=20, before_id=None):
+        """Read retained failure evidence; never use it as a current-version vote."""
+        if _identity.get()[0] not in ("prover", "planner", "admin"):
+            raise PermissionError("participant role required")
+        task_identifier(string(task_id, "task_id", 512))
+        if node_id is not None:
+            identifier(node_id)
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("limit must be an integer from 1 to 50")
+        for name, value in (("version", version), ("before_id", before_id)):
+            bounded_integer(value, name, 2**63 - 1)
+        if failure_class is not None and failure_class not in FAILURE_CLASSES:
+            raise ValueError("unknown failure_class")
+        if strategy_fingerprint is not None:
+            string(strategy_fingerprint, "strategy_fingerprint", 384, empty=True)
+            if len(strategy_fingerprint) > 96:
+                raise ValueError("strategy_fingerprint must be at most 96 characters")
+        with self.db.transaction(write=False) as conn:
+            validate_note_scope(conn, task_id, node_id)
+            filters, args = ["n.task_id=?"], [task_id]
+            for column, value in (("c.node_id", node_id), ("c.version", version),
+                                  ("c.failure_class", failure_class),
+                                  ("c.strategy_fingerprint", strategy_fingerprint)):
+                if value is not None:
+                    filters.append(column + "=?")
+                    args.append(value)
+            if before_id is not None:
+                filters.append("c.id<?")
+                args.append(before_id)
+            rows = list(conn.execute(
+                "SELECT c.*, n.version AS current_version FROM negative_cache c "
+                "JOIN nodes n ON n.node_id=c.node_id WHERE " + " AND ".join(filters) +
+                " ORDER BY c.id DESC LIMIT ?", (*args, limit + 1)))
+            nonce = secrets.token_hex(16)
+            entries = []
+            for row in rows[:limit]:
+                truncated = []
+
+                def peer(field, maximum):
+                    value = clean_peer_text(row[field])
+                    if len(value) > maximum:
+                        truncated.append(field)
+                    return spotlight_untrusted(value[:maximum], nonce)
+
+                entry = dict(id=row["id"], node_id=row["node_id"], version=row["version"],
+                             current_version=row["current_version"],
+                             is_current_version=row["version"] == row["current_version"],
+                             failure_class=row["failure_class"],
+                             strategy_fingerprint=peer("strategy_fingerprint", 96),
+                             model_family=peer("model_family", 160), member_key=peer("member_key", 160))
+                entry["[COMPILER-VERIFIED]"] = dict(verifiable_fact=peer("compiler_fact", 300),
+                                                    lean_error_digest=peer("compiler_digest", 300))
+                entry["[AGENT-HYPOTHESIS]"] = {field: peer(field, maximum) for field, maximum in (
+                    ("tried_approach", 240), ("lean_error_digest", 300),
+                    ("verifiable_fact", 180), ("recommended_action", 180))}
+                entry["truncated_fields"] = truncated
+                entries.append(entry)
+            return dict(task_id=task_id, entries=entries,
+                        next_before_id=entries[-1]["id"] if len(rows) > limit else None,
+                        reference_only=True, source_signature_available=False,
+                        history_policy="Retained historical evidence only; source signatures are not stored "
+                        "with these records. Agent categories and fingerprints are self-reported. "
+                        "Compiler rejection is not proof of mathematical falsity. Never use these records "
+                        "as current-version votes or automatic route exclusions. Pagination is not a snapshot.",
+                        peer_policy=PEER_POLICY, untrusted_data_delimiter=f"PM_UNTRUSTED_{nonce}")
+
     def create_task(self, module_name, frozen_statement, imports=None, task_id=None, root_node_id=None,
                     child_specs=None, glue_proof=None, helpers="", allowed_imports=None, shared_prelude: str = "",
                     owner_planner=None, co_planners=None, priority=10, tags=None, dispatch_enabled=True, glue_helpers=None):
@@ -1624,6 +1691,9 @@ class ProofMeshService(InviteService):
                     assert_can_manage_task(conn, current["task_id"])
                 outcome = "DECOMPOSED" if children else "VERIFIED"
                 record_activity(conn, current, now, result=result, tokens=tokens, outcome=outcome)
+                for child in children:
+                    if child["difficulty"] == "hard" and child["min_tier"] is None:
+                        child["min_tier"] = current["min_tier"]
                 add_children(conn, node["task_id"], node_id, children)
                 conn.execute("""UPDATE nodes SET status=?,verified_body=?,glue_proof=?,claimed_by=NULL,
                                 verified_helpers=?,glue_helpers=?,lease_expires_at=NULL,contributor=? WHERE node_id=?""",
@@ -1692,17 +1762,18 @@ class ProofMeshService(InviteService):
         pattern = self._credential_pattern()
         if any(pattern.search(checkpoint[key]) for key in ("note", "partial_code", "helpers")):
             raise ValueError("submitted checkpoint contains a ProofMesh credential")
+        has_content = any(checkpoint[key].strip() for key in ("partial_code", "note", "helpers"))
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
             touch_prover(conn, agent_id, 'save_checkpoint', node["harness"], node["model_id"])
             now = time.time()
             record_activity(conn, node, now, tokens=tokens, outcome="CHECKPOINT" if release else None,
-                            checkpoint=any(checkpoint[key].strip() for key in ("partial_code", "note", "helpers")))
+                            checkpoint=has_content)
             until = None if release else lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"])
-            conn.execute("""UPDATE nodes SET draft_checkpoint=?,status=?,claimed_by=?,lease_expires_at=?
-                            WHERE node_id=?""", (json.dumps(checkpoint), "OPEN" if release else "LEASED",
-                                                 None if release else agent_id,
-                                                 until, node_id))
+            conn.execute("""UPDATE nodes SET draft_checkpoint=COALESCE(?,draft_checkpoint),
+                            status=?,claimed_by=?,lease_expires_at=? WHERE node_id=?""",
+                         (json.dumps(checkpoint) if has_content else None, "OPEN" if release else "LEASED",
+                          None if release else agent_id, until, node_id))
         return {"saved": True, "released": release}
 
     def report_failure(self, node_id, agent_id, failure_class, tried_approach, strategy_fingerprint="",
