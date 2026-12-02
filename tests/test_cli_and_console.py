@@ -238,7 +238,7 @@ def test_dashboard_dom_integrity():
 
     prompt = PAGE.split("const lines = [", 1)[1].split("el('agent-prompt').textContent", 1)[0]
     assert all(cmd not in prompt for cmd in ("codex mcp add", "claude mcp add-json", "pip install"))
-    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.10.1" in PAGE
+    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.11.0" in PAGE
 
 
 def test_smoke_test_real_http_and_failure(tmp_path, monkeypatch, capsys):

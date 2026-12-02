@@ -55,7 +55,7 @@ def call(base, name, *, token=None, **arguments):
 @pytest.fixture
 def service(tmp_path, monkeypatch):
     monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
-    with closing(ProofMeshDB(tmp_path / "tasks.sqlite", lease_ttl=1)) as db:
+    with closing(ProofMeshDB(tmp_path / "tasks.sqlite", lease_ttl=2)) as db:
         yield ProofMeshService(db, Verifier("mock", max_concurrency=2))
 
 

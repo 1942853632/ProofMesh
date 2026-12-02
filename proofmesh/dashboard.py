@@ -101,18 +101,23 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 <div id="leaderboard" class="table-wrap"></div><details><summary>计分公式</summary><pre id="formula"></pre></details></section>
 </div></div>
 <div id="invite" hidden>
-<section><h2>成员自助领取个人令牌</h2><p class="note">无需登录。填写团队邀请码，并选择自己的成员 ID。</p>
+<section><h2>成员自助领取个人令牌</h2><p class="note">无需登录。填写团队邀请码、成员 ID，并自由勾选要担任的角色组合。</p>
 <form id="redeem-form" autocomplete="off"><div class="invite-fields">
 <label>邀请码<input required id="redeem-code" type="password" autocomplete="off"></label>
-<label>成员 ID<input required id="redeem-member" maxlength="80"></label></div><button id="redeem-submit">领取个人令牌</button></form>
+<label>成员 ID<input required id="redeem-member" maxlength="80"></label></div>
+<div class="row" id="redeem-roles">
+<label><input type="checkbox" id="redeem-role-prover" checked> Prover（自动领题证明）</label>
+<label><input type="checkbox" id="redeem-role-verifier"> Verifier（贡献 Lean 算力）</label>
+<label id="redeem-role-planner-wrap"><input type="checkbox" id="redeem-role-planner"> Planner（数学拆题，需有 Planner 权限的邀请码）</label></div>
+<button id="redeem-submit">领取个人令牌</button></form>
 <output id="redeem-error" aria-live="polite"></output>
 <article id="redeem-result" class="verified" hidden><strong>此令牌仅展示一次，请立即保存到本机环境变量 PROOFMESH_TOKEN，切勿发到群里。</strong>
 <pre id="redeem-token"></pre><button data-copy="redeem-token">复制个人令牌</button>
 <pre id="redeem-shell"></pre><button data-copy="redeem-shell">复制 shell 环境变量</button>
 <pre id="redeem-powershell"></pre><button data-copy="redeem-powershell">复制 PowerShell 环境变量</button></article></section>
 <section id="admin-invites-panel" hidden><h2>管理员邀请码与成员令牌管理</h2>
-<form id="create-invite"><div class="invite-fields"><label>邀请角色<select id="create-role">
-<option>prover</option><option>planner</option><option>trusted_verifier</option></select></label>
+<form id="create-invite"><div class="invite-fields"><label>邀请权限<select id="create-role">
+<option value="prover">无 Planner 权限（可自由选 Prover / Verifier）</option><option value="planner">有 Planner 权限（可自由组合，Verifier 自动可信）</option></select></label>
 <label>可用次数<input id="create-uses" type="number" min="1" max="1000" value="20" required></label>
 <label>有效期（小时）<input id="create-hours" type="number" min="0.01" max="720" step="any" value="48" required></label>
 <label>备注<input id="create-note" maxlength="240"></label></div><button>生成邀请码（免重启生效）</button></form>
@@ -538,8 +543,19 @@ function navigate() {
   const [route, query] = location.hash.slice(1).split('?');
   const [name, id] = route.split('/');
   if (name === 'invite' && query !== undefined) {
-    const code = new URLSearchParams(query).get('code');
+    const params = new URLSearchParams(query);
+    const code = params.get('code');
+    const scope = params.get('scope');
     if (code !== null) el('redeem-code').value = code;
+    if (scope === 'planner') {
+      el('redeem-role-planner').checked = true;
+      el('redeem-role-planner-wrap').hidden = false;
+    } else if (scope === 'prover') {
+      el('redeem-role-planner').checked = false;
+      el('redeem-role-planner-wrap').hidden = true;
+    } else {
+      el('redeem-role-planner-wrap').hidden = false;
+    }
     history.replaceState(null, '', '#invite');
   }
   selectedTask = name === 'workbench' && id ? id : '';
@@ -585,7 +601,7 @@ function buildInvite() {
       commands.push('workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"');
     }
     if ((spec && spec.kind === 'snippet' && spec.transport === 'stdio') || verifier)
-      commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.10.1');
+      commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.11.0');
     if (participant && spec) {
       if (spec.kind === 'command') {
         commands.push(spec.argv.map(part => quoteArg(part.replaceAll('__URL__', mcp))).join(' '));
@@ -696,16 +712,25 @@ el('redeem-form').onsubmit = async event => {
   event.preventDefault();
   const epoch = authEpoch;
   clearRedemption();
+  const picked = [];
+  if (!el('redeem-role-planner-wrap').hidden && el('redeem-role-planner').checked) picked.push('planner');
+  if (el('redeem-role-prover').checked) picked.push('prover');
+  if (el('redeem-role-verifier').checked) picked.push('verifier');
+  if (!picked.length) { el('redeem-error').textContent = '请至少选择一个角色'; return; }
   el('redeem-submit').disabled = true;
   try {
-    const result = await api('/api/invites/redeem', {code:el('redeem-code').value, member_id:el('redeem-member').value});
+    const result = await api('/api/invites/redeem', {code:el('redeem-code').value, member_id:el('redeem-member').value, roles:picked});
     if (epoch !== authEpoch) return;
     el('redeem-code').value = '';
     el('redeem-token').textContent = result.token;
     el('redeem-shell').textContent = 'export PROOFMESH_TOKEN=' + shellQuote(result.token);
     el('redeem-powershell').textContent = '$env:PROOFMESH_TOKEN=' + shellQuote(result.token);
     el('redeem-result').hidden = false;
-    el('invite-role').value = result.role === 'trusted_verifier' ? 'verifier' : result.roles.join('+');
+    const hasPlanner = result.roles.includes('planner'), hasProver = result.roles.includes('prover');
+    const hasVerifier = result.roles.some(r => ['verifier','trusted_verifier','draft_verifier'].includes(r));
+    el('invite-role').value = hasPlanner ? (hasVerifier ? 'planner+verifier' : 'planner')
+      : hasProver ? (hasVerifier ? 'prover+verifier' : 'prover') : 'verifier';
+    el('invite-own').checked = result.roles.includes('draft_verifier');
     el('invite-member').value = result.member_id;
     buildInvite();
     update();
@@ -724,7 +749,8 @@ el('create-invite').onsubmit = async event => {
       expires_hours:Number(el('create-hours').value), note:el('create-note').value});
     if (epoch !== authEpoch || el('admin-invites-panel').hidden) return;
     el('created-code').textContent = result.code;
-    el('created-url').textContent = location.origin + '/live#invite?code=' + encodeURIComponent(result.code);
+    el('created-url').textContent = location.origin + '/live#invite?code=' + encodeURIComponent(result.code)
+      + '&scope=' + encodeURIComponent(roles[0]);
     el('created-result').hidden = false;
     update();
   } catch (e) { if (epoch === authEpoch) el('create-error').textContent = e.message; }
@@ -733,13 +759,25 @@ el('create-invite').onsubmit = async event => {
 function renderCredentials(invites, tokens) {
   const date = value => value == null ? '—' : new Date(value * 1000).toLocaleString();
   const revoke = (label, group, id) => plannerButton(label, '/api/admin/' + group + '/' + encodeURIComponent(id) + '/revoke', () => ({}));
-  drawTable('admin-invites', ['邀请码','角色','已用 / 可用','有效期至','状态','备注','操作'], invites.map(i => [
-    i.code_hint, i.roles.join('+'), i.uses_count + ' / ' + i.max_uses, date(i.expires_at),
+  const trustToggle = t => {
+    const isTrusted = t.roles.includes('trusted_verifier');
+    return plannerButton(isTrusted ? '取消可信' : '设为可信算力',
+      '/api/admin/tokens/' + encodeURIComponent(t.token_id) + '/trust', () => ({trusted: !isTrusted}));
+  };
+  const tokenActions = t => {
+    if (!(t.active && t.source === 'dynamic')) return '—';
+    const box = element('div', '', 'row');
+    if (t.roles.some(r => ['verifier','trusted_verifier','draft_verifier'].includes(r))) box.append(trustToggle(t));
+    box.append(revoke('吊销', 'tokens', t.token_id));
+    return box;
+  };
+  drawTable('admin-invites', ['邀请码','权限','已用 / 可用','有效期至','状态','备注','操作'], invites.map(i => [
+    i.code_hint, i.role === 'planner' ? '有 Planner 权限' : '无 Planner 权限', i.uses_count + ' / ' + i.max_uses, date(i.expires_at),
     i.revoked_at != null ? '已作废' : i.uses_count >= i.max_uses ? '已用完' : i.active ? '有效' : '已过期',
     i.note, i.active ? revoke('作废', 'invites', i.invite_id) : '—']));
   drawTable('admin-tokens', ['成员 ID','角色','来源','令牌提示','最近使用','状态','操作'], tokens.map(t => [
     t.member_id || '单令牌', t.roles.join('+'), t.source === 'dynamic' ? '动态签发' : '静态文件', t.token_hint,
-    date(t.last_used_at), t.active ? '有效' : '已吊销', t.active && t.source === 'dynamic' ? revoke('吊销', 'tokens', t.token_id) : '—']));
+    date(t.last_used_at), t.active ? '有效' : '已吊销', tokenActions(t)]));
   el('admin-invites-panel').hidden = false;
 }
 async function update() {

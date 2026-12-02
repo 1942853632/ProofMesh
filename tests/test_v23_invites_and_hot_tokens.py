@@ -166,9 +166,8 @@ def test_invalid_invite_arguments(service):
 
     for role in ["verifier", "trusted_verifier", "draft_verifier", "admin"]:
         with case_context(role=role):
-            if role != "trusted_verifier":
-                with pytest.raises(ValueError):
-                    service.create_invite(role=role)
+            with pytest.raises(ValueError):
+                service.create_invite(role=role)
             with pytest.raises(ValueError):
                 service.create_invite(roles=["prover", role])
             assert service.list_invites() == []
@@ -202,7 +201,7 @@ def test_cli_management(tmp_path, capsys, monkeypatch):
 
             invite = run("invite", "create", "--role", "planner", "--max-uses", "2", "--note", "hi\x01")
             if source == "url":
-                assert invite["url"] == base + "/live#invite?code=" + invite["code"]
+                assert invite["url"] == base + "/live#invite?code=" + invite["code"] + "&scope=planner"
             assert invite["roles"] == ["planner"] and invite["note"] == "hi"
             assert run("invite", "list") == [{k: v for k, v in invite.items() if k not in {"code", "url"}}]
             status, personal = redeem(base, invite["code"], "cli-member")

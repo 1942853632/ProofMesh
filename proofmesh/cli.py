@@ -328,9 +328,13 @@ def manage_credentials(args):
         if args.action == "revoke":
             path += "/" + quote(args.identifier, safe="") + "/revoke"
             data = {}
+        elif args.action in ("trust", "untrust"):
+            path += "/" + quote(args.identifier, safe="") + "/trust"
+            data = {"trusted": args.action == "trust"}
         result = request_json(args, path, data)
         if args.action == "create":
-            result["url"] = args.url.rstrip("/") + "/live#invite?code=" + quote(result["code"], safe="")
+            result["url"] = (args.url.rstrip("/") + "/live#invite?code=" + quote(result["code"], safe="")
+                             + "&scope=" + quote(args.role, safe=""))
     else:
         with closing(ProofMeshDB(args.db)) as db:
             service = ProofMeshService(db)
@@ -338,6 +342,8 @@ def manage_credentials(args):
                 result = service.create_invite(**data)
             elif args.action == "list":
                 result = service.list_invites() if invites else service.list_member_tokens()
+            elif args.action in ("trust", "untrust"):
+                result = service.set_member_token_trusted(args.identifier, args.action == "trust")
             elif invites:
                 result = service.revoke_invite(args.identifier)
             else:
@@ -669,7 +675,7 @@ def main(argv=None):
     p.add_argument("--force", action="store_true")
     p.add_argument("--print-secrets", action="store_true")
     p.set_defaults(run=init_tokens)
-    for group, actions in (("invite", ("create", "list", "revoke")), ("tokens", ("list", "revoke")),
+    for group, actions in (("invite", ("create", "list", "revoke")), ("tokens", ("list", "revoke", "trust", "untrust")),
                            ("notes", ("list", "post")), ("proposals", ("list", "approve", "reject"))):
         operations = commands.add_parser(group).add_subparsers(dest="action", required=True)
         for action in actions:
@@ -705,11 +711,11 @@ def main(argv=None):
                 p.set_defaults(run=notes)
                 continue
             if action == "create":
-                p.add_argument("--role", choices=("prover", "planner", "trusted_verifier"), default="prover")
+                p.add_argument("--role", choices=("prover", "planner"), default="prover")
                 p.add_argument("--max-uses", type=int, default=1)
                 p.add_argument("--expires-hours", type=float, default=48)
                 p.add_argument("--note", default="")
-            elif action == "revoke":
+            elif action in ("revoke", "trust", "untrust"):
                 p.add_argument("identifier", metavar="invite_id" if group == "invite" else "token_id")
             p.set_defaults(run=manage_credentials)
     for command, handler in (("status", status), ("export-merged", export_merged),

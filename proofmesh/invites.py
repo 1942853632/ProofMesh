@@ -28,7 +28,38 @@ def member_identifier(value):
 
 
 VERIFIER_ROLES = {"verifier", "trusted_verifier", "draft_verifier"}
-INVITE_ROLES = {"prover", "planner", "trusted_verifier"}
+INVITE_ROLES = {"prover", "planner"}
+
+
+def resolve_redeemed_roles(invite_role, requested_roles=None):
+    if requested_roles is None:
+        return invite_role, [invite_role]
+    if not isinstance(requested_roles, (list, tuple)) or not requested_roles or any(
+            not isinstance(r, str) for r in requested_roles):
+        raise ValueError("roles must be a non-empty list of role names")
+    picked = set(requested_roles)
+    if invite_role == "planner":
+        allowed = {"planner", "prover", "verifier", "trusted_verifier"}
+        unknown = picked - allowed
+        if unknown:
+            if unknown & {"admin", "draft_verifier"}:
+                raise PermissionError("invite does not grant requested role")
+            raise ValueError("invalid requested role")
+        primary = "planner" if "planner" in picked else ("prover" if "prover" in picked else None)
+        verifier = "trusted_verifier" if (picked & {"verifier", "trusted_verifier"}) else None
+    else:
+        allowed = {"prover", "verifier", "draft_verifier"}
+        unknown = picked - allowed
+        if unknown:
+            if unknown & {"planner", "admin", "trusted_verifier"}:
+                raise PermissionError("invite does not grant requested role")
+            raise ValueError("invalid requested role")
+        primary = "prover" if "prover" in picked else None
+        verifier = "draft_verifier" if (picked & {"verifier", "draft_verifier"}) else None
+    issued = [r for r in (primary, verifier) if r]
+    if not issued:
+        raise ValueError("select at least one role")
+    return issued[0], sorted(issued)
 
 
 def member_roles(identity):
@@ -114,7 +145,7 @@ class InviteService:
             identity["roles"] = roles
         role, roles = member_roles(identity)
         if role not in INVITE_ROLES or roles != {role} or len(identity.get("roles", [role])) != 1:
-            raise ValueError("invites require a single prover, planner or trusted_verifier role")
+            raise ValueError("invites require a single prover or planner role")
         if type(max_uses) is not int or not 1 <= max_uses <= 1000:
             raise ValueError("max_uses must be an integer from 1 to 1000")
         if expires_hours is not None and (type(expires_hours) not in (int, float) or not 0.01 <= expires_hours <= 720):
@@ -152,7 +183,7 @@ class InviteService:
     def revoke_invite(self, invite_id):
         return self._revoke("invite_codes", INVITE_FIELDS, "invite_id", invite_id)
 
-    def redeem_invite(self, code, member_id, *, reserved_members=()):
+    def redeem_invite(self, code, member_id, *, roles=None, reserved_members=()):
         if not isinstance(code, str) or not code.strip():
             raise ValueError("a non-empty invite code is required")
         member_id = member_identifier(member_id)
@@ -167,6 +198,7 @@ class InviteService:
                 raise PermissionError("invalid, expired, or exhausted invite code")
             if row["role"] not in INVITE_ROLES or json.loads(row["roles"]) != [row["role"]]:
                 raise PermissionError("invite role is no longer available")
+            issued_role, issued_roles = resolve_redeemed_roles(row["role"], roles)
             if member_id.lower() in {m.lower() for m in reserved_members} or conn.execute(
                     """SELECT 1 FROM member_tokens WHERE member_id=? COLLATE NOCASE
                        UNION ALL SELECT 1 FROM tasks WHERE owner_planner=? COLLATE NOCASE
@@ -180,10 +212,11 @@ class InviteService:
             token_hint = hint(token)
             conn.execute("""INSERT INTO member_tokens
                 (token_id,token_hash,token_hint,member_id,role,roles,invite_id,created_by,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?)""", (token_id, digest(token), token_hint, member_id, row["role"], row["roles"],
-                                              row["invite_id"], row["created_by"], now))
+                VALUES(?,?,?,?,?,?,?,?,?)""", (token_id, digest(token), token_hint, member_id, issued_role,
+                                              json.dumps(issued_roles), row["invite_id"], row["created_by"], now))
             return dict(ok=True, token=token, token_id=token_id, token_hint=token_hint, member_id=member_id,
-                        role=row["role"], roles=json.loads(row["roles"]), invite_id=row["invite_id"],
+                        role=issued_role, roles=issued_roles, invite_id=row["invite_id"],
+                        trusted_verifier="trusted_verifier" in issued_roles,
                         notice="This token is shown only once. Save it in PROOFMESH_TOKEN.")
 
     def authenticate_dynamic_token(self, secret):
@@ -199,11 +232,32 @@ class InviteService:
                 conn.execute("""UPDATE member_tokens SET last_used_at=? WHERE token_hash=? AND revoked_at IS NULL
                                 AND (last_used_at IS NULL OR last_used_at<=?)""", (now, hashed, now - 30))
         stored_roles = json.loads(row["roles"])
-        if row["role"] == "trusted_verifier" and stored_roles == ["trusted_verifier"]:
-            return "trusted_verifier", frozenset({"trusted_verifier"}), row["member_id"]
-        roles = frozenset("draft_verifier" if r in VERIFIER_ROLES else r for r in stored_roles)
-        role = "draft_verifier" if row["role"] in VERIFIER_ROLES else row["role"]
+        normalized = ["trusted_verifier" if r == "trusted_verifier"
+                      else ("draft_verifier" if r in VERIFIER_ROLES else r) for r in stored_roles]
+        role, roles = member_roles({"roles": normalized})
         return role, roles, row["member_id"]
+
+    def set_member_token_trusted(self, token_id, trusted):
+        if type(trusted) is not bool:
+            raise ValueError("trusted must be boolean")
+        with self.db.transaction() as conn:
+            now = time.time()
+            row = conn.execute(f"SELECT {TOKEN_FIELDS} FROM member_tokens WHERE token_id=?", (token_id,)).fetchone()
+            if row is None:
+                raise KeyError(token_id)
+            if row["revoked_at"] is not None:
+                raise ValueError("cannot change trust of a revoked token")
+            current = json.loads(row["roles"])
+            if not (set(current) & VERIFIER_ROLES):
+                raise ValueError("token does not include a verifier role")
+            target = "trusted_verifier" if trusted else "draft_verifier"
+            updated = sorted({target if r in VERIFIER_ROLES else r for r in current})
+            new_role, _ = member_roles({"roles": updated})
+            row = conn.execute(f"""UPDATE member_tokens SET role=?, roles=? WHERE token_id=?
+                                   RETURNING {TOKEN_FIELDS}""",
+                               (new_role, json.dumps(updated), token_id)).fetchone()
+            conn.execute("UPDATE verifier_workers SET trusted=? WHERE member_id=?", (int(trusted), row["member_id"]))
+            return metadata(row, now)
 
     def list_member_tokens(self, *, static_identities=()):
         with self.db.transaction(write=False) as conn:

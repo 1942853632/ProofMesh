@@ -124,7 +124,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.trusted_verifier = (member is None or bool(roles & {"verifier", "trusted_verifier", "admin"}))
             if matched is None and supplied.startswith(b"Bearer "):
                 matched = self.server.service.authenticate_dynamic_token(self.headers["Authorization"][7:])
-                if matched is not None and matched[0] == "trusted_verifier" and matched[1] == frozenset({"trusted_verifier"}):
+                if matched is not None and "trusted_verifier" in matched[1]:
                     self.trusted_verifier = True
             if matched is None:
                 if public_live and self.server.public_dashboard:
@@ -239,6 +239,7 @@ class Handler(BaseHTTPRequestHandler):
         if redeem and not self.server.allow_invite_attempt(self._client_ip()):
             return self.reply(429, {"error": "too many invite attempts; try again later"})
         revoke = re.fullmatch(r"/api/admin/(invites|tokens)/([^/]+)/revoke", path)
+        trust = re.fullmatch(r"/api/admin/tokens/([^/]+)/trust", path)
         create_invite = path == "/api/admin/invites"
         node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release|routing)", path)
         policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
@@ -248,7 +249,7 @@ class Handler(BaseHTTPRequestHandler):
         job_route = re.fullmatch(r"/api/verifiers/jobs/([^/]+)/(heartbeat|complete)", path)
         worker_route = path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim") or job_route
         if (path not in ("/mcp", "/api/tasks") and not
-                (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or create_invite or revoke)):
+                (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or create_invite or revoke or trust)):
             return self.reply(404, {"error": "not found"})
         if (review and not self.server.allow_agent_approve_replan and self.role != "admin"
                 and (self.role, self.member_id) != ("planner", None)):
@@ -277,7 +278,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(202 if response is None else 200, response, mcp=True)
         try:
             if redeem:
-                if not isinstance(data, dict) or set(data) != {"code", "member_id"}:
+                if not isinstance(data, dict) or not ({"code", "member_id"} <= set(data) <= {"code", "member_id", "roles"}):
                     raise ValueError("expected code and member_id")
                 return self.reply(201, service.redeem_invite(**data, reserved_members=self.server.reserved_members))
             if create_invite:
@@ -287,6 +288,10 @@ class Handler(BaseHTTPRequestHandler):
             if revoke:
                 method = service.revoke_invite if revoke[1] == "invites" else service.revoke_member_token
                 return self.reply(200, method(revoke[2]))
+            if trust:
+                if not isinstance(data, dict) or set(data) != {"trusted"} or type(data["trusted"]) is not bool:
+                    raise ValueError("expected boolean trusted")
+                return self.reply(200, service.set_member_token_trusted(trust[1], data["trusted"]))
             service.check_submission_credentials(data)
             if proposals or review:
                 if not isinstance(data, dict):

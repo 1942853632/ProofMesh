@@ -299,20 +299,31 @@ def test_v2101_audit_polish(tmp_path, capsys):
         assert cli.main(["proposals", "approve", "p1", "--db", str(tmp_path / "polish.db"),
                          "--task-id", "owned", "--l1-sandbox", "none"]) == 1
         assert "unsandboxed L1" in capsys.readouterr().err
-        # Admin can issue a verifier-only trusted_verifier invite (authoritative worker access, blocked from tasks/MCP, revocable).
+        # Two-tier flexible invites: non-planner invite allows prover/verifier combos (default draft_verifier + admin one-click trust);
+        # planner invite allows planner/prover/verifier combos with automatic trusted_verifier.
         service.verifier = RemoteVerifier(service.db, "mock")
-        v_invite = service.create_invite(role="trusted_verifier", max_uses=1)["code"]
-        v_redeem = service.redeem_invite(v_invite, "leanbox")
-        assert v_redeem["role"] == "trusted_verifier" and v_redeem["roles"] == ["trusted_verifier"]
+        p_inv = service.create_invite(role="prover", max_uses=5)["code"]
+        with pytest.raises(PermissionError, match="does not grant"):
+            service.redeem_invite(p_inv, "badplan", roles=["planner"])
+        v_only = service.redeem_invite(p_inv, "leanbox", roles=["verifier"])
+        assert v_only["role"] == "draft_verifier" and v_only["roles"] == ["draft_verifier"]
+        pl_inv = service.create_invite(role="planner", max_uses=5)["code"]
+        pl_combo = service.redeem_invite(pl_inv, "mathlead", roles=["planner", "prover", "verifier"])
+        assert pl_combo["role"] == "planner" and set(pl_combo["roles"]) == {"planner", "trusted_verifier"}
         with service.db.transaction() as conn:
             conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier)
                             VALUES('authjob','L1','mock','theorem t : True := by trivial',0,'AUTHORITATIVE')""")
         with team_server(service, tokens) as base:
-            vtok = v_redeem["token"]
+            vtok = v_only["token"]
             assert request(base, "/api/tasks", token=vtok)[0] == 403
             status, live = request(base, "/api/cluster/live", token=vtok)
             assert status == 200 and live["recent_activity"]["recent_notes"] == []
+            # Initially draft_verifier cannot claim AUTHORITATIVE job.
+            status, claimed = request(base, "/api/verifiers/jobs/claim", dict(worker_id="leanbox", backend="mock"), vtok)
+            assert status == 200 and claimed["job"] is None
+            # Admin promotes leanbox to trusted_verifier live without restart.
+            service.set_member_token_trusted(v_only["token_id"], True)
             status, claimed = request(base, "/api/verifiers/jobs/claim", dict(worker_id="leanbox", backend="mock"), vtok)
             assert status == 200 and claimed["job"]["job_id"] == "authjob"
-            service.revoke_member_token(v_redeem["token_id"])
+            service.revoke_member_token(v_only["token_id"])
             assert request(base, "/api/health", token=vtok)[0] == 401

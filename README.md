@@ -37,7 +37,7 @@ proofmesh live --db team.sqlite3 --json       # 离线快照
 
 ```sh
 proofmesh upgrade --url "$PROOFMESH_URL" --check  # 查询 Host 版本
-proofmesh upgrade --version 2.10.1                # 安装指定发布版
+proofmesh upgrade --version 2.11.0                # 安装指定发布版
 proofmesh upgrade --source ./ProofMesh            # 安装本地可信工作副本
 proofmesh verifier-worker --url "$PROOFMESH_URL" --auto-update
 ```
@@ -119,7 +119,7 @@ claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,
 
 ## Cursor
 
-使用 stdio 时，请在自己的虚拟环境中手动运行 `python -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.10.1`，再在专用空目录配置 `proofmesh-mcp-stdio`。将 Cursor 的可用工具限制为 ProofMesh MCP。
+使用 stdio 时，请在自己的虚拟环境中手动运行 `python -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.11.0`，再在专用空目录配置 `proofmesh-mcp-stdio`。将 Cursor 的可用工具限制为 ProofMesh MCP。
 
 在 `.cursor/mcp.json` 的 `mcpServers.proofmesh.url` 中填写团队 MCP 地址。私有服务的鉴权和 stdio 配置见[成员接入指南](docs/MEMBER_ONBOARDING.md#cursor)。
 
