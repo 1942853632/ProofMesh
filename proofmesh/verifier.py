@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from .guard import check_lean_source, normalize_sublemma_hygiene, signature_present
+from .guard import check_lean_source, normalize_sublemma_hygiene, signature_present, visible_source
 from .local_config import build_lean_env, find_lake_in_dir
 
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
@@ -79,7 +79,7 @@ def _probe(command, systemd=False):
         return False
 
 
-def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_limit, use_systemd_scope=True):
+def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_limit, timeout=None, use_systemd_scope=True):
     env = build_lean_env(lean_bin, temp_home="/tmp")
     command = []
     systemd = shutil.which("systemd-run", path=env["PATH"])
@@ -87,7 +87,7 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
         command += [systemd, "--user", "--quiet", "--scope", "-p", f"MemoryMax={memory.upper()}",
                     "-p", "MemorySwapMax=0", "-p", f"TasksMax={pids_limit}"]
     command += ["bwrap", "--unshare-all", "--clearenv", "--ro-bind", "/", "/", "--dev", "/dev",
-                "--proc", "/proc", "--tmpfs", "/tmp"]
+                "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent"]
     # A test or operator project may itself live under the private tmpfs mount.
     for directory in (project_dir, lean_bin):
         if directory and Path("/tmp") in Path(directory).resolve().parents:
@@ -99,7 +99,11 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
     if project_dir:
         command += ["--chdir", str(Path(project_dir).resolve())]
     lake = find_lake_in_dir(lean_bin) or "lake"
-    return [*command, lake, "env", "lean", *LEAN_OPTIONS, "/tmp/proof.lean"]
+    inner = [lake, "env", "lean", *LEAN_OPTIONS, "/tmp/proof.lean"]
+    if timeout is not None:
+        timeout_bin = shutil.which("timeout", path=env["PATH"]) or "timeout"
+        inner = [timeout_bin, "--kill-after=5", str(timeout), *inner]
+    return [*command, *inner]
 
 
 def build_l2_command(source_path, image, timeout=900):
@@ -130,8 +134,8 @@ def run_toolkit_guards(source_path, *, module, rel_path, community_imports=(),
                           env=build_lean_env(), capture_output=True, text=True, timeout=120, check=True)
 
 
-def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None):
-    env = build_lean_env(lean_bin)
+def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=None):
+    env = build_lean_env(lean_bin, temp_home=temp_home)
     if Path(cmd[0]).name == "systemd-run":
         env = _scope_env(env)
     if os.name == "nt":
@@ -261,6 +265,11 @@ class Verifier(VerificationChecks):
             declaration = re.match(r"theorem ([A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*)(?=\s)", signature or "")
             if declaration:
                 audit_target = declaration[1]
+                if audit_target == "goal":
+                    visible = visible_source(source)
+                    ns = visible and re.search(r"^\s*namespace\s+(ProofMesh\.Node_[A-Za-z0-9_]+)\s*$", visible, re.M)
+                    if ns:
+                        audit_target = f"{ns.group(1)}.goal"
             else:
                 errors.append("strict verification requires an audit target or a frozen theorem signature")
         compiled = False
@@ -304,9 +313,12 @@ class Verifier(VerificationChecks):
     def _compile(self, source, l2, allow_sorry, audit_target=None):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as output:
             path = Path(tmp, "Proof.lean")
+            home_dir = Path(tmp, "home")
+            home_dir.mkdir()
             if audit_target:
                 source += f"\n#print axioms {audit_target}\n"
             path.write_text(source, encoding="utf-8")
+            use_local_wait4 = not l2
             if l2:
                 # The container runs as an unprivileged user.
                 path.chmod(0o644)
@@ -314,20 +326,26 @@ class Verifier(VerificationChecks):
                 cmd = build_l2_command(path, self.l2_image, timeout=self.l2_timeout - grace)
             elif self.active_sandbox == "docker":
                 path.chmod(0o644)
-                cmd = build_l1_docker_command(path, self.l1_image, timeout=self.l1_timeout,
+                grace = min(15, max(1, self.l1_timeout // 10))
+                cmd = build_l1_docker_command(path, self.l1_image, timeout=max(1, self.l1_timeout - grace),
                                               memory=self.l1_memory_limit, cpus=self.l1_cpus,
                                               pids_limit=self.l1_pids_limit)
+                use_local_wait4 = False
             elif self.active_sandbox == "bwrap":
+                grace = min(15, max(1, self.l1_timeout // 10))
                 cmd = build_l1_bwrap_command(path, lean_bin=self.lean_bin, project_dir=self.project_dir,
-                                             memory=self.l1_memory_limit, pids_limit=self.l1_pids_limit)
+                                             memory=self.l1_memory_limit, pids_limit=self.l1_pids_limit,
+                                             timeout=max(1, self.l1_timeout - grace))
             else:
                 cmd = ["lake", "env", "lean", *LEAN_OPTIONS, str(path)]
             code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
-                                      timeout=self.l2_timeout if l2 else self.l1_timeout, local=not l2,
-                                      lean_bin=self.lean_bin)
+                                      timeout=self.l2_timeout if l2 else self.l1_timeout, local=use_local_wait4,
+                                      lean_bin=self.lean_bin, temp_home=home_dir)
             output.seek(0)
             diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
             if code:
+                if code == 137 and not diagnostic.strip():
+                    return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, peak
                 lean_error = code == 1 and bool(re.search(r"\.lean:\d+:\d+: error", diagnostic))
                 return [diagnostic or f"compiler process exited with code {code}"], lean_error, peak
             if not allow_sorry:

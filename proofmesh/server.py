@@ -443,8 +443,11 @@ def main(argv=None):
             multi_member = bool(args.token or tokens or args.public_dashboard or issued
                                 or args.host not in ("localhost", "127.0.0.1", "::1"))
             verifier = Verifier(args.verifier_backend or config.get("backend"), max_concurrency=concurrency,
-                                require_l1_sandbox=multi_member, unsafe_host_l1=args.unsafe_host_l1,
-                                l1_sandbox=args.l1_sandbox, l1_image=args.l1_image, l1_memory_limit=args.l1_memory_limit,
+                                require_l1_sandbox=multi_member,
+                                unsafe_host_l1=bool(args.unsafe_host_l1 or config.get("unsafe_host_l1")),
+                                l1_sandbox=args.l1_sandbox or config.get("l1_sandbox"),
+                                l1_image=args.l1_image or config.get("l1_image"),
+                                l1_memory_limit=args.l1_memory_limit or config.get("l1_memory_limit"),
                                 project_dir=paths["lean_project"], lean_bin=paths["lean_bin"],
                                 l2_image=args.l2_image or config.get("l2_image"), toolkit_dir=paths["toolkit_dir"],
                                 goldbach_repo=paths["goldbach_repo"], **timeouts)
