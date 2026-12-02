@@ -7,6 +7,8 @@ from urllib.error import HTTPError
 
 import pytest
 
+from suite_helpers import case_context, mock_service
+
 from proofmesh import cli
 from proofmesh.db import SCHEMA, ProofMeshDB
 from proofmesh.demo_task import MODULE
@@ -64,38 +66,36 @@ def test_time_verifications_and_retry(svc, monkeypatch):
     assert sessions(svc)[1]["outcome"] == "VERIFIED"
 
 
-@pytest.mark.parametrize("usage,expected", [
-    ({}, (0, 0, 0)), (dict(tokens_used=17), (0, 0, 17)),
-    (dict(input_tokens=4, output_tokens=5), (4, 5, 9)),
-    (dict(tokens_used=10, input_tokens=4, output_tokens=5), (4, 5, 10)),
-    (dict(output_tokens=0), (0, 0, 0)),
-])
-def test_optional_usage(usage, expected):
-    assert validate_token_usage(**usage) == expected
-
-
-@pytest.mark.parametrize("usage", [
-    dict(tokens_used=True), dict(input_tokens=False), dict(output_tokens=-1), dict(input_tokens=3.5),
-    dict(tokens_used=2**62 + 1), dict(tokens_used=3, input_tokens=2, output_tokens=2),
-])
-def test_invalid_usage_is_atomic_and_precedes_compile(svc, monkeypatch, usage):
+def test_invalid_usage_is_atomic_and_precedes_compile(svc, monkeypatch):
     svc.create_task(**TASK)
     svc.claim_node("root", "x")
     monkeypatch.setattr(svc.verifier, "verify", lambda *a, **kw: pytest.fail("invalid usage reached verifier"))
     before = sessions(svc)
-    for method, args, kw in [
-        (svc.submit_proof, ("root", "x", "by trivial"), {}),
-        (svc.submit_refinement, ("root", "x", children("a", "b"), "by exact a"), {}),
-        (svc.save_checkpoint, ("root", "x", "a"), {"release": True}),
-        (svc.report_failure, ("root", "x", "LOCAL_STUCK", "stuck"), {}),
-        (svc.replan_node, ("root",), {"proof_body": "by trivial"}),
+    for usage in [
+        dict(tokens_used=True), dict(input_tokens=False), dict(output_tokens=-1), dict(input_tokens=3.5),
+        dict(tokens_used=2**62 + 1), dict(tokens_used=3, input_tokens=2, output_tokens=2),
     ]:
-        with pytest.raises(ValueError, match="token"):
-            method(*args, **kw, **usage)
-    assert sessions(svc) == before
+        with case_context(usage=usage):
+            for method, args, kw in [
+                (svc.submit_proof, ("root", "x", "by trivial"), {}),
+                (svc.submit_refinement, ("root", "x", children("a", "b"), "by exact a"), {}),
+                (svc.save_checkpoint, ("root", "x", "a"), {"release": True}),
+                (svc.report_failure, ("root", "x", "LOCAL_STUCK", "stuck"), {}),
+                (svc.replan_node, ("root",), {"proof_body": "by trivial"}),
+            ]:
+                with pytest.raises(ValueError, match="token"):
+                    method(*args, **kw, **usage)
+            assert sessions(svc) == before
 
 
 def test_token_boundary_roundtrips_and_accumulates(svc):
+    for usage, expected in [
+        ({}, (0, 0, 0)), (dict(tokens_used=17), (0, 0, 17)),
+        (dict(input_tokens=4, output_tokens=5), (4, 5, 9)),
+        (dict(tokens_used=10, input_tokens=4, output_tokens=5), (4, 5, 10)),
+        (dict(output_tokens=0), (0, 0, 0)),
+    ]:
+        assert validate_token_usage(**usage) == expected, usage
     svc.create_task(**TASK)
     svc.claim_node("root", "x")
     maximum = 2**62
@@ -137,23 +137,25 @@ def test_slots_current_impact_and_global_grouping(svc, monkeypatch):
     assert svc.get_task_credits("toy") == credits
 
 
-@pytest.mark.parametrize("finisher,expected", [("bob", 1), ("alice:other", 0)])
-def test_handoff_dedup_and_version(svc, finisher, expected):
-    svc.create_task(**TASK)
-    for slot in ("alice:a", "alice:b"):
-        svc.claim_node("root", slot)
-        svc.save_checkpoint("root", slot, "", note="use True.intro", release=True)
-    svc.claim_node("root", "empty")
-    svc.save_checkpoint("root", "empty", "  ", release=True)
-    svc.claim_node("root", finisher)
-    svc.submit_proof("root", finisher, "by trivial")
-    rows = members(svc)
-    assert rows[finisher.split(":")[0]]["verified_leaves"] == 1
-    assert rows["alice"]["assisted_handoffs"] == expected
-    assert rows["alice"]["impact_score"] >= 3
-    assert rows["empty"]["assisted_handoffs"] == 0
-    svc.replan_node("root", proof_body="by trivial", contributor="new")
-    assert members(svc)["alice"]["assisted_handoffs"] == 0
+def test_handoff_dedup_and_version(tmp_path, monkeypatch):
+    monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
+    for finisher, expected in [("bob", 1), ("alice:other", 0)]:
+        with mock_service(tmp_path / f"handoff-{expected}.db", lease_ttl=1500) as svc:
+            svc.create_task(**TASK)
+            for slot in ("alice:a", "alice:b"):
+                svc.claim_node("root", slot)
+                svc.save_checkpoint("root", slot, "", note="use True.intro", release=True)
+            svc.claim_node("root", "empty")
+            svc.save_checkpoint("root", "empty", "  ", release=True)
+            svc.claim_node("root", finisher)
+            svc.submit_proof("root", finisher, "by trivial")
+            rows = members(svc)
+            assert rows[finisher.split(":")[0]]["verified_leaves"] == 1
+            assert rows["alice"]["assisted_handoffs"] == expected
+            assert rows["alice"]["impact_score"] >= 3
+            assert rows["empty"]["assisted_handoffs"] == 0
+            svc.replan_node("root", proof_body="by trivial", contributor="new")
+            assert members(svc)["alice"]["assisted_handoffs"] == 0
 
 
 def test_replan_reports_and_pruning(svc, monkeypatch, checked_failure):

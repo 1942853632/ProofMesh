@@ -6,34 +6,24 @@ import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
 
+from suite_helpers import case_context
+
+from test_v02_ops import team_server as serving
 from test_v28_p0_security_2_4 import peer_value
 
 from proofmesh.db import ProofMeshDB
 from proofmesh.guard import check_lean_source
 from proofmesh.import_gap import load_goldbach_lease
 from proofmesh.rpc import PLANNER_TOOLS
-from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
-
-
-@contextmanager
-def serving(service, **credentials):
-    with ProofMeshHTTPServer(("127.0.0.1", 0), service, **credentials) as server:
-        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
-        worker.start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}"
-        finally:
-            server.shutdown()
-            worker.join()
 
 
 def post(base, path, body, *, token=None, headers=None):
@@ -199,6 +189,7 @@ def test_mid_compile_fence(service, monkeypatch, replacement):
                 assert call(base, "save_checkpoint", **new_owner, partial_code="True.intro")["saved"]
             else:
                 time.sleep(max(0, first["lease_expires_at"] - time.time()) + 0.15)
+                assert service.db.reclaim_expired_leases() == 0
                 assert not call(base, "list_open_nodes", task_id="test")
         finally:
             finish.set()
@@ -341,12 +332,7 @@ def test_real_goldbach_catalogues(tmp_path, capsys):
               f"{normalized} normalized, 0 failures", flush=True)
 
 
-@pytest.mark.parametrize(("statement", "helpers", "body"), [
-    ("∀ x : Bool, x = x", "private abbrev Bool := Unit", "by intro x; rfl"),
-    ("True", "variable (index : Nat)\ninclude index", "by trivial"),
-    ("True", "private abbrev True := (1 : Nat) = 1", "by rfl"),
-])
-def test_frozen_helper_contract(tmp_path, statement, helpers, body):
+def test_frozen_helper_contract(tmp_path):
     """Both candidate propositions are inhabited. Their exported types must still match."""
     import shutil
     import subprocess
@@ -358,7 +344,13 @@ def test_frozen_helper_contract(tmp_path, statement, helpers, body):
     version = subprocess.check_output(["lake", "env", "lean", "--version"], cwd=tmp_path, text=True)
     assert "version 4.36.0," in version
     verifier = Verifier("lean", project_dir=tmp_path)
-    source, sig = obligation("goal", statement, [], body, node_id="sample", helpers=helpers)
-    result = verifier.verify(source, sig)
-    assert result.guard_ok and result.compiler_checked
-    assert not result.ok and "proofMeshFrozenType" in result.diagnostic, result.diagnostic
+    for statement, helpers, body in [
+        ("∀ x : Bool, x = x", "private abbrev Bool := Unit", "by intro x; rfl"),
+        ("True", "variable (index : Nat)\ninclude index", "by trivial"),
+        ("True", "private abbrev True := (1 : Nat) = 1", "by rfl"),
+    ]:
+        with case_context(statement=statement, helpers=helpers):
+            source, sig = obligation("goal", statement, [], body, node_id="sample", helpers=helpers)
+            result = verifier.verify(source, sig)
+            assert result.guard_ok and result.compiler_checked
+            assert not result.ok and "proofMeshFrozenType" in result.diagnostic, result.diagnostic

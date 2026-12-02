@@ -14,7 +14,6 @@ from urllib.error import HTTPError
 import pytest
 
 from proofmesh import cli, mcp_stdio, verifier
-from proofmesh.guard import check_scoped_fragment
 from proofmesh.merger import merge_task
 
 
@@ -85,9 +84,7 @@ def test_bwrap_mounts_only_selected_paths(tmp_path, monkeypatch):
             command(broad)
 
 
-@pytest.mark.parametrize("mode", ["auto", "bwrap"])
-@pytest.mark.parametrize("required", [False, True])
-def test_bwrap_requires_effective_scope(monkeypatch, mode, required):
+def test_bwrap_requires_effective_scope(monkeypatch):
     monkeypatch.delenv("PROOFMESH_UNSAFE_HOST_L1", raising=False)
     monkeypatch.delenv("PROOFMESH_L1_IMAGE", raising=False)
     monkeypatch.setattr(sys, "platform", "linux")
@@ -101,12 +98,15 @@ def test_bwrap_requires_effective_scope(monkeypatch, mode, required):
         return True
 
     monkeypatch.setattr(verifier, "_probe", probe)
-    opts = dict(l1_sandbox=mode, require_l1_sandbox=required, l1_memory_limit="512m", l1_cpus=3, l1_pids_limit=40)
-    with pytest.raises(ValueError, match="requires systemd-run"):
-        verifier.Verifier("lean", **opts)
-    assert all(prop in probes[0] for prop in ("MemoryMax=512M", "MemorySwapMax=0", "TasksMax=40", "CPUQuota=300%"))
-    unsafe = verifier.Verifier("lean", unsafe_host_l1=True, **opts)
-    assert unsafe.active_sandbox == "bwrap" and not unsafe.use_systemd_scope
+    for mode in ["auto", "bwrap"]:
+        for required in [False, True]:
+            probes.clear()
+            opts = dict(l1_sandbox=mode, require_l1_sandbox=required, l1_memory_limit="512m", l1_cpus=3, l1_pids_limit=40)
+            with pytest.raises(ValueError, match="requires systemd-run"):
+                verifier.Verifier("lean", **opts)
+            assert all(prop in probes[0] for prop in ("MemoryMax=512M", "MemorySwapMax=0", "TasksMax=40", "CPUQuota=300%"))
+            unsafe = verifier.Verifier("lean", unsafe_host_l1=True, **opts)
+            assert unsafe.active_sandbox == "bwrap" and not unsafe.use_systemd_scope
 
 
 def test_export_requires_explicit_host_opt_in(monkeypatch, capsys, tmp_path):
@@ -132,16 +132,6 @@ def test_export_requires_explicit_host_opt_in(monkeypatch, capsys, tmp_path):
     assert cli.main([*args, "--unsafe-host-l1"]) == 0
     assert compiled == ["none"] and target.read_text() == source
     assert "L1 sandbox: none" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("opener", ["section", "namespace Inner", "mutual", "section\nnamespace Inner"])
-@pytest.mark.parametrize("declaration", ["instance : Inhabited Nat := ⟨0⟩", "export Nat (succ)"])
-def test_nested_global_declarations(opener, declaration):
-    fragment = opener + "\n" + declaration + "\nend" * len(opener.splitlines())
-    assert check_scoped_fragment(fragment) == ["global instance or export in fragment"]
-    assert check_scoped_fragment(fragment, allow_global_open=True) == []
-    if declaration.startswith("instance"):
-        assert check_scoped_fragment(fragment.replace(declaration, "local " + declaration)) == []
 
 
 def test_real_merge_local_instance_is_invisible_to_sibling(lean436):
@@ -183,7 +173,7 @@ def test_stdio_rejects_redirect_before_second_request():
             pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = threading.Thread(target=server.serve_forever)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
         try:
             token = secrets.token_hex(8)

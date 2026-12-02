@@ -6,6 +6,8 @@ from contextlib import closing
 
 import pytest
 
+from suite_helpers import case_context
+
 from proofmesh import cli, server
 from proofmesh.db import ProofMeshDB
 from proofmesh.model_tiers import classify_model, load_tier_overrides, tier_distance
@@ -23,28 +25,34 @@ def service():
         yield ProofMeshService(db, Verifier("mock"))
 
 
-@pytest.mark.parametrize("tier,models", [
-    ("S", ["gpt-6.2-astra", "gemini-4-neon", "claude-fable-5-2", "openai/gpt-6.2-astra", "gemini-neon",
-           "CODEX/GPT_6.1_SOL-xhigh", "claude-opus-5-5", "claude-fable-5.2", "claude-opus-5.5"]),
-    ("A", ["gemini-4-carbon", "gpt-6.1-terra", "gemini-4-hydrogen", "deepseek-v4-pro-max-high"]),
-    ("B", ["kimi-k3.1-pro", "moonshot/k3.1-pro", "deepseek-v4-pro", "claude-opus-5", "deepseek-v4-flash-max", "tencent-hunyuan-hy"]),
-    ("C", ["deepseek-flash", "deepseek-v4.1-flash", "big fat fish v4.1-flash", "glm-5.3", "qwen4-max",
-           "deepseek-v4.1-flash-free", "deepseek-flash-preview", "qwen3.8-max-high"]),
-    ("U", ["gpt-5.4", "o3", "deepseek-r1", "gpt-4o-mini", "unknown", "unlisted-model", "claude-haiku-4-5",
-           "gemini-2.5-flash", "qwen3-max-high", "claude-opus-4.6"]),
-])
-def test_catalog_and_fallbacks(tier, models):
-    for model in models:
-        result = classify_model(model)
-        assert result["model_id"] == model and result["tier"] == tier
-        assert result["rank"] == "UCBAS".index(tier)
-        assert result["benchmark_sources"] == ["FrontierMath v2 (Epoch AI)", "MathArena (ETH Zurich)"]
+def test_catalog_and_fallbacks():
+    for tier, models in [
+        ("S", ["gpt-6.2-astra", "gemini-4-neon", "claude-fable-5-2", "openai/gpt-6.2-astra", "gemini-neon",
+               "CODEX/GPT_6.1_SOL-xhigh", "claude-opus-5-5", "claude-fable-5.2", "claude-opus-5.5"]),
+        ("A", ["gemini-4-carbon", "gpt-6.1-terra", "gemini-4-hydrogen", "deepseek-v4-pro-max-high"]),
+        ("B", ["kimi-k3.1-pro", "moonshot/k3.1-pro", "deepseek-v4-pro", "claude-opus-5", "deepseek-v4-flash-max", "tencent-hunyuan-hy"]),
+        ("C", ["deepseek-flash", "deepseek-v4.1-flash", "big fat fish v4.1-flash", "glm-5.3", "qwen4-max",
+               "deepseek-v4.1-flash-free", "deepseek-flash-preview", "qwen3.8-max-high"]),
+        ("U", ["gpt-5.4", "o3", "deepseek-r1", "gpt-4o-mini", "unknown", "unlisted-model", "claude-haiku-4-5",
+               "gemini-2.5-flash", "qwen3-max-high", "claude-opus-4.6"]),
+    ]:
+        for model in models:
+            result = classify_model(model)
+            assert result["model_id"] == model and result["tier"] == tier, model
+            assert result["rank"] == "UCBAS".index(tier)
+            assert result["benchmark_sources"] == ["FrontierMath v2 (Epoch AI)", "MathArena (ETH Zurich)"]
     assert classify_model("Google/Gemini_Neon-medium")["canonical_model"] == "gemini-4-neon"
     assert classify_model("tencent-hunyuan-hy")["canonical_model"] == "hy4-preview"
 
 
 def test_host_overrides_cli_and_unknown_distance(tmp_path, monkeypatch, capsys):
     file = tmp_path / "tiers.json"
+    for content in ['[]', '{"":"S"}', '{"x":"U"}', '{"x":2}', '{"bad[":"B"}',
+        '{"x":"B","x":"A"}', '{"gemini-neon":"C","gemini-4-neon":"S"}']:
+        with case_context(content=content):
+            file.write_text(content, encoding="utf-8")
+            with pytest.raises(ValueError):
+                load_tier_overrides(file)
     file.write_text('{"lab-*":"B","LAB_PRO":"A","gemini-neon":"C","o4-mini":"S"}', encoding="utf-8")
     monkeypatch.setenv("PROOFMESH_MODEL_TIERS_FILE", str(file))
     with closing(ProofMeshDB(":memory:")) as db:
@@ -63,15 +71,6 @@ def test_host_overrides_cli_and_unknown_distance(tmp_path, monkeypatch, capsys):
     assert [tier_distance("U", d) for d in ("hard", "normal", "chore")] == [2, 0, 0]
     assert tier_distance("U", "chore", "A") == 2
     assert tier_distance("C", "hard", "C") == 0
-
-
-@pytest.mark.parametrize("content", ['[]', '{"":"S"}', '{"x":"U"}', '{"x":2}', '{"bad[":"B"}',
-                                     '{"x":"B","x":"A"}', '{"gemini-neon":"C","gemini-4-neon":"S"}'])
-def test_invalid_overrides(tmp_path, content):
-    file = tmp_path / "tiers.json"
-    file.write_text(content, encoding="utf-8")
-    with pytest.raises(ValueError):
-        load_tier_overrides(file)
 
 
 def test_dispatch_order_and_eligibility(service):
@@ -169,13 +168,16 @@ def test_upgrade_existing_v24_nodes(tmp_path):
         svc.create_task(**task("existing", count=2))
         svc.claim_node("existing0", "p", model_id="o3")
     with closing(sqlite3.connect(path)) as conn:
-        for field in ("difficulty", "min_tier", "preferred_tier"):
+        conn.execute("DROP TABLE replan_proposals")
+        for field in ("difficulty", "min_tier", "preferred_tier", "replan_count"):
             conn.execute(f"ALTER TABLE nodes DROP COLUMN {field}")
         conn.commit()
     for _ in range(2):
         with closing(ProofMeshDB(path)) as db:
             svc = ProofMeshService(db, Verifier("mock"))
-            nodes = svc.get_task_overview("existing")["nodes"]
+            overview = svc.get_task_overview("existing")
+            nodes = overview["nodes"]
+            assert nodes[0]["replan_count"] == 0 and overview["pending_proposals"] == []
             assert all((n["difficulty"], n["min_tier"], n["preferred_tier"]) == ("normal", None, None) for n in nodes)
             assert nodes[1]["status"] == "LEASED" and nodes[1]["claimed_by"] == "p"
             assert svc.get_dispatch_queue()["queue"][0]["node_id"] == "existing1"

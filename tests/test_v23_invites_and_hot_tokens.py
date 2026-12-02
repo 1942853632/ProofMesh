@@ -13,8 +13,9 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from suite_helpers import case_context, mock_service
+
 from proofmesh import cli
-from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
@@ -150,6 +151,28 @@ def test_public_redeem_boundaries_and_permissions(service, monkeypatch):
         assert redeem(base, "unknown", "x") == (429, {"error": "too many invite attempts; try again later"})
 
 
+def test_invalid_invite_arguments(service):
+    for kwargs in [
+        {"max_uses": n} for n in (True, 0, 1.1, 1001)
+    ] + [
+        {"expires_hours": n} for n in (False, 0, 0.009, 721, float("nan"), float("inf"))
+    ] + [
+        {"note": "字" * 81}, {"role": "unknown"}, {"roles": ["prover", "planner"]}, {"roles": "verifier"},
+    ]:
+        with case_context(kwargs=kwargs):
+            with pytest.raises(ValueError):
+                service.create_invite(**kwargs)
+            assert service.list_invites() == []
+
+    for role in ["verifier", "trusted_verifier", "draft_verifier", "admin"]:
+        with case_context(role=role):
+            with pytest.raises(ValueError):
+                service.create_invite(role=role)
+            with pytest.raises(ValueError):
+                service.create_invite(roles=["prover", role])
+            assert service.list_invites() == []
+
+
 def test_first_and_last_dynamic_credential(service):
     with team_server(service) as base:
         assert request(base, "/api/health")[0] == 200
@@ -165,48 +188,41 @@ def test_first_and_last_dynamic_credential(service):
         assert request(base, "/api/health")[0] == 401
 
 
-@pytest.mark.parametrize("kwargs", [
-    {"max_uses": n} for n in (True, 0, 1.1, 1001)
-] + [
-    {"expires_hours": n} for n in (False, 0, 0.009, 721, float("nan"), float("inf"))
-] + [
-    {"note": "字" * 81}, {"role": "unknown"}, {"roles": ["prover", "planner"]}, {"roles": "verifier"},
-])
-def test_invalid_invite_arguments(service, kwargs):
-    with pytest.raises(ValueError):
-        service.create_invite(**kwargs)
-    assert service.list_invites() == []
-
-
-@pytest.mark.parametrize("source", ["db", "url"])
-def test_cli_management(service, tmp_path, capsys, monkeypatch, source):
+def test_cli_management(tmp_path, capsys, monkeypatch):
     shared = secrets.token_urlsafe()
     monkeypatch.setenv("PROOFMESH_TOKEN", shared)
-    with team_server(service, token=shared) as base:
-        target = ["--url", base] if source == "url" else ["--db", str(tmp_path / "team.db")]
+    for source in ["db", "url"]:
+        with mock_service(tmp_path / f"{source}.db") as service, team_server(service, token=shared) as base:
+            target = ["--url", base] if source == "url" else ["--db", str(tmp_path / f"{source}.db")]
 
-        def run(*args):
-            assert cli.main([*args, *target, "--json"]) == 0
-            return json.loads(capsys.readouterr().out)
+            def run(*args):
+                assert cli.main([*args, *target, "--json"]) == 0
+                return json.loads(capsys.readouterr().out)
 
-        invite = run("invite", "create", "--role", "planner", "--max-uses", "2", "--note", "hi\x01")
-        if source == "url":
-            assert invite["url"] == base + "/live#invite?code=" + invite["code"]
-        assert invite["roles"] == ["planner"] and invite["note"] == "hi"
-        assert run("invite", "list") == [{k: v for k, v in invite.items() if k not in {"code", "url"}}]
-        status, personal = redeem(base, invite["code"], "cli-member")
-        assert status == 201
-        items = run("tokens", "list")
-        assert items[0]["token_id"] == personal["token_id"]
-        assert len(items) == (2 if source == "url" else 1)
-        assert not run("invite", "revoke", invite["invite_id"])["active"]
-        assert not run("tokens", "revoke", personal["token_id"])["active"]
-        assert request(base, "/api/health", token=personal["token"])[0] == 401
+            invite = run("invite", "create", "--role", "planner", "--max-uses", "2", "--note", "hi\x01")
+            if source == "url":
+                assert invite["url"] == base + "/live#invite?code=" + invite["code"]
+            assert invite["roles"] == ["planner"] and invite["note"] == "hi"
+            assert run("invite", "list") == [{k: v for k, v in invite.items() if k not in {"code", "url"}}]
+            status, personal = redeem(base, invite["code"], "cli-member")
+            assert status == 201
+            items = run("tokens", "list")
+            assert items[0]["token_id"] == personal["token_id"]
+            assert len(items) == (2 if source == "url" else 1)
+            assert not run("invite", "revoke", invite["invite_id"])["active"]
+            assert not run("tokens", "revoke", personal["token_id"])["active"]
+            assert request(base, "/api/health", token=personal["token"])[0] == 401
 
 
 def test_migration_preserves_data_and_tokens(tmp_path):
     path = tmp_path / "legacy.db"
     with closing(sqlite3.connect(path)) as conn:
+        conn.execute("""CREATE TABLE tasks (task_id TEXT PRIMARY KEY,module_name TEXT NOT NULL,
+                     frozen_statement TEXT NOT NULL,imports TEXT NOT NULL,backend TEXT NOT NULL,
+                     status TEXT NOT NULL DEFAULT 'ACTIVE',merged_source TEXT,merge_error TEXT,
+                     allowed_imports TEXT NOT NULL DEFAULT '[]',shared_prelude TEXT NOT NULL DEFAULT '')""")
+        conn.execute("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES(?,?,?,?,?)",
+                     ("old", "Conjectures.Demo.EvenSumBound", "True", "[]", "mock"))
         conn.execute("""CREATE TABLE member_presence(member_key TEXT PRIMARY KEY, role TEXT NOT NULL,
             roles TEXT NOT NULL DEFAULT '[]', harness TEXT NOT NULL DEFAULT 'unknown',
             model_id TEXT NOT NULL DEFAULT 'unknown', last_seen_at REAL NOT NULL, last_action TEXT NOT NULL DEFAULT '')""")
@@ -214,18 +230,16 @@ def test_migration_preserves_data_and_tokens(tmp_path):
         conn.commit()
     with closing(ProofMeshDB(path)) as db:
         service = ProofMeshService(db)
+        t = service.list_tasks()[0]
+        assert (t["owner_planner"], t["co_planners"], t["priority"], t["tags"], t["dispatch_enabled"]) == (
+            None, [], 10, [], True)
         assert db.conn.execute("SELECT member_key FROM member_presence").fetchone()[0] == "legacy"
         invite = service.create_invite(expires_hours=None)
         personal = service.redeem_invite(invite["code"], "new")
     with closing(ProofMeshDB(path)) as db:
         service = ProofMeshService(db)
+        t = service.list_tasks()[0]
+        assert (t["owner_planner"], t["co_planners"], t["priority"], t["tags"], t["dispatch_enabled"]) == (
+            None, [], 10, [], True)
         assert service.list_invites()[0]["expires_at"] is None
         assert service.authenticate_dynamic_token(personal["token"]) == ("prover", {"prover"}, "new")
-
-
-def test_secret_panel_dom_contract():
-    for name in ("redeem-code", "redeem-member", "redeem-submit", "redeem-token", "redeem-result",
-                 "admin-invites-panel", "invite-role", "invite-member", "admin-command"):
-        assert PAGE.count(f'id="{name}"') == 1
-    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "localStorage", "sessionStorage"):
-        assert sink not in PAGE

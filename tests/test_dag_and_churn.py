@@ -41,19 +41,15 @@ def test_checkpoint_reclaim_and_stale_writer(service, caplog):
     assert service.get_merged_proof("toy")["status"] == "MERGED"
 
 
-def test_only_one_concurrent_claim(service):
+def test_verifier_completion_cannot_overwrite_reissued_lease(service, monkeypatch):
     def try_claim(i):
         try:
             service.claim_node("root", str(i))
-            return True
+            return str(i)
         except ValueError:
-            return False
+            return None
     with ThreadPoolExecutor(max_workers=4) as pool:
-        assert sum(pool.map(try_claim, range(8))) == 1
-
-
-def test_verifier_completion_cannot_overwrite_reissued_lease(service, monkeypatch):
-    service.claim_node("root", "same")
+        winner, = [agent for agent in pool.map(try_claim, range(8)) if agent is not None]
     original = service.verifier.verify
     started, finish = threading.Event(), threading.Event()
 
@@ -64,10 +60,10 @@ def test_verifier_completion_cannot_overwrite_reissued_lease(service, monkeypatc
 
     monkeypatch.setattr(service.verifier, "verify", slow)
     with ThreadPoolExecutor() as pool:
-        pending = pool.submit(service.submit_proof, "root", "same", "by trivial")
+        pending = pool.submit(service.submit_proof, "root", winner, "by trivial")
         assert started.wait(5)
         service.db.reclaim_expired_leases(time.time() + 50)
-        service.claim_node("root", "same")
+        service.claim_node("root", winner)
         finish.set()
         with pytest.raises(ValueError, match="active lease"):
             pending.result(5)
@@ -158,16 +154,7 @@ def test_reopen_database_preserves_checkpoint_and_backend(service):
         db.close()
 
 
-def test_votes_stay_on_their_node_version(service):
-    service.claim_node("root", "first", "alpha")
-    service.report_failure("root", "first", "STATEMENT_FALSE", "first version")
-    with service.db.transaction() as conn:
-        conn.execute("UPDATE nodes SET version=version+1 WHERE node_id='root'")
-    assert service.claim_node("root", "second", "beta")["negative_cache"] == []
-    assert service.report_failure("root", "second", "STATEMENT_FALSE", "new version")["status"] == "OPEN"
-
-
-def test_failure_storage_cap_excludes_legacy_votes(service):
+def test_failure_votes_respect_storage_cap_and_node_version(service):
     service.claim_node("root", "first", "alpha")
     service.report_failure("root", "first", "STATEMENT_FALSE", "first vote")
     seed_legacy_failures(service, 33)
@@ -176,16 +163,7 @@ def test_failure_storage_cap_excludes_legacy_votes(service):
     assert result["status"] == "OPEN" and result["replan_reason"] is None
     assert service.db.conn.execute("SELECT COUNT(*) FROM negative_cache").fetchone()[0] == 32
 
-
-def test_slow_compiler_renews_one_second_lease(service, monkeypatch):
-    service.db.lease_ttl = 1
-    service.claim_node("root", "agent")
-    original = service.verifier.verify
-
-    def slow(*args, **kwargs):
-        time.sleep(1.2)
-        assert service.db.reclaim_expired_leases() == 0
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(service.verifier, "verify", slow)
-    assert service.submit_proof("root", "agent", "by trivial")["ok"]
+    with service.db.transaction() as conn:
+        conn.execute("UPDATE nodes SET version=version+1 WHERE node_id='root'")
+    assert service.claim_node("root", "second", "beta")["negative_cache"] == []
+    assert service.report_failure("root", "second", "STATEMENT_FALSE", "new version")["status"] == "OPEN"

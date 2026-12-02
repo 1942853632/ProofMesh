@@ -79,7 +79,7 @@ def test_task_credits_http_and_pruning(service):
         service.submit_proof(name, "member", "by trivial")
         assert_reset(row(service, name))
     with ProofMeshHTTPServer(("127.0.0.1", 0), service) as server:
-        worker = threading.Thread(target=server.serve_forever)
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         worker.start()
         try:
             base = f"http://127.0.0.1:{server.server_port}/api/tasks/"
@@ -308,13 +308,13 @@ def test_stdio_budget_and_graceful_handoff(service, tmp_path, limit):
 
 def test_remote_stdio_time_cap_after_claim(service):
     with ProofMeshHTTPServer(("127.0.0.1", 0), service) as server:
-        worker = threading.Thread(target=server.serve_forever)
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         worker.start()
         try:
             with subprocess.Popen(
                 [sys.executable, "-m", "proofmesh.mcp_stdio", "--url", f"http://127.0.0.1:{server.server_port}/mcp"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                env={**os.environ, "PROOFMESH_TOKEN": "", "PROOFMESH_MAX_MINUTES": "0.02", "PROOFMESH_MAX_CALLS": "10"},
+                env={**os.environ, "PROOFMESH_TOKEN": "", "PROOFMESH_MAX_MINUTES": "0.01", "PROOFMESH_MAX_CALLS": "10"},
             ) as proc:
                 owner = dict(node_id="root", agent_id="a")
                 def request(name, **extra):
@@ -324,7 +324,7 @@ def test_remote_stdio_time_cap_after_claim(service):
                 proc.stdin.write(request("claim_node"))
                 proc.stdin.flush()
                 assert not json.loads(proc.stdout.readline())["result"]["isError"]
-                time.sleep(1.25)
+                time.sleep(0.7)
                 blocked, released = proc.communicate(request("verify_draft", proof_body="by trivial") +
                                                     request("report_failure", failure_class="LOCAL_STUCK",
                                                             tried_approach="handoff"), timeout=5)[0].splitlines()

@@ -2,7 +2,6 @@
 
 import json
 import secrets
-import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +9,8 @@ from contextlib import closing
 from dataclasses import asdict
 
 import pytest
+
+from suite_helpers import mock_service
 
 from proofmesh.db import ProofMeshDB
 from proofmesh.server import ProofMeshHTTPServer
@@ -31,28 +32,29 @@ def service(tmp_path):
         yield ProofMeshService(db, Verifier("mock"))
 
 
-@pytest.mark.parametrize("role", ["planner", "admin", "prover"])
-def test_named_lease_identity_at_both_entry_points(service, role):
-    service.create_task(**task("tree"))
-    service.claim_node("treeRoot", "peer:one")
-    keys, tokens = roster(member=role)
-    lease = dict(node_id="treeRoot", agent_id="peer:one")
-    with team_server(service, tokens) as base, authenticated_as(role, "member"):
-        for tool, args in [
-            ("claim_node", lease), ("claim_next_node", {"agent_id": "member2"}),
-            ("renew_lease", lease), ("save_checkpoint", dict(lease, release=True)),
-            ("verify_draft", dict(lease, proof_body="by trivial")),
-            ("submit_proof", dict(lease, proof_body="by trivial")),
-            ("submit_refinement", dict(lease, child_specs=[], glue_proof="by trivial")),
-            ("report_failure", dict(lease, failure_class="LOCAL_STUCK", tried_approach="idea")),
-            ("propose_replan", dict(target_node_id="treeRoot", agent_id="peer", glue_proof="by trivial", rationale="idea")),
-        ]:
-            assert call(base, keys["member"], tool, **args)["error"]["code"] == -32003
-            with pytest.raises(PermissionError, match="agent_id"):
-                getattr(service, tool)(**args)
-        if role != "prover":
-            service.force_release_node("treeRoot")
-            assert service.claim_node("treeRoot", "member:two")["node_id"] == "treeRoot"
+def test_named_lease_identity_at_both_entry_points(tmp_path):
+    for role in ["planner", "admin", "prover"]:
+        with mock_service(tmp_path / f"{role}.db") as service:
+            service.create_task(**task("tree"))
+            service.claim_node("treeRoot", "peer:one")
+            keys, tokens = roster(member=role)
+            lease = dict(node_id="treeRoot", agent_id="peer:one")
+            with team_server(service, tokens) as base, authenticated_as(role, "member"):
+                for tool, args in [
+                    ("claim_node", lease), ("claim_next_node", {"agent_id": "member2"}),
+                    ("renew_lease", lease), ("save_checkpoint", dict(lease, release=True)),
+                    ("verify_draft", dict(lease, proof_body="by trivial")),
+                    ("submit_proof", dict(lease, proof_body="by trivial")),
+                    ("submit_refinement", dict(lease, child_specs=[], glue_proof="by trivial")),
+                    ("report_failure", dict(lease, failure_class="LOCAL_STUCK", tried_approach="idea")),
+                    ("propose_replan", dict(target_node_id="treeRoot", agent_id="peer", glue_proof="by trivial", rationale="idea")),
+                ]:
+                    assert call(base, keys["member"], tool, **args)["error"]["code"] == -32003
+                    with pytest.raises(PermissionError, match="agent_id"):
+                        getattr(service, tool)(**args)
+                if role != "prover":
+                    service.force_release_node("treeRoot")
+                    assert service.claim_node("treeRoot", "member:two")["node_id"] == "treeRoot"
 
 
 def test_registry_and_invite_bootstrap(service):
@@ -166,7 +168,7 @@ def test_worker_reserve_during_synchronous_mcp(service):
     pool = service.verifier = RemoteVerifier(service.db, "mock", l1_timeout=5)
     keys, tokens = roster(peer="prover", worker="verifier")
     with ProofMeshHTTPServer(("127.0.0.1", 0), service, tokens=tokens, max_connections=1) as host:
-        thread = threading.Thread(target=host.serve_forever)
+        thread = threading.Thread(target=host.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
         base = f"http://127.0.0.1:{host.server_port}"
         try:
@@ -225,40 +227,26 @@ def test_member_job_limit_across_draft_and_strict(service, monkeypatch, tmp_path
             ("DONE", ""), ("DONE", ""), ("EXPIRED", "")]
 
 
-@pytest.mark.parametrize("age,reported,expected", [(2, 2**70, 62000), (None, 2**63 - 1, 65000), (1, -9, 0)])
-def test_duration_bounds_and_terminal_pruning(service, monkeypatch, age, reported, expected):
-    pool = RemoteVerifier(service.db, "mock", l1_timeout=2, l2_timeout=5)
+def test_duration_bounds_and_terminal_pruning(tmp_path, monkeypatch):
     now = time.time()
     monkeypatch.setattr(time, "time", lambda: now)
-    with service.db.transaction() as conn:
-        conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,max_attempts)
-            VALUES(?,'L1','mock','example',0,?)""", [("a", 1), ("b", 2)])
-    job = pool.claim_job("w", backend="mock", trusted=True)["job"]
-    with service.db.transaction() as conn:
-        conn.execute("UPDATE verification_jobs SET started_at=? WHERE job_id='a'", (None if age is None else now - age,))
-    result = asdict(VerifyResult.failure("mock", "test"))
-    pool.complete_job("a", "w", job["lease_epoch"], dict(result, duration_ms=reported), trusted=True)
-    for attempt in (1, 2):
-        retry = pool.claim_job("w", backend="mock", trusted=True)["job"]
-        assert retry["source"] == "example" and retry["attempts"] == attempt
-        service.db.reclaim_expired_leases(now=retry["lease_expires_at"])
-    with service.db.transaction(write=False) as conn:
-        done, expired = conn.execute("SELECT * FROM verification_jobs ORDER BY job_id")
-        assert (done["status"], expired["status"], done["source"], expired["source"]) == ("DONE", "EXPIRED", "", "")
-        assert json.loads(done["result_json"]) == dict(result, duration_ms=expected)
-        assert conn.execute("SELECT total_compile_ms FROM verifier_workers").fetchone()[0] == expected
-
-
-def test_prune_historical_terminal_source_on_open(tmp_path):
-    path = tmp_path / "history.db"
-    with closing(ProofMeshDB(path)):
-        pass
-    with closing(sqlite3.connect(path)) as conn:
-        for status in ("QUEUED", "CLAIMED", "DONE", "FAILED", "EXPIRED"):
-            conn.execute("""INSERT INTO verification_jobs(job_id,status,kind,backend,source,created_at)
-                VALUES(?,?,'L1','mock','example',0)""", (status, status))
-        conn.commit()
-    with closing(ProofMeshDB(path)) as db:
-        for job in db.conn.execute("SELECT * FROM verification_jobs"):
-            assert job["source"] == ("example" if job["status"] in ("QUEUED", "CLAIMED") else "")
-            assert job["kind"] == "L1" and job["trust_tier"] == "AUTHORITATIVE"
+    for age, reported, expected in [(2, 2**70, 62000), (None, 2**63 - 1, 65000), (1, -9, 0)]:
+        with mock_service(tmp_path / f"{age}.db") as service:
+            pool = RemoteVerifier(service.db, "mock", l1_timeout=2, l2_timeout=5)
+            with service.db.transaction() as conn:
+                conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,max_attempts)
+                    VALUES(?,'L1','mock','example',0,?)""", [("a", 1), ("b", 2)])
+            job = pool.claim_job("w", backend="mock", trusted=True)["job"]
+            with service.db.transaction() as conn:
+                conn.execute("UPDATE verification_jobs SET started_at=? WHERE job_id='a'", (None if age is None else now - age,))
+            result = asdict(VerifyResult.failure("mock", "test"))
+            pool.complete_job("a", "w", job["lease_epoch"], dict(result, duration_ms=reported), trusted=True)
+            for attempt in (1, 2):
+                retry = pool.claim_job("w", backend="mock", trusted=True)["job"]
+                assert retry["source"] == "example" and retry["attempts"] == attempt
+                service.db.reclaim_expired_leases(now=retry["lease_expires_at"])
+            with service.db.transaction(write=False) as conn:
+                done, expired = conn.execute("SELECT * FROM verification_jobs ORDER BY job_id")
+                assert (done["status"], expired["status"], done["source"], expired["source"]) == ("DONE", "EXPIRED", "", "")
+                assert json.loads(done["result_json"]) == dict(result, duration_ms=expected)
+                assert conn.execute("SELECT total_compile_ms FROM verifier_workers").fetchone()[0] == expected

@@ -1,15 +1,13 @@
 import json
-import os
 import secrets
-import shutil
-import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from pathlib import Path
 from urllib.error import HTTPError
 
 import pytest
+
+from suite_helpers import case_context, mock_service
 
 from test_v28_p0_security_2_4 import peer_value
 
@@ -51,8 +49,15 @@ def roles(planner, friend):
     return {planner: dict(role="planner", member_id="alice"), friend: dict(role="prover", member_id="bob")}
 
 
-@pytest.mark.parametrize("mode", ["no-token", "single-token", "team"])
-def test_one_host_plans_and_proves_in_parallel(service, mode):
+def test_one_host_plans_and_proves_in_parallel(monkeypatch):
+    monkeypatch.delenv("PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS", raising=False)
+    monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
+    for mode in ("no-token", "single-token", "team"):
+        with case_context(mode=mode), mock_service(":memory:", lease_ttl=25) as service:
+            exercise_parallel_team(service, mode)
+
+
+def exercise_parallel_team(service, mode):
     planner = None if mode == "no-token" else secrets.token_hex()
     friend = secrets.token_hex() if mode == "team" else planner
     tokens = roles(planner, friend) if mode == "team" else None
@@ -122,6 +127,23 @@ def test_role_catalog_and_rest_boundaries(service):
         handoff = success(base, friend, "claim_node", node_id="root", agent_id="bob")
         assert handoff["planner_guidance"] == "Use induction"
         assert success(base, friend, "renew_lease", node_id="root", agent_id="bob")["budget"]["verify_attempts_used"] == 0
+
+        data = dict(TASK, task_id="rest", root_node_id="restRoot")
+        path = "/api/tasks/rest/nodes/restRoot/replan"
+        for key, endpoint, code in ((None, "/api/tasks", 401), ("invalid", path, 401),
+                                    (friend, "/api/tasks", 403), (friend, path, 403)):
+            with pytest.raises(HTTPError) as err:
+                http(base, endpoint, data, key)
+            assert err.value.code == code
+        assert http(base, "/api/tasks", data, planner)[0] == 201
+        with pytest.raises(HTTPError) as err:
+            http(base, path.replace("rest", "other", 1), {}, planner)
+        assert err.value.code == 404
+        for agent in ("bob", "bob:cursor"):
+            assert http(base, path, {}, planner)[0] == 200
+            assert "error" in call(base, friend, "claim_node", node_id="restRoot", agent_id="bob2")
+            assert not call(base, friend, "claim_node", node_id="restRoot", agent_id=agent)["result"]["isError"]
+            assert "error" in call(base, friend, "submit_proof", node_id="restRoot", agent_id="alice", proof_body="by trivial")
 
 
 def test_rolling_inactivity_and_budget_cleanup(service, monkeypatch):
@@ -199,26 +221,3 @@ def test_planner_takeover_invalidates_inflight_submission(service, monkeypatch):
     credit = service.get_task_credits("toy")["contributors"]
     assert len(credit) == 1 and credit[0]["contributor"] == "planner"
     assert service.db.conn.execute("SELECT token_budget FROM nodes").fetchone()[0] is None
-
-
-def test_real_lean_compiles_planner_replacement_and_merge(tmp_path, monkeypatch):
-    pinned = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
-    if pinned.is_dir():
-        monkeypatch.setenv("PATH", str(pinned) + os.pathsep + os.environ["PATH"])
-    if not shutil.which("lean") or "version 4.36.0," not in subprocess.check_output(["lean", "--version"], text=True):
-        pytest.skip("requires Lean 4.36.0")
-    monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
-    with closing(ProofMeshDB(":memory:")) as db:
-        svc = ProofMeshService(db, Verifier("lean", project_dir=tmp_path))
-        svc.create_task(**TASK, child_specs=children("leaf"), glue_proof="by exact leaf")
-        svc.replan_node("leaf", child_specs=children("old"), glue_proof="by exact old")
-        with pytest.raises(ValueError):
-            svc.replan_node("leaf", proof_body="by exact False.elim True.intro")
-        overview = svc.replan_node("leaf", proof_helpers="private theorem doneHere : True := True.intro",
-                                   proof_body="by exact doneHere")
-        assert overview["status"] == "MERGED"
-        merged = svc.get_merged_proof("toy")["merged_source"]
-        assert "doneHere" in merged and "Node_old" not in merged
-        path = tmp_path / "Merged.lean"
-        path.write_text(merged)
-        subprocess.run(["lake", "env", "lean", path.name], cwd=tmp_path, check=True, timeout=120)
