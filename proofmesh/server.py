@@ -15,10 +15,26 @@ from urllib.parse import parse_qs, urlsplit
 from .dashboard import PAGE
 from .db import ProofMeshDB
 from .demo_task import seed_demo
+from .local_config import add_local_options, load_verifier_config, resolve_local_paths
 from .rpc import dispatch, error
 from .service import ProofMeshService, authenticated_as, member_identifier
 from .verifier import Verifier
 from .verifier_pool import LeaseConflict, RemoteVerifier
+
+
+def member_roles(identity):
+    roles = identity.get("roles", [identity.get("role")])
+    if (not isinstance(roles, list) or not roles
+            or any(role not in ("prover", "planner", "admin", "verifier") for role in roles)):
+        raise ValueError("invalid member roles")
+    roles = frozenset(roles)
+    primary = roles - {"verifier"}
+    if len(primary) > 1:
+        raise ValueError("conflicting primary roles")
+    role = next(iter(primary), "verifier")
+    if "role" in identity and identity["role"] != role:
+        raise ValueError("role must match the primary role")
+    return role, roles
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -45,7 +61,7 @@ class Handler(BaseHTTPRequestHandler):
         if origin and origin not in self.server.origins:
             self.reply(403, {"error": "origin denied"})
             return False
-        self.role, self.member_id = "planner", None
+        self.role, self.roles, self.member_id = "planner", frozenset({"planner"}), None
         if self.server.credentials:
             supplied = self.headers.get("Authorization", "").encode()
             matched = None
@@ -55,9 +71,9 @@ class Handler(BaseHTTPRequestHandler):
             if matched is None:
                 self.reply(401, {"error": "bearer token required"})
                 return False
-            self.role, self.member_id = matched
+            self.role, self.roles, self.member_id = matched
         path = urlsplit(self.path).path
-        if self.role == "verifier" and not (
+        if self.roles == {"verifier"} and not (
                 (self.command == "GET" and path in ("/api/health", "/api/verifiers")) or path.startswith("/api/verifiers/")):
             self.reply(403, {"error": "verifier role restricted to worker endpoints"})
             return False
@@ -77,7 +93,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             return self.reply(200, {"ok": True, "backend": service.verifier.backend,
                                     "verifier_mode": getattr(service.verifier, "mode", "local"),
-                                    "role": self.role, "member_id": self.member_id})
+                                    "role": self.role, "roles": sorted(self.roles), "member_id": self.member_id})
         if path == "/api/leaderboard":
             return self.reply(200, service.get_leaderboard())
         if path == "/api/tasks":
@@ -117,7 +133,7 @@ class Handler(BaseHTTPRequestHandler):
         if path not in ("/mcp", "/api/tasks") and not (node_route or policy_route or worker_route):
             return self.reply(404, {"error": "not found"})
         if worker_route:
-            if self.role not in ("verifier", "admin") and (self.role, self.member_id) != ("planner", None):
+            if self.roles.isdisjoint({"verifier", "admin"}) and (self.role, self.member_id) != ("planner", None):
                 return self.reply(403, {"error": "verifier role required"})
             if getattr(self.server.service.verifier, "mode", "local") != "remote":
                 return self.reply(400, {"error": "remote verifier mode required"})
@@ -189,14 +205,13 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
                 if not isinstance(identity, dict):
                     raise ValueError("invalid token identity")
                 member = identity.get("member_id")
-                role = identity.get("role")
+                role, roles = member_roles(identity)
                 member_identifier(member)
-                if (not isinstance(secret, str) or not secret or secret == token
-                        or role not in ("prover", "planner", "admin", "verifier")):
+                if not isinstance(secret, str) or not secret or secret == token:
                     raise ValueError("invalid or conflicting member credential")
-                self.credentials[secret] = (role, member)
+                self.credentials[secret] = (role, roles, member)
         if token:
-            self.credentials[token] = ("planner", None)
+            self.credentials[token] = ("planner", frozenset({"planner"}), None)
         super().__init__(address, Handler)
         self.service = service
         with service.db.transaction() as conn:
@@ -227,6 +242,8 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    add_local_options(parser)
+    parser.add_argument("--affinity-grace", type=float, default=os.getenv("PROOFMESH_AFFINITY_GRACE", "3"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db", default="proofmesh.sqlite3")
@@ -249,12 +266,21 @@ def main(argv=None):
         parser.error("expected token map")
     db = ProofMeshDB(args.db, args.lease_ttl)
     try:
-        timeouts = dict(l1_timeout=args.l1_timeout, l2_timeout=args.l2_timeout)
+        config = load_verifier_config(args.config) if args.verifier_mode == "local" or args.config else {}
+        timeouts = {key: getattr(args, key) if getattr(args, key) is not None else config.get(key)
+                    for key in ("l1_timeout", "l2_timeout")}
         if args.verifier_mode == "remote":
             verifier = RemoteVerifier(db, args.verifier_backend or "lean", job_lease_ttl=args.job_lease_ttl,
-                                      l2_enabled=args.remote_l2, **timeouts)
+                                      l2_enabled=args.remote_l2, affinity_grace_seconds=args.affinity_grace, **timeouts)
         else:
-            verifier = Verifier(args.verifier_backend, max_concurrency=args.max_concurrent_checks, **timeouts)
+            paths = resolve_local_paths(args, config)
+            concurrency = args.max_concurrent_checks
+            if concurrency is None:
+                concurrency = config.get("max_concurrency")
+            verifier = Verifier(args.verifier_backend or config.get("backend"), max_concurrency=concurrency,
+                                project_dir=paths["lean_project"], lean_bin=paths["lean_bin"],
+                                l2_image=args.l2_image or config.get("l2_image"), toolkit_dir=paths["toolkit_dir"],
+                                goldbach_repo=paths["goldbach_repo"], **timeouts)
         service = ProofMeshService(db, verifier)
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens) as server:
             logging.info("ProofMesh listening on %s:%d (%s %s)", args.host, server.server_port,

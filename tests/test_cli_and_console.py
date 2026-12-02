@@ -27,11 +27,11 @@ from proofmesh.verifier import Verifier
 def test_doctor_explicit_paths_and_optional_tools(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli.shutil, "which", lambda tool: None)
     monkeypatch.setenv("PROOFMESH_LEAN_PROJECT", str(tmp_path))
-    assert cli.main(["doctor", "--json"]) == 0
+    assert cli.main(["doctor", "--no-auto-discover", "--json"]) == 0
     checks = json.loads(capsys.readouterr().out)["checks"]
     assert checks["python"]["ok"] and not checks["lake"]["ok"]
     for name in ("lean-project", "goldbach-repo", "toolkit-dir"):
-        assert cli.main(["doctor", "--" + name, str(tmp_path)]) == 1
+        assert cli.main(["doctor", "--no-auto-discover", "--" + name, str(tmp_path)]) == 1
         assert "FAIL" in capsys.readouterr().out
     for name in ("tools/goldbach.py", ".github/scripts/outside-guard.mjs", "scripts/check_guards.py",
                  "lakefile.toml", ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"):
@@ -45,7 +45,7 @@ def test_doctor_explicit_paths_and_optional_tools(tmp_path, monkeypatch, capsys)
         assert cwd == tmp_path
         return SimpleNamespace(stdout=f"Lean (version {version}, fixture)", returncode=0)
     monkeypatch.setattr(cli.subprocess, "run", run)
-    args = ["doctor", "--json", "--lean-project", str(tmp_path), "--goldbach-repo", str(tmp_path),
+    args = ["doctor", "--no-auto-discover", "--json", "--lean-project", str(tmp_path), "--goldbach-repo", str(tmp_path),
             "--toolkit-dir", str(tmp_path)]
     assert cli.main(args) == 0
     report = json.loads(capsys.readouterr().out)
@@ -189,7 +189,7 @@ def test_health_roles_and_recent_task_scoped_runs(blackboard):
                 return json.load(r)
         for role in tokens:
             assert get("/api/health", tokens[role]) == {"ok": True, "backend": "mock", "verifier_mode": "local",
-                                                        "role": role, "member_id": role + "-one"}
+                                                        "role": role, "roles": [role], "member_id": role + "-one"}
         runs = get("/api/tasks/first/verifications", tokens["prover"])
         assert len(runs) == 30 and all(r["node_id"] == "fact" for r in runs)
         assert runs == sorted(runs, key=lambda r: -r["run_id"])

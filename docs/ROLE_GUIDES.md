@@ -95,3 +95,18 @@ proofmesh-server --host 127.0.0.1 --port 8765 --db /var/lib/proofmesh/team.sqlit
 每台较高配 Linux 节点使用独立服务账户，部署相同版本的 Lean 4.36.0、Lake 项目和任务所需缓存。手动运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean`，用 `proofmesh verifiers --url "$BASE"` 检查 ONLINE、完成数与失败数。节点主动发出 HTTPS 请求，只需出站连通 Host。房主也可在 Host 通过 `proofmesh verifiers --db team.sqlite3` 查看。
 
 长期运行可使用 [Worker systemd 模板](../deploy/proofmesh-verifier-worker.service.example)。模板从仅管理员可读的 `/etc/proofmesh/verifier.env` 读取 `PROOFMESH_URL`（HTTPS 基址）、本节点 `PROOFMESH_TOKEN`、含固定版 Lake 的 `PATH` 和 `PROOFMESH_LEAN_PROJECT`，默认以机器名标识节点。需要 L2 时给有 Docker 运行权限的节点配置预装的 `PROOFMESH_L2_IMAGE`，并给 Host 加 `--remote-l2`。将 `--max-concurrency` 设为本机可以同时承载的编译数。
+
+### 兼任 Verifier 的成员
+
+房主可运行 `proofmesh init-tokens --planner alice --provers bob --verifiers alice,gpu1 --out members.json`。Alice 的单枚令牌同时具备 Planner 和 Verifier 权限，Bob 仅证明，gpu1 仅验证。Prover 或 Admin 也可同样兼任 Verifier。Host 按发起请求的成员 ID 优先派给本人的空闲 Worker。节点离线或已满时直接进入共享池，节点无响应时按 Host 的 `--affinity-grace` 超时回退。Worker 默认共享，加 `--only-own` 后只领自己的作业。
+
+### 复用已有环境
+
+```sh
+proofmesh doctor --write-config ~/.config/proofmesh/verifier.json
+proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BASE" --backend lean
+```
+
+`doctor`、`verifier-worker` 与本地模式的 `serve` 共用配置。可用 `--config` 或 `PROOFMESH_VERIFIER_CONFIG` 指定文件。默认依次查找当前目录的 `proofmesh-verifier.json` 和 `~/.config/proofmesh/verifier.json`。路径设置依次取自命令行、配置文件、环境变量和自动发现；配置中的相对路径以该文件所在目录为基准。自动发现识别常见的 Goldbach 和 toolkit 检出、Lean 4.36.0 工具链与现成的 Mathlib 缓存。用 `--no-auto-discover` 关闭目录探测。
+
+`doctor --write-config` 新建权限为 0600 的文件，仅保存环境路径、已配置的 L2 镜像和 `"token_env": "PROOFMESH_TOKEN"`。可在文件里补充 `url`、`worker_id`、`backend`、`only_own`、`max_concurrency` 和超时设置。若已设置 Host 基址环境变量 `PROOFMESH_URL`，启动 Worker 时可以省略 `--url`。含明文 `token` 的配置必须只对文件所有者开放。

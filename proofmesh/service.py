@@ -18,7 +18,7 @@ from .attribution import canonical_member, infer_model_family, normalize_harness
 from .db import FAILURE_CLASSES, ProofMeshDB, sqlite_count, start_session
 from .guard import MAX_PROOF_BYTES, check_lean_source, normalize_sublemma_hygiene, visible_source
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
-from .verifier_pool import pool_status
+from .verifier_pool import pool_status, verification_requester
 from .verifier import Verifier
 
 IDENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}")
@@ -146,7 +146,8 @@ _UNSET = object()
 def authenticated_as(role, member_id):
     token = _identity.set((role, member_id))
     try:
-        yield
+        with verification_requester(member_id):
+            yield
     finally:
         _identity.reset(token)
 
@@ -983,7 +984,8 @@ class ProofMeshService:
         source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
                                  body, children, helpers, node_id=node_id if node["parent_node_id"] else None,
                                  deps=node["deps"], shared_prelude=node["shared_prelude"])
-        with self._keep_lease_during_compile(node):
+        requester = _identity.get()[1] or canonical_member(agent_id)
+        with verification_requester(requester), self._keep_lease_during_compile(node):
             result = self.verifier.verify(source, sig, allow_sorry=draft, target_module=node["module_name"],
                                           allowed_imports=node["allowed_imports"])
         final_source = None
@@ -1009,7 +1011,8 @@ class ProofMeshService:
                 if not children:
                     final_source = self._merge_if_ready(conn, node)
         if final_source and self.verifier.l2_image:
-            self.run_preflight(node["task_id"])
+            with verification_requester(requester):
+                self.run_preflight(node["task_id"])
         return {**asdict(result), "budget": budget} if draft else asdict(result)
 
     @staticmethod

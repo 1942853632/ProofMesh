@@ -6,6 +6,8 @@ import re
 import sys
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict
 
 from .db import ProofMeshDB
@@ -14,6 +16,18 @@ from .verifier import VerificationChecks, VerifyResult, configured_timeout, prep
 
 KINDS = ("L1", "L2", "AXIOMS")
 STATUSES = ("QUEUED", "CLAIMED", "DONE", "FAILED", "EXPIRED")
+
+
+_requester = ContextVar("verification_requester", default=None)
+
+
+@contextmanager
+def verification_requester(member_id):
+    token = _requester.set(member_id)
+    try:
+        yield
+    finally:
+        _requester.reset(token)
 
 
 class LeaseConflict(ValueError):
@@ -52,6 +66,7 @@ def pool_status(db, mode, backend, worker_stale_seconds=90):
         jobs.update(conn.execute("SELECT status, count(*) FROM verification_jobs GROUP BY status"))
     for worker in workers:
         worker["capabilities"] = json.loads(worker["capabilities"])
+        worker["capabilities"].setdefault("only_own", False)
         online = now - worker["last_heartbeat_at"] <= worker_stale_seconds
         worker["status"] = "ONLINE" if online else "STALE"
     return dict(verifier_mode=mode, backend=backend, jobs=jobs, workers=workers,
@@ -62,12 +77,16 @@ class RemoteVerifier(VerificationChecks):
     mode = "remote"
 
     def __init__(self, db: ProofMeshDB, backend="lean", *, l1_timeout=None, l2_timeout=None, job_lease_ttl=60,
-                 worker_stale_seconds=90, l2_enabled=False):
+                 worker_stale_seconds=90, l2_enabled=False, affinity_grace_seconds=3.0):
         if backend not in ("lean", "mock"):
             raise ValueError("backend must be lean or mock")
         for value in (job_lease_ttl, worker_stale_seconds):
             if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
                 raise ValueError("worker and lease timeouts must be positive")
+        if (type(affinity_grace_seconds) not in (int, float) or not math.isfinite(affinity_grace_seconds)
+                or affinity_grace_seconds < 0):
+            raise ValueError("affinity grace must be finite and nonnegative")
+        self.affinity_grace_seconds = affinity_grace_seconds
         self.db = db
         self.backend = backend
         self.l1_timeout = configured_timeout(l1_timeout, "l1_timeout", 180)
@@ -103,10 +122,21 @@ class RemoteVerifier(VerificationChecks):
             if self._closed:
                 return VerifyResult.failure(backend, "remote verifier closed")
             with self.db.transaction() as conn:
+                requester = _requester.get()
+                now = time.time()
+                affinity_until = now if requester is not None else None
+                if requester is not None and self.affinity_grace_seconds > 0:
+                    workers = conn.execute("""SELECT capabilities FROM verifier_workers
+                        WHERE member_id=? AND backend=? AND last_heartbeat_at>=? AND active_jobs<max_concurrency""",
+                        (requester, self.backend, now - self.worker_stale_seconds))
+                    kinds = (json.loads(row["capabilities"]).get("kinds") for row in workers)
+                    if any(isinstance(supported, list) and kind in supported for supported in kinds):
+                        affinity_until = now + self.affinity_grace_seconds
                 conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
-                    allow_sorry,target_module,allowed_imports,audit_target,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    allow_sorry,target_module,allowed_imports,audit_target,created_at,preferred_member_id,affinity_until)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (job_id, kind, self.backend, source, signature, allow_sorry, target_module,
-                     json.dumps(allowed_imports), audit_target, time.time()))
+                     json.dumps(allowed_imports), audit_target, now, requester, affinity_until))
             self._cond.notify_all()
             while True:
                 with self.db.transaction() as conn:
@@ -149,12 +179,16 @@ class RemoteVerifier(VerificationChecks):
                 raise ValueError("worker_id registered to another member")
         return dict(ok=True, worker_id=worker_id, server_time=now)
 
-    def claim_job(self, worker_id, *, member_id=None, backend, kinds=("L1", "AXIOMS"), wait_seconds=0):
+    def claim_job(self, worker_id, *, member_id=None, backend, kinds=("L1", "AXIOMS"), wait_seconds=0, only_own=False):
         worker_identity(worker_id, backend)
         if not isinstance(kinds, (list, tuple)) or not kinds or any(k not in KINDS for k in kinds):
             raise ValueError("invalid job kinds")
         if type(wait_seconds) not in (float, int) or not 0 <= wait_seconds <= 30:
             raise ValueError("wait_seconds must be between 0 and 30")
+        if type(only_own) is not bool:
+            raise ValueError("only_own must be boolean")
+        if only_own and member_id is None:
+            raise ValueError("only_own requires a member-scoped token")
         deadline = time.monotonic() + wait_seconds
         slots = ",".join("?" for _ in kinds)
         with self._cond:
@@ -169,12 +203,22 @@ class RemoteVerifier(VerificationChecks):
                 self.db.reclaim_expired_verification_jobs()
                 with self.db.transaction() as conn:
                     now = time.time()
+                    if only_own:
+                        eligible = "preferred_member_id=? ORDER BY created_at,rowid"
+                        params = (member_id,)
+                    else:
+                        eligible = """(preferred_member_id IS NULL OR preferred_member_id=? OR
+                            affinity_until IS NULL OR affinity_until<=?)
+                            ORDER BY CASE WHEN preferred_member_id=? THEN 0 ELSE 1 END,created_at,rowid"""
+                        params = (member_id, now, member_id)
                     job = conn.execute(f"""UPDATE verification_jobs SET status='CLAIMED',worker_id=?,worker_member_id=?,
                         started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1 WHERE job_id=(
                         SELECT job_id FROM verification_jobs WHERE status='QUEUED' AND backend=? AND kind IN ({slots})
-                        ORDER BY created_at,rowid LIMIT 1) RETURNING *""",
-                        (worker_id, member_id, now, now + self.job_lease_ttl, backend, *kinds)).fetchone()
+                        AND {eligible} LIMIT 1) RETURNING *""",
+                        (worker_id, member_id, now, now + self.job_lease_ttl, backend, *kinds, *params)).fetchone()
                     if job:
+                        conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
+                                        WHERE worker_id=?""", (worker_id,))
                         claimed = dict(job)
                         claimed.update(allowed_imports=json.loads(job["allowed_imports"]),
                                        allow_sorry=bool(job["allow_sorry"]), lease_ttl=self.job_lease_ttl)
@@ -182,11 +226,17 @@ class RemoteVerifier(VerificationChecks):
                         return {"job": claimed}
                     expiry = conn.execute("""SELECT MIN(lease_expires_at) FROM verification_jobs
                                              WHERE status='CLAIMED'""").fetchone()[0]
+                    affinity = None
+                    if wait_seconds and not only_own:
+                        affinity = conn.execute(f"""SELECT MIN(affinity_until) FROM verification_jobs
+                            WHERE status='QUEUED' AND backend=? AND kind IN ({slots}) AND affinity_until>?""",
+                            (backend, *kinds, now)).fetchone()[0]
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                if expiry is not None:
-                    remaining = min(remaining, expiry - time.time())
+                for wake_at in (expiry, affinity):
+                    if wake_at is not None:
+                        remaining = min(remaining, wake_at - time.time())
                 self._cond.wait(max(0, remaining))
         return {"job": None}
 

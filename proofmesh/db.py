@@ -82,10 +82,15 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     allowed_imports TEXT NOT NULL DEFAULT '[]', audit_target TEXT, worker_id TEXT, worker_member_id TEXT,
     lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 3, created_at REAL NOT NULL, started_at REAL,
-    completed_at REAL, result_json TEXT
+    completed_at REAL, result_json TEXT, preferred_member_id TEXT, affinity_until REAL
 );
 CREATE INDEX IF NOT EXISTS vjobs_status_backend ON verification_jobs(status,backend,created_at);
 CREATE INDEX IF NOT EXISTS vjobs_lease ON verification_jobs(lease_expires_at) WHERE status='CLAIMED';
+CREATE TRIGGER IF NOT EXISTS release_verifier_slot AFTER UPDATE OF status ON verification_jobs
+WHEN OLD.status='CLAIMED' AND NEW.status!='CLAIMED'
+BEGIN
+    UPDATE verifier_workers SET active_jobs=MAX(0,active_jobs-1) WHERE worker_id=OLD.worker_id;
+END;
 CREATE TABLE IF NOT EXISTS verifier_host (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), mode TEXT NOT NULL, backend TEXT NOT NULL,
     worker_stale_seconds REAL NOT NULL
@@ -120,6 +125,10 @@ class ProofMeshDB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
         with self.transaction() as conn:
+            job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verification_jobs)")}
+            for name, definition in (("preferred_member_id", "TEXT"), ("affinity_until", "REAL")):
+                if name not in job_columns:
+                    conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")
             task_columns = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
             if "shared_prelude" not in task_columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN shared_prelude TEXT NOT NULL DEFAULT ''")
@@ -194,7 +203,7 @@ class ProofMeshDB:
         with self.verification_changed, self.transaction() as conn:
             now = time.time() if now is None else now
             retried = conn.execute("""UPDATE verification_jobs SET status='QUEUED', worker_id=NULL,
-                worker_member_id=NULL, lease_expires_at=NULL WHERE status='CLAIMED' AND lease_expires_at<=?
+                worker_member_id=NULL, lease_expires_at=NULL, affinity_until=NULL WHERE status='CLAIMED' AND lease_expires_at<=?
                 AND attempts<max_attempts""", (now,)).rowcount
             exhausted = conn.execute("""SELECT job_id,kind,backend FROM verification_jobs WHERE status='CLAIMED'
                 AND lease_expires_at<=? AND attempts>=max_attempts""", (now,)).fetchall()

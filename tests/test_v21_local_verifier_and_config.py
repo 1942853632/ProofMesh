@@ -1,0 +1,305 @@
+"""Member-scoped verification, upgraded queues, and reuse of local verifier installations."""
+
+import json
+import secrets
+import sqlite3
+import stat
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import asdict
+from pathlib import Path
+
+import pytest
+
+from proofmesh import cli, local_config, server
+from proofmesh.db import ProofMeshDB
+from proofmesh.service import ProofMeshService
+from proofmesh.verifier import Verifier
+from proofmesh.verifier_pool import RemoteVerifier
+from proofmesh.worker import VerifierWorker
+from test_mcp_and_merger import http, rpc
+from test_v02_ops import team_server
+from test_v03_planner_and_flex import call, success
+from test_v20a_multi_planner_dispatch import task
+from test_v20b_decoupled_verifier_pool import rejected
+
+
+@pytest.fixture
+def service(tmp_path):
+    with closing(ProofMeshDB(tmp_path / "board.db")) as db:
+        yield ProofMeshService(db, RemoteVerifier(db, "mock", affinity_grace_seconds=.8, l1_timeout=4))
+
+
+def test_dual_role_http(service, tmp_path, capsys):
+    path = tmp_path / "members.json"
+    assert cli.main(["init-tokens", "--planner", "alice", "--provers", "bob", "--verifiers", "alice,bob,gpu1",
+                     "--out", str(path)]) == 0
+    tokens = json.loads(path.read_text())
+    keys = {v["member_id"]: k for k, v in tokens.items()}
+    assert len(tokens) == 3 and all(k.startswith("pm_") for k in tokens)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    output = capsys.readouterr().out
+    assert all(k not in output for k in tokens)
+    for member, primary in (("alice", "planner"), ("bob", "prover")):
+        assert tokens[keys[member]] == {"role": primary, "roles": [primary, "verifier"], "member_id": member}
+        assert primary + "+verifier " + member in output
+    assert tokens[keys["gpu1"]] == {"role": "verifier", "member_id": "gpu1"}
+    del tokens[keys["bob"]]["role"]  # An explicit primary is optional.
+    with team_server(service, tokens) as base, ThreadPoolExecutor(2) as clients:
+        for member in ("alice", "bob"):
+            token = keys[member]
+            health = json.loads(http(base, "/api/health", token=token)[1])
+            assert health["roles"] == tokens[token]["roles"] and health["role"] == health["roles"][0]
+            tools = json.loads(http(base, "/mcp", rpc("tools/list"), token)[1])["result"]["tools"]
+            assert ("create_task" in {t["name"] for t in tools}) == (member == "alice")
+            worker = VerifierWorker(base, token=token, worker_id=member + "-local", backend="mock", only_own=True)
+            worker._heartbeat()
+        assert call(base, keys["bob"], "create_task", **task("blocked"))["error"]["code"] == -32003
+        for path in ("/api/tasks", "/api/leaderboard", "/api/dispatch/queue"):
+            rejected(403, http, base, path, None, keys["gpu1"])
+        rejected(403, http, base, "/mcp", rpc("tools/list"), keys["gpu1"])
+
+        local = VerifierWorker(base, token=keys["alice"], worker_id="alice-local", backend="mock", only_own=True)
+        shared = VerifierWorker(base, token=keys["gpu1"], worker_id="shared-1", backend="mock")
+        shared._heartbeat()
+        success(base, keys["alice"], "create_task", **task("example"))
+        # A planner can operate another agent's lease. Affinity follows the credential.
+        success(base, keys["alice"], "claim_node", node_id="exampleRoot", agent_id="bob:window")
+        args = dict(node_id="exampleRoot", agent_id="bob:window", proof_body="by trivial")
+        draft = clients.submit(success, base, keys["alice"], "verify_draft", **args)
+        wait_queued(service.verifier)
+        assert not shared.run_once() and local.run_once()
+        assert draft.result()["ok"]
+        workers = {w["worker_id"]: w for w in service.verifier.pool_status()["workers"]}
+        assert workers["alice-local"]["jobs_completed"] == 1 and workers["shared-1"]["jobs_completed"] == 0
+        assert workers["alice-local"]["capabilities"]["only_own"] and not workers["shared-1"]["capabilities"]["only_own"]
+
+        proof = clients.submit(success, base, keys["bob"], "submit_proof", **args)
+        wait_queued(service.verifier)
+        assert not local.run_once()
+        assert shared.run_once(3) and proof.result()["ok"]
+
+
+@pytest.mark.parametrize("identity", [
+    {"roles": ["prover", "planner"]}, {"roles": ["prover", "admin"]}, {"roles": ["admin", "planner"]},
+    {"roles": []}, {"roles": ["other"]}, {"roles": "prover"}, {"roles": ["admin"], "role": "planner"},
+])
+def test_invalid_roles(identity):
+    with pytest.raises(ValueError):
+        server.member_roles(identity)
+
+
+def wait_queued(pool):
+    with pool.db.verification_changed:
+        assert pool.db.verification_changed.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"], timeout=2)
+
+
+def finish(pool, job):
+    result = Verifier("mock").verify(job["source"], job["expected_signature"])
+    pool.complete_job(job["job_id"], job["worker_id"], job["lease_epoch"], asdict(result),
+                      member_id=job["worker_member_id"])
+
+
+@pytest.mark.parametrize("mode", ["saturated", "stale", "wrong-kind", "wrong-backend", "hung", "disabled"])
+def test_fallback(service, mode):
+    pool = service.verifier
+    if mode == "disabled":
+        pool.affinity_grace_seconds = 0
+    service.create_task(**task("fallback"))
+    service.claim_node("fallbackRoot", "alice:editor")
+    pool.record_heartbeat("alice-local", member_id="alice", backend="lean" if mode == "wrong-backend" else "mock",
+                          active_jobs=int(mode == "saturated"), capabilities={"kinds": ["L2" if mode == "wrong-kind" else "L1"]})
+    if mode == "stale":
+        with pool.db.transaction() as conn:
+            conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0")
+    with ThreadPoolExecutor(2) as clients:
+        # Long poll can already be asleep before the job arrives.
+        shared = clients.submit(pool.claim_job, "shared-1", backend="mock", member_id="gpu1", wait_seconds=3)
+        proof = clients.submit(service.submit_proof, "fallbackRoot", "alice:editor", "by trivial")
+        job = shared.result(timeout=4)["job"]
+        assert job["preferred_member_id"] == "alice"
+        delay = job["affinity_until"] - job["created_at"]
+        if mode == "hung":
+            assert delay == pytest.approx(.8, abs=.001)
+            assert job["affinity_until"] <= job["started_at"] < job["affinity_until"] + 1
+        else:
+            assert delay == 0
+        finish(pool, job)
+        assert proof.result()["ok"]
+
+
+def test_available_slot_and_own_priority(service):
+    pool = service.verifier
+    for member in ("alice", "bob"):
+        service.create_task(**task(member))
+        service.claim_node(member + "Root", member)
+    pool.record_heartbeat("local", member_id="alice", backend="mock", capabilities={"kinds": ["L1"]})
+    with ThreadPoolExecutor(3) as clients:
+        bob = clients.submit(service.submit_proof, "bobRoot", "bob", "by trivial")
+        wait_queued(pool)
+        assert pool.claim_job("local", backend="mock", member_id="alice", only_own=True)["job"] is None
+        alice = clients.submit(service.verify_draft, "aliceRoot", "alice", "by trivial")
+        with pool.db.verification_changed:
+            assert pool.db.verification_changed.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 2, 2)
+        own = pool.claim_job("local", backend="mock", member_id="alice")["job"]
+        assert own["preferred_member_id"] == "alice"
+        assert pool.pool_status()["workers"][0]["active_jobs"] == 1
+        # Another draft arrives before the next heartbeat. The shared worker can take both jobs.
+        more = clients.submit(service.verify_draft, "aliceRoot", "alice", "by trivial")
+        for expected in ("bob", "alice"):
+            job = pool.claim_job("shared", backend="mock", member_id="gpu1", wait_seconds=2)["job"]
+            assert job["preferred_member_id"] == expected and job["affinity_until"] == job["created_at"]
+            finish(pool, job)
+        finish(pool, own)
+        assert all(f.result()["ok"] for f in (bob, alice, more))
+        assert all(w["active_jobs"] == 0 for w in pool.pool_status()["workers"])
+    for invalid in (1, None, "yes"):
+        with pytest.raises(ValueError, match="boolean"):
+            pool.claim_job("shared", backend="mock", only_own=invalid)
+    with pytest.raises(ValueError, match="member-scoped"):
+        pool.claim_job("shared", backend="mock", only_own=True)
+    for invalid in (True, -1, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="affinity"):
+            RemoteVerifier(pool.db, affinity_grace_seconds=invalid)
+
+
+def test_reclaim_releases_slot_and_affinity(service):
+    pool = service.verifier
+    service.create_task(**task("retry"))
+    service.claim_node("retryRoot", "alice")
+    pool.record_heartbeat("local", member_id="alice", backend="mock", capabilities={"kinds": ["L1"]})
+    with ThreadPoolExecutor(1) as clients:
+        proof = clients.submit(service.submit_proof, "retryRoot", "alice", "by trivial")
+        old = pool.claim_job("local", backend="mock", member_id="alice", only_own=True, wait_seconds=2)["job"]
+        assert pool.db.reclaim_expired_verification_jobs(now=old["lease_expires_at"]) == 1
+        assert pool.pool_status()["workers"][0]["active_jobs"] == 0
+        retry = pool.claim_job("shared", backend="mock")["job"]
+        assert retry["job_id"] == old["job_id"] and retry["affinity_until"] is None
+        finish(pool, retry)
+        assert proof.result()["ok"]
+
+
+@pytest.fixture
+def layout(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    cwd = tmp_path / "workspace"
+    project = home / "goldbach/lean"
+    repo = project.parent
+    toolkit = home / "goldbach-grh-circle-toolkit"
+    lean_bin = home / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
+    cache = project / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"
+    for path in (cwd / "lakefile.toml", project / "lakefile.toml", project / "lean-toolchain", cache,
+                 repo / "tools/goldbach.py", repo / ".github/scripts/outside-guard.mjs",
+                 toolkit / "scripts/check_guards.py", lean_bin / "lake", repo / ".git/goldbach-lease.json"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    (project / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+    (lean_bin / "lake").write_text("#!/bin/sh\necho 'Lean (version 4.36.0, fixture)'\n")
+    (lean_bin / "lake").chmod(0o700)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(local_config, "DEFAULT_CONFIG_PATHS", [cwd / "proofmesh-verifier.json",
+                                                               home / ".config/proofmesh/verifier.json"])
+    for key in (*local_config.PATH_KEYS, "verifier_config", "l2_image"):
+        monkeypatch.delenv("PROOFMESH_" + key.upper(), raising=False)
+    monkeypatch.delenv("GOLDBACH_REPO", raising=False)
+    return dict(lean_project=project, lean_bin=lean_bin, goldbach_repo=repo, toolkit_dir=toolkit, mathlib_cache=cache)
+
+
+def test_discovery_and_sources(layout, monkeypatch, tmp_path, capsys):
+    opened = []
+    original = Path.open
+    def track(path, *args, **kwargs):
+        opened.append(path)
+        return original(path, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", track)
+        paths = local_config.discover_local_verifier_env()
+    assert set(opened) <= {Path.cwd() / "lean-toolchain", layout["lean_project"] / "lean-toolchain"}
+    assert paths == {**layout, "sources": dict.fromkeys(local_config.PATH_KEYS, "auto")}
+    paths = local_config.discover_local_verifier_env(auto_discover=False)
+    assert all(paths[k] is None for k in layout)
+    assert local_config.build_lean_env(layout["lean_bin"], {"PATH": "/test"}) == {
+        **local_config.CACHE_ENV, "PATH": str(layout["lean_bin"]) + ":/test"}
+
+    cfg = tmp_path / "settings.json"
+    cfg.write_text(json.dumps({"project_dir": str(layout["lean_project"])}))
+    monkeypatch.setenv("PROOFMESH_LEAN_PROJECT", str(tmp_path))
+    def doctor(*args):
+        result = cli.main(["doctor", "--json", *args])
+        return result, json.loads(capsys.readouterr().out)["checks"]
+    assert doctor()[1]["lean_project"]["source"] == "env"
+    status, checks = doctor("--config", str(cfg))
+    assert status == 0 and checks["lean_project"]["source"] == "config"
+    status, checks = doctor("--config", str(cfg), "--lean-project", str(tmp_path))
+    assert status == 1 and checks["lean_project"]["source"] == "cli"
+
+
+def test_doctor_config_and_worker_roundtrip(service, layout, tmp_path, capsys, monkeypatch):
+    path = tmp_path / "nested/verifier.json"
+    secret = "pm_" + secrets.token_urlsafe()
+    monkeypatch.setenv("PROOFMESH_TOKEN", secret)
+    assert cli.main(["doctor", "--write-config", str(path)]) == 0
+    output = capsys.readouterr().out
+    assert "[auto]" in output and secret not in output
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600 and secret not in path.read_text()
+    config = json.loads(path.read_text())
+    assert config == {"token_env": "PROOFMESH_TOKEN", **{k: str(layout[k]) for k in local_config.PATH_KEYS}}
+    with team_server(service, {secret: {"roles": ["verifier"], "member_id": "alice"}}) as base:
+        config.update(url=base, worker_id="alice-local", backend="mock", only_own=True, max_concurrency=2)
+        path.write_text(json.dumps(config))
+        assert cli.main(["verifier-worker", "--config", str(path), "--once"]) == 0
+        [worker] = service.verifier.pool_status()["workers"]
+        assert (worker["worker_id"], worker["member_id"], worker["max_concurrency"]) == ("alice-local", "alice", 2)
+        assert worker["capabilities"]["only_own"]
+    def inspect(host):
+        verifier = host.service.verifier
+        assert verifier.project_dir == layout["lean_project"] and verifier.lean_bin == layout["lean_bin"]
+        assert verifier.goldbach_repo == layout["goldbach_repo"] and verifier.toolkit_dir == layout["toolkit_dir"]
+        assert verifier.backend == "mock" and verifier.l1_timeout == 7 and verifier.l2_timeout == 11
+    monkeypatch.setattr(server.ProofMeshHTTPServer, "serve_forever", inspect)
+    config.update(l1_timeout=3, l2_timeout=11)
+    path.write_text(json.dumps(config))
+    cli.main(["serve", "--db", str(tmp_path / "local.db"), "--port", "0", "--config", str(path), "--l1-timeout", "7"])
+
+
+def test_config_resolution_and_validation(layout, tmp_path, monkeypatch):
+    assert local_config.load_verifier_config() == {}
+    first, second = local_config.DEFAULT_CONFIG_PATHS
+    second.parent.mkdir(parents=True)
+    second.write_text('{"worker_id":"second"}')
+    assert local_config.load_verifier_config()["worker_id"] == "second"
+    first.write_text('{"worker_id":"first"}')
+    assert local_config.load_verifier_config()["worker_id"] == "first"
+    monkeypatch.setenv("PROOFMESH_VERIFIER_CONFIG", str(tmp_path / "absent"))
+    with pytest.raises(ValueError):
+        local_config.load_verifier_config()
+    assert local_config.load_verifier_config(first)["worker_id"] == "first"
+    secret = secrets.token_urlsafe()
+    first.write_text(json.dumps({"token": secret}))
+    first.chmod(0o644)
+    with pytest.raises(ValueError, match="private"):
+        local_config.load_verifier_config(first)
+    first.chmod(0o600)
+    assert local_config.load_verifier_config(first)["token"] == secret
+    for raw in ("oops", "[]", '{"unknown":true}', '{"only_own":1}', '{"poll_wait":90}'):
+        first.write_text(raw)
+        with pytest.raises(ValueError):
+            local_config.load_verifier_config(first)
+
+
+def test_upgrade_persisted_queue(tmp_path):
+    path = tmp_path / "v20.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("""CREATE TABLE verification_jobs(job_id TEXT PRIMARY KEY, status TEXT, backend TEXT,
+            kind TEXT, created_at REAL, lease_expires_at REAL, worker_id TEXT, worker_member_id TEXT, started_at REAL,
+            lease_epoch INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 3,
+            allowed_imports TEXT DEFAULT '[]', allow_sorry INTEGER DEFAULT 0)""")
+        conn.execute("INSERT INTO verification_jobs(job_id,status,backend,kind,created_at) VALUES('old','QUEUED','mock','L1',0)")
+        conn.commit()
+    for _ in range(2):
+        with closing(ProofMeshDB(path)) as db, db.transaction(write=False) as conn:
+            assert tuple(conn.execute("SELECT preferred_member_id,affinity_until FROM verification_jobs").fetchone()) == (None, None)
+    with closing(ProofMeshDB(path)) as db:
+        job = RemoteVerifier(db, "mock").claim_job("shared", backend="mock")["job"]
+        assert job["job_id"] == "old"

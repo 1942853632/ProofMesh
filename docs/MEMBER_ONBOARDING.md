@@ -129,4 +129,13 @@ claude mcp add --transport http proofmesh http://127.0.0.1:8765/mcp
 
 Host 使用 `--verifier-mode remote` 时，多位 Planner 和 Prover 继续使用同一个 MCP 地址。提交后，Host 等待较高配 Linux 节点返回编译结果。成员可通过看板或 `proofmesh verifiers --url "$BASE"` 查看节点在线状态、占用槽位和排队数。Planner 和 Admin 可直接调用 `get_cluster_verifiers`。
 
-提供验证算力的成员从房主取得 HTTPS 基址和独立的 verifier 令牌，把令牌放入私有环境变量 `PROOFMESH_TOKEN`。准备好团队固定版本的 Lean 项目后运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean`，将 v1 换成本节点 ID。节点通过出站连接领取与后端匹配的作业。详细配置见[独立验证节点](ROLE_GUIDES.md#独立验证节点)。
+提供验证算力的成员从房主取得 Host 的 HTTPS 基址与具名令牌，把令牌放入私有环境变量 `PROOFMESH_TOKEN`。已担任 Planner 或 Prover 时，可请房主在 `init-tokens` 的 `--verifiers` 名单中加入同一成员名。例如 `--planner alice --verifiers alice,gpu1` 会为 Alice 生成一枚双角色令牌。
+
+在自己的机器上运行 `proofmesh doctor`，可查看自动找到的 Lean 4.36.0、Goldbach 工程及 Mathlib 缓存路径。以下命令保存环境并启动只处理本人作业的节点。
+
+```sh
+proofmesh doctor --write-config ~/.config/proofmesh/verifier.json
+proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BASE" --worker-id alice-local --backend lean --only-own
+```
+
+本机下线、槽位用尽或未及时领取时，共享池会接手本人的作业。愿意验证他人作业时，去掉 `--only-own`。每个 Worker 使用独立的节点 ID，同一成员可以有多个 Worker。[独立验证节点](ROLE_GUIDES.md#独立验证节点)

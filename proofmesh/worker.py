@@ -13,6 +13,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, build_opener
 
+from .local_config import add_local_options, load_verifier_config, resolve_local_paths
 from .import_gap import NoRedirect
 from .verifier import Verifier, VerifyResult
 from .verifier_pool import worker_identity
@@ -24,13 +25,18 @@ TRANSPORT_ERRORS = (OSError, HTTPException, ValueError)
 
 class VerifierWorker:
     def __init__(self, url, *, token=None, worker_id=None, backend=None, project_dir=None, l2_image=None,
-                 max_concurrency=1, l1_timeout=None, l2_timeout=None, poll_wait=15, heartbeat_interval=15):
+                 max_concurrency=1, l1_timeout=None, l2_timeout=None, poll_wait=15, heartbeat_interval=15,
+                 lean_bin=None, only_own=False, goldbach_repo=None, toolkit_dir=None):
+        if type(only_own) is not bool:
+            raise ValueError("only_own must be boolean")
+        self.only_own = only_own
         parsed = urlsplit(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
             raise ValueError("expected an HTTP(S) Host URL")
         if not 0 <= poll_wait <= 30 or not math.isfinite(heartbeat_interval) or heartbeat_interval <= 0:
             raise ValueError("invalid poll wait or heartbeat interval")
-        self.verifier = Verifier(backend=backend, project_dir=project_dir, l2_image=l2_image,
+        self.verifier = Verifier(backend=backend, project_dir=project_dir, l2_image=l2_image, lean_bin=lean_bin,
+                                 toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout)
         self.url = url.rstrip("/")
         self.token = token
@@ -63,7 +69,7 @@ class VerifierWorker:
             active = self._active
         self._post("heartbeat", dict(worker_id=self.worker_id, backend=self.verifier.backend,
                                      max_concurrency=self.max_concurrency, active_jobs=active,
-                                     capabilities={"kinds": self.kinds}))
+                                     capabilities={"kinds": self.kinds, "only_own": self.only_own}))
 
     def _keep_lease(self, done, path, ownership, ttl):
         while not done.wait(max(1, ttl / 3)):
@@ -85,7 +91,7 @@ class VerifierWorker:
 
     def run_once(self, wait_seconds=0):
         job = self._post("jobs/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
-                         kinds=self.kinds, wait_seconds=wait_seconds), timeout=wait_seconds + 10)["job"]
+                         kinds=self.kinds, wait_seconds=wait_seconds, only_own=self.only_own), timeout=wait_seconds + 10)["job"]
         if job is None:
             return False
         path = "jobs/" + quote(job["job_id"], safe="")
@@ -159,22 +165,38 @@ class VerifierWorker:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="proofmesh verifier-worker", description=__doc__)
-    parser.add_argument("--url", required=True)
+    add_local_options(parser)
+    parser.add_argument("--url")
     parser.add_argument("--worker-id")
-    parser.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    parser.add_argument("--token")
     parser.add_argument("--backend", choices=("lean", "mock"))
-    parser.add_argument("--project-dir", "--lean-project")
-    parser.add_argument("--l2-image")
-    parser.add_argument("--max-concurrency", type=int, default=1)
+    parser.add_argument("--only-own", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--max-concurrency", type=int)
     parser.add_argument("--l1-timeout", type=int)
     parser.add_argument("--l2-timeout", type=int)
-    parser.add_argument("--poll-wait", type=float, default=15)
-    parser.add_argument("--heartbeat-interval", type=float, default=15)
+    parser.add_argument("--poll-wait", type=float)
+    parser.add_argument("--heartbeat-interval", type=float)
     parser.add_argument("--once", action="store_true")
-    options = vars(parser.parse_args(argv))
-    once = options.pop("once")
-    worker = VerifierWorker(**options)
-    if once:
+    args = parser.parse_args(argv)
+    try:
+        config = load_verifier_config(args.config)
+        paths = resolve_local_paths(args, config)
+        keys = ("backend", "worker_id", "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait",
+                "heartbeat_interval", "only_own", "l2_image")
+        options = {key: config[key] for key in keys if key in config}
+        options.update({key: getattr(args, key) for key in keys if getattr(args, key) is not None})
+        url = args.url or config.get("url") or os.getenv("PROOFMESH_URL")
+        if not url:
+            raise ValueError("set --url, verifier config url, or PROOFMESH_URL")
+        token = args.token if args.token is not None else config.get("token")
+        if token is None:
+            token = os.getenv(config.get("token_env", "PROOFMESH_TOKEN"))
+        worker = VerifierWorker(url, token=token, project_dir=paths["lean_project"],
+                                lean_bin=paths["lean_bin"], toolkit_dir=paths["toolkit_dir"],
+                                goldbach_repo=paths["goldbach_repo"], **options)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.once:
         worker._heartbeat()
         worker.run_once()
     else:

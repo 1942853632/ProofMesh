@@ -20,6 +20,8 @@ from urllib.request import Request, build_opener
 
 from . import import_gap, server, worker
 from .db import ProofMeshDB
+from .local_config import (REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, is_lean_project,
+                           load_verifier_config, resolve_local_paths)
 from .service import ProofMeshService, member_identifier
 from .smoke import run_smoke
 from .verifier import Verifier
@@ -31,20 +33,32 @@ def print_json(value):
 
 
 def doctor(args):
+    config = load_verifier_config(args.config)
+    paths = resolve_local_paths(args, config)
+    sources = paths["sources"]
     checks = {}
 
     def check(name, ok, detail):
         checks[name] = {"ok": bool(ok), "detail": str(detail)}
 
     check("python", sys.version_info >= (3, 11), sys.version.split()[0])
-    project = args.lean_project or os.getenv("PROOFMESH_LEAN_PROJECT")
-    lake = shutil.which("lake")
+    project = paths["lean_project"]
+    lean_bin = paths["lean_bin"]
+    env = build_lean_env(lean_bin)
+    if lean_bin:
+        candidate = lean_bin / "lake"
+        lake = str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+    else:
+        lake = shutil.which("lake")
+        if lake:
+            sources["lean_bin"] = "env"
+    check("lean_bin", lake, lean_bin or (Path(lake).parent if lake else "not found"))
     check("lake", lake, lake or "not found")
     version = "lake not found"
     compiled = False
     if lake:
         try:
-            result = subprocess.run([lake, "env", "lean", "--version"], cwd=project,
+            result = subprocess.run([lake, "env", "lean", "--version"], cwd=project, env=env,
                                     text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
             version = result.stdout.strip() or f"exit {result.returncode}"
             compiled = result.returncode == 0
@@ -53,40 +67,46 @@ def doctor(args):
     check("lean_version", compiled, version)
     pinned = compiled and re.search(r"\bversion 4\.36\.0(?=[, )]|$)", version)
     check("pinned_4.36.0", pinned, "Lean 4.36.0")
-    cache = None
-    if project:
-        root = Path(project)
-        for build in (root / ".lake/packages/mathlib", root):
-            candidate = build / ".lake/build/lib/lean/Mathlib.olean"
-            if candidate.is_file():
-                cache = candidate
-                break
+    cache = paths["mathlib_cache"]
     check("mathlib_cache", cache, cache or "Mathlib.olean not found")
-    project_ok = bool(project and any((Path(project) / f).is_file() for f in ("lakefile.lean", "lakefile.toml")))
-    check("lean_project", project_ok, project or "not configured")
+    check("lean_project", project and is_lean_project(project), project or "not configured")
     docker = shutil.which("docker")
     check("docker", docker, docker or "not found")
-    image = os.getenv("PROOFMESH_L2_IMAGE")
-    check("l2_image", image, image or "PROOFMESH_L2_IMAGE not configured")
-    for name, arg, env, files in (
-        ("goldbach_repo", args.goldbach_repo, "PROOFMESH_GOLDBACH_REPO",
-         ("tools/goldbach.py", ".github/scripts/outside-guard.mjs")),
-        ("toolkit_dir", args.toolkit_dir, "PROOFMESH_TOOLKIT_DIR", ("scripts/check_guards.py",)),
-    ):
-        path = arg or os.getenv(env)
-        missing = [f for f in files if not path or not (Path(path) / f).is_file()]
+    image = args.l2_image or config.get("l2_image") or os.getenv("PROOFMESH_L2_IMAGE")
+    if args.l2_image:
+        sources["l2_image"] = "cli"
+    elif "l2_image" in config:
+        sources["l2_image"] = "config"
+    else:
+        sources["l2_image"] = "env" if image else "none"
+    check("l2_image", image, image or "not configured")
+    for name, files in (("goldbach_repo", REPO_MARKERS), ("toolkit_dir", TOOLKIT_MARKERS)):
+        path = paths[name]
+        missing = [f for f in files if not path or not (path / f).is_file()]
         check(name, not missing, ("missing " + ", ".join(missing)) if path and missing else path or "not configured")
     required = ["python"]
-    if args.lean_project:
+    if sources["lean_project"] in ("cli", "config"):
         required.extend(["lean_project", "pinned_4.36.0", "mathlib_cache"])
-    required.extend(name for name in ("goldbach_repo", "toolkit_dir") if getattr(args, name))
+    required.extend(name for name in ("lean_bin", "goldbach_repo", "toolkit_dir") if sources[name] in ("cli", "config"))
+    for name, source in sources.items():
+        checks[name]["source"] = source
     ok = all(checks[name]["ok"] for name in required)
+    if ok and args.write_config:
+        template = {key: str(paths[key]) for key in ("lean_project", "lean_bin", "goldbach_repo", "toolkit_dir")
+                    if paths[key] is not None}
+        template["token_env"] = "PROOFMESH_TOKEN"
+        if image:
+            template["l2_image"] = image
+        path = args.write_config.expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, json.dumps(template, indent=2) + "\n", replace=False)
     if args.json:
         print_json({"ok": ok, "checks": checks})
     else:
         for name, item in checks.items():
             status = "OK" if item["ok"] else ("FAIL" if name in required else "WARN")
-            print(f"{status:4}  {name:16}  {' '.join(item['detail'].splitlines())}")
+            source = f" [{item['source']}]" if "source" in item else ""
+            print(f"{status:4}  {name:16}{source}  {' '.join(item['detail'].splitlines())}")
     return 0 if ok else 1
 
 
@@ -113,10 +133,16 @@ def init_tokens(args):
             continue
         for name in names.split(","):
             member = member_identifier(name.strip())
-            if member in members:
+            roles = members.setdefault(member, [])
+            if roles and (role != "verifier" or role in roles):
                 raise ValueError("member names must be unique")
-            members[member] = role
-    tokens = {"pm_" + secrets.token_urlsafe(32): {"member_id": member, "role": role} for member, role in members.items()}
+            roles.append(role)
+    tokens = {}
+    for member, roles in members.items():
+        identity = {"member_id": member, "role": roles[0]}
+        if len(roles) > 1:
+            identity["roles"] = roles
+        tokens["pm_" + secrets.token_urlsafe(32)] = identity
     content = json.dumps(tokens, ensure_ascii=False, indent=2)
     try:
         atomic_write(args.out, content + "\n", replace=args.force)
@@ -127,7 +153,7 @@ def init_tokens(args):
     else:
         print(args.out)
         for identity in tokens.values():
-            print(identity["role"], identity["member_id"])
+            print("+".join(identity.get("roles", [identity["role"]])), identity["member_id"])
 
 
 def read_payload(args, resource=""):
@@ -296,9 +322,8 @@ def main(argv=None):
     commands.add_parser("serve", help="start the HTTP and MCP server")
     commands.add_parser("import-gap", help="import a Goldbach lease")
     p = commands.add_parser("doctor", help="inspect the verifier environment")
-    p.add_argument("--lean-project", type=Path)
-    p.add_argument("--goldbach-repo", type=Path)
-    p.add_argument("--toolkit-dir", type=Path)
+    add_local_options(p)
+    p.add_argument("--write-config", type=Path)
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=doctor)
     p = commands.add_parser("init-tokens", help="generate private member credentials")

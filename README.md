@@ -105,6 +105,15 @@ proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean --max-conc
 
 成员可用 `proofmesh verifiers --url "$BASE"` 或看板查看节点、队列与完成数。房主可用 `proofmesh verifiers --db team.sqlite3 --json` 读取上次启动的 Host 配置和数据库快照。远程 L2 需要 Host 加 `--remote-l2`，并在至少一个 Worker 上设置预装镜像 `PROOFMESH_L2_IMAGE`。[验证节点部署](docs/ROLE_GUIDES.md#独立验证节点)
 
+Planner、Prover 或 Admin 也可以在自己的机器上运行 Worker。在成员名单中用同一个名字兼任两种角色，例如 `--planner alice --provers bob --verifiers alice,gpu1`。Alice 用同一枚令牌连接 MCP 和 Worker。Host 优先把她发起的草稿、证明和胶水检查交给她在线且有空槽的 Worker。本机离线或已满时，共享池立即可领。本机心跳正常却未领取时，共享池在默认 3 秒后接手。
+
+已有 Goldbach 或 goldbach-proofs 检出的成员可直接复用 Lean 4.36.0 和 Mathlib 缓存。在自己的机器上执行以下命令。去掉 `--only-own` 可用空闲槽位帮助其他成员。
+
+```sh
+proofmesh doctor --write-config ~/.config/proofmesh/verifier.json
+proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BASE" --backend lean --only-own
+```
+
 ## 掉线后保留了什么
 
 ```mermaid

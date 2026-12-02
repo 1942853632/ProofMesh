@@ -27,7 +27,7 @@ output{display:block;color:#873a20}.note{color:var(--muted)}[hidden]{display:non
 <output id="message" aria-live="polite"></output>
 <section id="pool" hidden><h2>验证节点池 · Verifier Pool</h2><p id="pool-summary"></p>
 <div class="table-wrap"><table><thead><tr><th>验证节点</th><th>状态</th><th>后端</th><th>运行 / 并发槽</th>
-<th>通过</th><th>失败</th><th>平均 ms</th></tr></thead><tbody id="workers"></tbody></table></div></section>
+<th>通过</th><th>失败</th><th>平均 ms</th><th>模式</th></tr></thead><tbody id="workers"></tbody></table></div></section>
 <div id="workspace" hidden>
 <section><div class="row heading"><h2 id="name"></h2><span id="state"></span></div><div class="row" id="counts"></div>
 <div class="row toolbar" id="policy"></div>
@@ -237,6 +237,9 @@ function renderPool(pool) {
     for (const v of [w.worker_id, w.status, w.backend, w.active_jobs + ' / ' + w.max_concurrency,
                      w.jobs_completed, w.jobs_failed, runs ? Math.round(w.total_compile_ms / runs) : '—'])
       row.append(element('td', v));
+    const modeCell = element('td');
+    modeCell.append(badge(w.capabilities.only_own ? '仅本人' : '共享'));
+    row.append(modeCell);
     return row;
   }));
   el('pool').hidden = false;
@@ -257,7 +260,7 @@ async function update() {
       return opt;
     }));
     if (tasks.some(t => t.task_id === old)) el('tasks').value = old;
-    el('identity').replaceChildren(badge([health.role, health.member_id, health.backend].filter(Boolean).join(' · ')));
+    el('identity').replaceChildren(badge([(health.roles || [health.role]).join('+'), health.member_id, health.backend].filter(Boolean).join(' · ')));
     const id = el('tasks').value;
     if (!id) {
       el('message').textContent = health.role === 'verifier' ? '' : '暂无任务';

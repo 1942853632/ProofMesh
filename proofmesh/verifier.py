@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .guard import check_lean_source, normalize_sublemma_hygiene, signature_present
+from .local_config import build_lean_env
 
-CACHE_ENV = {"LAKE_ARTIFACT_CACHE": "true", "LAKE_RESTORE_ARTIFACTS": "true"}
 LEAN_OPTIONS = ["-DmaxHeartbeats=400000", "-DautoImplicit=false"]
 
 
@@ -77,8 +77,8 @@ def run_toolkit_guards(source_path, *, module, rel_path, community_imports=(),
                           capture_output=True, text=True, timeout=120, check=True)
 
 
-def run_compiler(cmd, *, output, cwd, timeout, local):
-    options = dict(cwd=cwd, env={**os.environ, **CACHE_ENV}, stdout=output, stderr=subprocess.STDOUT)
+def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None):
+    options = dict(cwd=cwd, env=build_lean_env(lean_bin), stdout=output, stderr=subprocess.STDOUT)
     if not local or not hasattr(os, "wait4"):
         result = subprocess.run(cmd, timeout=timeout, check=False, **options)
         return result.returncode, None
@@ -129,7 +129,7 @@ class Verifier(VerificationChecks):
     mode = "local"
 
     def __init__(self, backend=None, project_dir=None, l2_image=None, max_concurrency=None,
-                 l1_timeout=None, l2_timeout=None):
+                 l1_timeout=None, l2_timeout=None, lean_bin=None, goldbach_repo=None, toolkit_dir=None):
         self.l1_timeout = configured_timeout(l1_timeout, "l1_timeout", 180)
         self.l2_timeout = configured_timeout(l2_timeout, "l2_timeout", 930)
         if max_concurrency is None:
@@ -137,7 +137,12 @@ class Verifier(VerificationChecks):
         if type(max_concurrency) is not int or max_concurrency < 1:
             raise ValueError("max_concurrency must be a positive integer")
         self._compile_slots = threading.BoundedSemaphore(max_concurrency)
-        self.backend = backend or ("lean" if shutil.which("lake") else "mock")
+        self.lean_bin = lean_bin or os.getenv("PROOFMESH_LEAN_BIN")
+        self.goldbach_repo = goldbach_repo
+        self.toolkit_dir = toolkit_dir
+        if self.lean_bin and backend != "mock" and not os.access(Path(self.lean_bin, "lake"), os.X_OK):
+            raise ValueError("lean_bin must contain an executable lake")
+        self.backend = backend or ("lean" if self.lean_bin or shutil.which("lake") else "mock")
         if self.backend not in {"lean", "mock"}:
             raise ValueError("backend must be lean or mock")
         self.project_dir = project_dir or os.getenv("PROOFMESH_LEAN_PROJECT")
@@ -166,7 +171,8 @@ class Verifier(VerificationChecks):
                             with tempfile.TemporaryDirectory() as tmp:
                                 path = Path(tmp, "Proof.lean")
                                 path.write_text(source, encoding="utf-8")
-                                run_toolkit_guards(path, module=target_module,
+                                run_toolkit_guards(path, module=target_module, toolkit_dir=self.toolkit_dir,
+                                                   goldbach_repo=self.goldbach_repo,
                                                    rel_path="lean/" + target_module.replace(".", "/") + ".lean",
                                                    community_imports=sorted(m for m in allowed_imports or ()
                                                                             if m.startswith("Conjectures.")))
@@ -201,7 +207,8 @@ class Verifier(VerificationChecks):
             else:
                 cmd = ["lake", "env", "lean", *LEAN_OPTIONS, str(path)]
             code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
-                                      timeout=self.l2_timeout if l2 else self.l1_timeout, local=not l2)
+                                      timeout=self.l2_timeout if l2 else self.l1_timeout, local=not l2,
+                                      lean_bin=self.lean_bin)
             output.seek(0)
             diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
             if code:

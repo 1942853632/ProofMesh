@@ -1,0 +1,160 @@
+"""Operator configuration and bounded discovery of existing verifier installations."""
+
+import json
+import math
+import os
+import re
+import shutil
+from pathlib import Path
+
+
+DEFAULT_CONFIG_PATHS = [Path("./proofmesh-verifier.json"), Path.home() / ".config/proofmesh/verifier.json"]
+CACHE_ENV = {"LAKE_ARTIFACT_CACHE": "true", "LAKE_RESTORE_ARTIFACTS": "true"}
+PATH_KEYS = ("lean_project", "lean_bin", "goldbach_repo", "toolkit_dir")
+REPO_MARKERS = ("tools/goldbach.py", ".github/scripts/outside-guard.mjs")
+TOOLKIT_MARKERS = ("scripts/check_guards.py",)
+CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", "project_dir", "l2_image",
+               "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval", "only_own"}
+
+
+def load_verifier_config(config_path=None):
+    path = config_path if config_path is not None else os.getenv("PROOFMESH_VERIFIER_CONFIG")
+    if path is None:
+        path = next((p for p in DEFAULT_CONFIG_PATHS if p.is_file()), None)
+        if path is None:
+            return {}
+    path = Path(path).expanduser()
+    try:
+        with path.open(encoding="utf-8") as stream:
+            private = not (os.fstat(stream.fileno()).st_mode & 0o077)
+            config = json.load(stream)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot read verifier JSON config at {path}") from exc
+    if not isinstance(config, dict) or config.keys() - CONFIG_KEYS:
+        raise ValueError("expected a verifier config object with supported keys")
+    if "token" in config and not private:
+        raise ValueError("verifier config containing a token must be private (chmod 600)")
+    for key, value in config.items():
+        if key in ("max_concurrency", "l1_timeout", "l2_timeout"):
+            valid = type(value) is int and value >= 1
+        elif key in ("poll_wait", "heartbeat_interval"):
+            valid = type(value) in (int, float) and math.isfinite(value)
+            valid = valid and (0 <= value <= 30 if key == "poll_wait" else value > 0)
+        elif key == "only_own":
+            valid = type(value) is bool
+        else:
+            valid = isinstance(value, str) and bool(value.strip())
+        if not valid:
+            raise ValueError(f"invalid verifier config field {key}")
+    if "backend" in config and config["backend"] not in ("lean", "mock"):
+        raise ValueError("invalid verifier backend")
+    if "token_env" in config and not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", config["token_env"]):
+        raise ValueError("invalid token_env name")
+    if "project_dir" in config:
+        alias = config.pop("project_dir")
+        if config.setdefault("lean_project", alias) != alias:
+            raise ValueError("conflicting lean_project and project_dir")
+    for key in PATH_KEYS:
+        if key in config:
+            config[key] = str((path.parent / Path(config[key]).expanduser()).resolve())
+    return config
+
+
+def mathlib_cache(project):
+    for build in (project / ".lake/packages/mathlib", project):
+        candidate = build / ".lake/build/lib/lean/Mathlib.olean"
+        if candidate.is_file():
+            return candidate
+
+
+def is_lean_project(path):
+    return any((path / marker).is_file() for marker in ("lakefile.lean", "lakefile.toml"))
+
+
+def _project_rank(project):
+    toolchain = project / "lean-toolchain"
+    try:
+        pinned = bool(re.fullmatch(r"(?:leanprover/lean4:)?v?4\.36\.0", toolchain.read_text().strip()))
+    except (OSError, UnicodeError):
+        pinned = False
+    return (bool(mathlib_cache(project)), pinned)
+
+
+def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_repo=None, toolkit_dir=None,
+                                cwd=None, home=None, env=None, auto_discover=True):
+    cwd = Path.cwd() if cwd is None else Path(cwd).resolve()
+    home = Path.home() if home is None else Path(home).resolve()
+    env = os.environ if env is None else env
+    paths = {}
+    sources = {}
+
+    def select(key, explicit, *variables):
+        value = explicit
+        source = "cli"
+        if value is None:
+            value = next((env[name] for name in variables if env.get(name)), None)
+            source = "env" if value else "none"
+        paths[key] = (cwd / Path(value).expanduser()).resolve() if value is not None else None
+        sources[key] = source
+
+    select("goldbach_repo", goldbach_repo, "PROOFMESH_GOLDBACH_REPO", "GOLDBACH_REPO")
+    select("lean_project", lean_project, "PROOFMESH_LEAN_PROJECT")
+    select("lean_bin", lean_bin, "PROOFMESH_LEAN_BIN")
+    select("toolkit_dir", toolkit_dir, "PROOFMESH_TOOLKIT_DIR")
+    if auto_discover:
+        trees = [parent / name for parent in (home, cwd.parent) for name in ("goldbach", "goldbach-proofs")]
+        if paths["goldbach_repo"] is None:
+            paths["goldbach_repo"] = next((d for d in (cwd, cwd.parent, *trees)
+                                           if all((d / m).is_file() for m in REPO_MARKERS)), None)
+        if paths["lean_project"] is None:
+            candidates = [cwd, cwd / "lean", *(tree / "lean" for tree in trees)]
+            if paths["goldbach_repo"]:
+                candidates.insert(0, paths["goldbach_repo"] / "lean")
+            paths["lean_project"] = max((d for d in dict.fromkeys(candidates) if is_lean_project(d)),
+                                        key=_project_rank, default=None)
+        if paths["toolkit_dir"] is None:
+            candidates = (d / "goldbach-grh-circle-toolkit" for d in (home, cwd.parent, cwd))
+            paths["toolkit_dir"] = next((d for d in candidates if (d / TOOLKIT_MARKERS[0]).is_file()), None)
+        if paths["lean_bin"] is None:
+            pinned = home / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
+            if (pinned / "lake").is_file():
+                paths["lean_bin"] = pinned
+            else:
+                lake = shutil.which("lake", path=env.get("PATH", os.defpath))
+                shim = home / ".elan/bin"
+                if lake:
+                    paths["lean_bin"] = Path(lake).absolute().parent
+                elif (shim / "lake").is_file():
+                    paths["lean_bin"] = shim
+        for key, path in paths.items():
+            if path is not None and sources[key] == "none":
+                sources[key] = "auto"
+    project = paths["lean_project"]
+    return {**paths, "sources": sources, "mathlib_cache": mathlib_cache(project) if project else None}
+
+
+def add_local_options(parser):
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--no-auto-discover", action="store_true")
+    parser.add_argument("--lean-project", "--project-dir", type=Path)
+    parser.add_argument("--lean-bin", type=Path)
+    parser.add_argument("--l2-image")
+    parser.add_argument("--goldbach-repo", type=Path)
+    parser.add_argument("--toolkit-dir", type=Path)
+
+
+def resolve_local_paths(args, config):
+    explicit = {key: getattr(args, key, None) for key in PATH_KEYS}
+    paths = discover_local_verifier_env(**{key: value or config.get(key) for key, value in explicit.items()},
+                                        auto_discover=not args.no_auto_discover)
+    for key, value in explicit.items():
+        if value is None and key in config:
+            paths["sources"][key] = "config"
+    return paths
+
+
+def build_lean_env(lean_bin=None, base_env=None):
+    env = {**(os.environ if base_env is None else base_env), **CACHE_ENV}
+    if lean_bin:
+        env["PATH"] = os.pathsep.join((str(lean_bin), env.get("PATH", os.defpath)))
+    return env
