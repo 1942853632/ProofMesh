@@ -226,8 +226,11 @@ class RemoteVerifier(VerificationChecks):
                     job = conn.execute(f"""UPDATE verification_jobs SET status='CLAIMED',worker_id=?,worker_member_id=?,
                         started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1 WHERE job_id=(
                         SELECT job_id FROM verification_jobs WHERE status='QUEUED' AND backend=? AND kind IN ({slots})
+                        AND (SELECT COUNT(*) FROM verification_jobs WHERE status='CLAIMED' AND worker_id=?) <
+                            (SELECT max_concurrency FROM verifier_workers WHERE worker_id=?)
                         AND {eligible} LIMIT 1) RETURNING *""",
-                        (worker_id, member_id, now, now + self.job_lease_ttl, backend, *kinds, *params)).fetchone()
+                        (worker_id, member_id, now, now + self.job_lease_ttl, backend, *kinds,
+                         worker_id, worker_id, *params)).fetchone()
                     if job:
                         conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
                                         WHERE worker_id=?""", (worker_id,))

@@ -76,6 +76,50 @@ def test_mock_cluster(db):
         assert all(w["status"] == "ONLINE" and w["jobs_completed"] > 0 for w in view["workers"])
 
 
+def test_worker_capacity_is_enforced_by_job_leases(db):
+    pool = RemoteVerifier(db, "mock")
+    pool.record_heartbeat("limited", backend="mock", max_concurrency=2)
+    with db.transaction() as conn:
+        conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+                            VALUES(?,'L1','mock',?,?)""",
+                         ((str(i), SOURCE, time.time()) for i in range(4)))
+
+    # Two simultaneous clients using one worker identity share its capacity.
+    with ThreadPoolExecutor(4) as clients:
+        claims = list(clients.map(lambda _: pool.claim_job("limited", backend="mock")["job"], range(4)))
+    claimed = [job for job in claims if job is not None]
+    assert len(claimed) == 2
+
+    # A delayed heartbeat must not free slots still held by job leases.
+    pool.record_heartbeat("limited", backend="mock", max_concurrency=2, active_jobs=0)
+    assert pool.claim_job("limited", backend="mock")["job"] is None
+    first = claimed[0]
+    result = asdict(Verifier("mock").verify(SOURCE, SIG))
+    pool.complete_job(first["job_id"], "limited", first["lease_epoch"], result)
+    assert pool.claim_job("limited", backend="mock")["job"] is not None
+    assert pool.claim_job("limited", backend="mock")["job"] is None
+
+    # Expired leases become available to the same worker again.
+    assert db.reclaim_expired_verification_jobs(time.time() + pool.job_lease_ttl + 1) == 2
+    assert pool.claim_job("limited", backend="mock")["job"] is not None
+
+
+def test_worker_capacity_long_poll_wakes_on_completion(db):
+    pool = RemoteVerifier(db, "mock")
+    with db.transaction() as conn:
+        conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
+                            VALUES(?,'L1','mock',?,?)""",
+                         ((str(i), SOURCE, time.time()) for i in range(2)))
+    first = pool.claim_job("single", backend="mock")["job"]
+    with ThreadPoolExecutor(1) as clients:
+        waiting = clients.submit(pool.claim_job, "single", backend="mock", wait_seconds=3)
+        with pytest.raises(TimeoutError):
+            waiting.result(timeout=.1)
+        pool.complete_job(first["job_id"], "single", first["lease_epoch"],
+                          asdict(Verifier("mock").verify(SOURCE, SIG)))
+        assert waiting.result(timeout=2)["job"]["job_id"] != first["job_id"]
+
+
 @pytest.mark.skipif(not shutil.which("lake"), reason="lake is unavailable")
 def test_lean_worker_compiles_and_audits(db, tmp_path):
     assert "version 4.36.0" in subprocess.check_output(["lake", "env", "lean", "--version"], cwd=tmp_path, text=True)
