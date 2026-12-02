@@ -250,3 +250,69 @@ def test_duration_bounds_and_terminal_pruning(tmp_path, monkeypatch):
                 assert (done["status"], expired["status"], done["source"], expired["source"]) == ("DONE", "EXPIRED", "", "")
                 assert json.loads(done["result_json"]) == dict(result, duration_ms=expected)
                 assert conn.execute("SELECT total_compile_ms FROM verifier_workers").fetchone()[0] == expected
+
+
+def test_v2101_audit_polish(tmp_path, capsys):
+    from proofmesh import cli
+    from proofmesh.verifier import Verifier
+
+    with mock_service(tmp_path / "polish.db") as service:
+        keys, tokens = roster(owner="planner", other="planner", peer="prover")
+        service.create_task(**task("owned", owner_planner="owner"))
+        # Non-managing planner cannot post authoritative notes or planner_broadcast on another planner's task.
+        with authenticated_as("planner", "other"):
+            with pytest.raises(PermissionError, match="planner_broadcast"):
+                service.post_note("owned", "hijack", kind="planner_broadcast")
+            note = service.post_note("owned", "peer hint", kind="proof_idea")["note"]
+            assert note["authority"] == "untrusted_peer"
+        # Named planner direct replan binds contributor identity.
+        with authenticated_as("planner", "owner"):
+            with pytest.raises(PermissionError, match="agent_id"):
+                service.replan_node("ownedRoot", proof_body="by trivial", contributor="peer")
+            done = service.replan_node("ownedRoot", proof_body="by trivial")
+            assert done["nodes"][0]["contributor"] == "owner"
+        # REST /merged aligns with MCP (planner/admin only).
+        with team_server(service, tokens) as base:
+            assert request(base, "/api/tasks/owned/merged", token=keys["peer"])[0] == 403
+            code, payload = request(base, "/api/tasks/owned/merged", token=keys["owner"])
+            assert code == 200 and payload["merged_source"]
+        # Expired QUEUED jobs are reclaimed with source cleared.
+        with service.db.transaction() as conn:
+            conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,expires_at)
+                            VALUES('peer~orphan','L1','mock','secret draft',1,2)""")
+        assert service.db.reclaim_expired_verification_jobs(now=10) == 1
+        with service.db.transaction(write=False) as conn:
+            row = conn.execute("SELECT status,source FROM verification_jobs WHERE job_id='peer~orphan'").fetchone()
+            assert tuple(row) == ("EXPIRED", "")
+        # Direct verify() rejects ambiguous multiple ProofMesh.Node_* namespaces.
+        ambiguous = ("namespace ProofMesh.Node_a\nend ProofMesh.Node_a\n"
+                     "namespace ProofMesh.Node_b\ntheorem goal : True := by trivial\nend ProofMesh.Node_b\n")
+        res = Verifier("lean", l1_sandbox="none", unsafe_host_l1=True).verify(ambiguous, "theorem goal : True")
+        assert not res.ok and "ambiguous" in res.diagnostic
+        # Offline proposals approve --db enforces L1 sandbox for lean tasks unless --unsafe-host-l1.
+        with service.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET backend='lean' WHERE task_id='owned'")
+            conn.execute("""INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,target_version,
+                keep_children,child_specs,glue_proof,glue_helpers,rationale,proposer_member,proposer_model_id,
+                proposer_model_family,proposer_harness,proposer_tier,created_at)
+                VALUES('p1','owned','ownedRoot',1,'[]','[]','by trivial','','r','peer','m','f','h','B',1)""")
+        assert cli.main(["proposals", "approve", "p1", "--db", str(tmp_path / "polish.db"),
+                         "--task-id", "owned", "--l1-sandbox", "none"]) == 1
+        assert "unsandboxed L1" in capsys.readouterr().err
+        # Admin can issue a verifier-only trusted_verifier invite (authoritative worker access, blocked from tasks/MCP, revocable).
+        service.verifier = RemoteVerifier(service.db, "mock")
+        v_invite = service.create_invite(role="trusted_verifier", max_uses=1)["code"]
+        v_redeem = service.redeem_invite(v_invite, "leanbox")
+        assert v_redeem["role"] == "trusted_verifier" and v_redeem["roles"] == ["trusted_verifier"]
+        with service.db.transaction() as conn:
+            conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier)
+                            VALUES('authjob','L1','mock','theorem t : True := by trivial',0,'AUTHORITATIVE')""")
+        with team_server(service, tokens) as base:
+            vtok = v_redeem["token"]
+            assert request(base, "/api/tasks", token=vtok)[0] == 403
+            status, live = request(base, "/api/cluster/live", token=vtok)
+            assert status == 200 and live["recent_activity"]["recent_notes"] == []
+            status, claimed = request(base, "/api/verifiers/jobs/claim", dict(worker_id="leanbox", backend="mock"), vtok)
+            assert status == 200 and claimed["job"]["job_id"] == "authjob"
+            service.revoke_member_token(v_redeem["token_id"])
+            assert request(base, "/api/health", token=vtok)[0] == 401

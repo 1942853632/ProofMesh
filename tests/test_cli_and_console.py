@@ -156,7 +156,11 @@ def test_status_export_and_credits(tmp_path, blackboard, capsys, mode, monkeypat
         assert "NEEDS_REPLAN step" in out and "step depends_on fact" in out
         path = tmp_path / "Proof.lean"
         path.write_text("previous")
-        export = ["export-merged", "first", *source]
+        export_source = ["--url", base, "--token", tokens["planner"]] if remote else source
+        if remote:
+            assert cli.main(["export-merged", "first", *source, "--out", str(path)]) == 1
+            assert "403" in capsys.readouterr().err
+        export = ["export-merged", "first", *export_source]
         assert cli.main([*export, "--out", str(path)]) == 1 and path.read_text() == "previous"
         assert "no merged proof" in capsys.readouterr().err
         blackboard.submit_proof("fact", "alice", "by trivial")
@@ -234,7 +238,7 @@ def test_dashboard_dom_integrity():
 
     prompt = PAGE.split("const lines = [", 1)[1].split("el('agent-prompt').textContent", 1)[0]
     assert all(cmd not in prompt for cmd in ("codex mcp add", "claude mcp add-json", "pip install"))
-    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.10.0" in PAGE
+    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.10.1" in PAGE
 
 
 def test_smoke_test_real_http_and_failure(tmp_path, monkeypatch, capsys):

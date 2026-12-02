@@ -166,8 +166,9 @@ def test_invalid_invite_arguments(service):
 
     for role in ["verifier", "trusted_verifier", "draft_verifier", "admin"]:
         with case_context(role=role):
-            with pytest.raises(ValueError):
-                service.create_invite(role=role)
+            if role != "trusted_verifier":
+                with pytest.raises(ValueError):
+                    service.create_invite(role=role)
             with pytest.raises(ValueError):
                 service.create_invite(roles=["prover", role])
             assert service.list_invites() == []

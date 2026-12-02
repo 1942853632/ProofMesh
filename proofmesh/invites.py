@@ -28,6 +28,7 @@ def member_identifier(value):
 
 
 VERIFIER_ROLES = {"verifier", "trusted_verifier", "draft_verifier"}
+INVITE_ROLES = {"prover", "planner", "trusted_verifier"}
 
 
 def member_roles(identity):
@@ -112,8 +113,8 @@ class InviteService:
         if roles is not None:
             identity["roles"] = roles
         role, roles = member_roles(identity)
-        if role not in {"prover", "planner"} or roles != {role} or len(identity.get("roles", [role])) != 1:
-            raise ValueError("invites require a single prover or planner role")
+        if role not in INVITE_ROLES or roles != {role} or len(identity.get("roles", [role])) != 1:
+            raise ValueError("invites require a single prover, planner or trusted_verifier role")
         if type(max_uses) is not int or not 1 <= max_uses <= 1000:
             raise ValueError("max_uses must be an integer from 1 to 1000")
         if expires_hours is not None and (type(expires_hours) not in (int, float) or not 0.01 <= expires_hours <= 720):
@@ -164,7 +165,7 @@ class InviteService:
                                (digest(code.strip()), now)).fetchone()
             if row is None:
                 raise PermissionError("invalid, expired, or exhausted invite code")
-            if row["role"] not in {"prover", "planner"} or json.loads(row["roles"]) != [row["role"]]:
+            if row["role"] not in INVITE_ROLES or json.loads(row["roles"]) != [row["role"]]:
                 raise PermissionError("invite role is no longer available")
             if member_id.lower() in {m.lower() for m in reserved_members} or conn.execute(
                     """SELECT 1 FROM member_tokens WHERE member_id=? COLLATE NOCASE
@@ -197,7 +198,10 @@ class InviteService:
             with self.db.transaction() as conn:
                 conn.execute("""UPDATE member_tokens SET last_used_at=? WHERE token_hash=? AND revoked_at IS NULL
                                 AND (last_used_at IS NULL OR last_used_at<=?)""", (now, hashed, now - 30))
-        roles = frozenset("draft_verifier" if r in VERIFIER_ROLES else r for r in json.loads(row["roles"]))
+        stored_roles = json.loads(row["roles"])
+        if row["role"] == "trusted_verifier" and stored_roles == ["trusted_verifier"]:
+            return "trusted_verifier", frozenset({"trusted_verifier"}), row["member_id"]
+        roles = frozenset("draft_verifier" if r in VERIFIER_ROLES else r for r in stored_roles)
         role = "draft_verifier" if row["role"] in VERIFIER_ROLES else row["role"]
         return role, roles, row["member_id"]
 

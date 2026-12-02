@@ -112,7 +112,7 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 <pre id="redeem-powershell"></pre><button data-copy="redeem-powershell">复制 PowerShell 环境变量</button></article></section>
 <section id="admin-invites-panel" hidden><h2>管理员邀请码与成员令牌管理</h2>
 <form id="create-invite"><div class="invite-fields"><label>邀请角色<select id="create-role">
-<option>prover</option><option>planner</option></select></label>
+<option>prover</option><option>planner</option><option>trusted_verifier</option></select></label>
 <label>可用次数<input id="create-uses" type="number" min="1" max="1000" value="20" required></label>
 <label>有效期（小时）<input id="create-hours" type="number" min="0.01" max="720" step="any" value="48" required></label>
 <label>备注<input id="create-note" maxlength="240"></label></div><button>生成邀请码（免重启生效）</button></form>
@@ -585,7 +585,7 @@ function buildInvite() {
       commands.push('workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"');
     }
     if ((spec && spec.kind === 'snippet' && spec.transport === 'stdio') || verifier)
-      commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.10.0');
+      commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.10.1');
     if (participant && spec) {
       if (spec.kind === 'command') {
         commands.push(spec.argv.map(part => quoteArg(part.replaceAll('__URL__', mcp))).join(' '));
@@ -705,7 +705,7 @@ el('redeem-form').onsubmit = async event => {
     el('redeem-shell').textContent = 'export PROOFMESH_TOKEN=' + shellQuote(result.token);
     el('redeem-powershell').textContent = '$env:PROOFMESH_TOKEN=' + shellQuote(result.token);
     el('redeem-result').hidden = false;
-    el('invite-role').value = result.roles.join('+');
+    el('invite-role').value = result.role === 'trusted_verifier' ? 'verifier' : result.roles.join('+');
     el('invite-member').value = result.member_id;
     buildInvite();
     update();
@@ -792,7 +792,10 @@ async function update() {
     const base = '/api/tasks/' + encodeURIComponent(id);
     const queue = new URL('/api/dispatch/queue', window.location.origin);
     queue.searchParams.set('model_id', el('queue-model').value.trim() || 'unknown');
-    const data = await Promise.all([api(base), api(base+'/merged'), api(base+'/credits'), api(base+'/verifications'), api('/api/leaderboard'), api(queue.pathname + queue.search)]);
+    const mergedPromise = ['planner', 'admin'].includes(health.role)
+      ? api(base+'/merged')
+      : Promise.resolve({status: '', merged_source: null, merge_error: null});
+    const data = await Promise.all([api(base), mergedPromise, api(base+'/credits'), api(base+'/verifications'), api('/api/leaderboard'), api(queue.pathname + queue.search)]);
     if (seq !== serial) return;
     const view = JSON.stringify([health, ...data]);
     if (view !== lastView) {

@@ -705,7 +705,7 @@ def main(argv=None):
                 p.set_defaults(run=notes)
                 continue
             if action == "create":
-                p.add_argument("--role", choices=("prover", "planner"), default="prover")
+                p.add_argument("--role", choices=("prover", "planner", "trusted_verifier"), default="prover")
                 p.add_argument("--max-uses", type=int, default=1)
                 p.add_argument("--expires-hours", type=float, default=48)
                 p.add_argument("--note", default="")

@@ -289,12 +289,14 @@ class ProofMeshDB:
             retried = conn.execute("""UPDATE verification_jobs SET status='QUEUED', worker_id=NULL,
                 worker_member_id=NULL, lease_expires_at=NULL, affinity_until=NULL WHERE status='CLAIMED' AND lease_expires_at<=?
                 AND attempts<max_attempts""", (now,)).rowcount
-            exhausted = conn.execute("""SELECT job_id,kind,backend FROM verification_jobs
+            exhausted = conn.execute("""SELECT job_id,kind,backend,status FROM verification_jobs
                 WHERE (status='CLAIMED' AND lease_expires_at<=? AND attempts>=max_attempts)
                    OR (status='QUEUED' AND expires_at IS NOT NULL AND expires_at<=?)""", (now, now)).fetchall()
             for job in exhausted:
                 backend = "docker" if job["kind"] == "L2" else job["backend"]
-                result = VerifyResult.failure(backend, "verification job expired before completion")
+                reason = ("verification job expired in queue" if job["status"] == "QUEUED"
+                          else "verification job lease expired after max attempts")
+                result = VerifyResult.failure(backend, reason)
                 conn.execute("""UPDATE verification_jobs SET status='EXPIRED', source='', completed_at=?, result_json=?
                     WHERE job_id=?""", (now, json.dumps(asdict(result)), job["job_id"]))
             if retried or exhausted:

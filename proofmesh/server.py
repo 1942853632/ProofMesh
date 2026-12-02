@@ -124,6 +124,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.trusted_verifier = (member is None or bool(roles & {"verifier", "trusted_verifier", "admin"}))
             if matched is None and supplied.startswith(b"Bearer "):
                 matched = self.server.service.authenticate_dynamic_token(self.headers["Authorization"][7:])
+                if matched is not None and matched[0] == "trusted_verifier" and matched[1] == frozenset({"trusted_verifier"}):
+                    self.trusted_verifier = True
             if matched is None:
                 if public_live and self.server.public_dashboard:
                     self.public_view = True

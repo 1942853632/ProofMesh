@@ -14,7 +14,7 @@ async function check() {
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(base + '/live');
     await page.locator('#live-clock').waitFor();
-    assert.equal(await page.locator('#host-version').textContent(), 'v2.10.0');
+    assert.equal(await page.locator('#host-version').textContent(), 'v2.10.1');
     assert(await page.locator('#update-banner').isHidden());
     const worker = page.locator('#live-workers tr').filter({hasText:'browser-worker'});
     await worker.getByText('2.6.0 · 可升级', {exact:true}).waitFor();
@@ -127,7 +127,7 @@ async function check() {
       assert(!/pip install|codex mcp add|claude mcp add-json/.test(promptText));
       if (client === 'claude-code') assert(setup.includes('--disallowedTools') && setup.includes('mcp__proofmesh__*'));
       if (client === 'codex') assert(setup.includes('--sandbox read-only') && setup.includes('--disable shell_tool'));
-      if (client === 'cursor') assert(setup.includes('ProofMesh.git@v2.10.0'));
+      if (client === 'cursor') assert(setup.includes('ProofMesh.git@v2.10.1'));
       assert(promptText.includes('task_ids=["second"]'));
       assert(promptText.includes('https://github.com/zhu-chen/ProofMesh'));
       assert(promptText.includes('UNTRUSTED_PEER_DATA'));
@@ -179,7 +179,9 @@ async function check() {
     const panel = page.locator('#admin-invites-panel');
     await panel.waitFor();
     assert.equal(await panel.locator('#create-uses').inputValue(), '20');
-    assert.deepEqual(await panel.locator('#create-role option').allTextContents(), ['prover', 'planner']);
+    assert.deepEqual(await panel.locator('#create-role option').allTextContents(), ['prover', 'planner', 'trusted_verifier']);
+    await panel.locator('#create-role').selectOption('trusted_verifier');
+    assert.equal(await panel.locator('#create-uses').inputValue(), '1');
     await panel.locator('#create-role').selectOption('planner');
     await panel.locator('#create-role').selectOption('prover');
     assert.equal(await panel.locator('#create-uses').inputValue(), '20');

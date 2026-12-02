@@ -126,8 +126,8 @@ def test_role_fingerprints_and_heartbeat(svc):
         svc.verifier.record_heartbeat("w", trusted=True, backend="mock", worker_version="界" * 14)
 
     pool = RemoteVerifier(svc.db)
-    pool.record_heartbeat("legacy", trusted=True, backend="lean", worker_version="2.7.0")
-    with pytest.raises(ValueError, match="v2.8.0"):
+    pool.record_heartbeat("legacy", trusted=True, backend="lean", worker_version="2.9.0")
+    with pytest.raises(ValueError, match="v2.10.0"):
         pool.claim_job("legacy", trusted=True, backend="lean", kinds=["L1", "AXIOMS"])
 
 
