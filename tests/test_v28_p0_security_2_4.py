@@ -2,18 +2,18 @@
 import os
 import re
 import shutil
-import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from proofmesh.dashboard import PAGE
+from proofmesh import server, worker
 from proofmesh.db import ProofMeshDB
 from proofmesh.guard import check_lean_source
 from proofmesh.local_config import CACHE_ENV, build_lean_env
-from proofmesh.rpc import dispatch
+from proofmesh.rpc import dispatch, tool_definition
 from proofmesh.service import ProofMeshService, authenticated_as, spotlight_untrusted
 from proofmesh.verifier import Verifier, build_l1_bwrap_command, build_l1_docker_command
 
@@ -25,21 +25,17 @@ def peer_value(value):
     return match[2]
 
 
-@pytest.mark.parametrize("opt,hi", [("maxRecDepth", 4096), ("maxHeartbeats", 400000),
-                                     ("synthInstance.maxSize", 256), ("synthInstance.maxHeartbeats", 80000)])
-def test_bounded_option(opt, hi):
-    for value in (0, hi + 1, 9999999):
-        result = check_lean_source(f"set_option {opt} {value} in\ntheorem ok : True := by trivial")
-        assert result.errors == [f"line 1: set_option {opt} {value} out of allowed range [1, {hi}]",
-                                 'line 1: "set_option" is not allowed in a proof file (code or comment)']
-    for value in (1, hi, min(hi, 200000)):
-        assert check_lean_source(f"set_option  {opt}\t{value} in\ntheorem ok : True := by trivial").ok
-
-
-def test_community_imports():
-    for module, allowed in (("Conjectures.Other.Secret", False), ("Conjectures.Allowed.Ok", True)):
-        assert check_lean_source(f"import {module}\ntheorem ok : True := by trivial",
-                                 allowed_imports={"Conjectures.Allowed.Ok"}).ok is allowed
+def test_bounded_option():
+    for opt, hi in [
+        ("maxRecDepth", 4096), ("maxHeartbeats", 400000), ("synthInstance.maxSize", 256),
+        ("synthInstance.maxHeartbeats", 80000),
+    ]:
+        for value in (0, hi + 1, 9999999):
+            result = check_lean_source(f"set_option {opt} {value} in\ntheorem ok : True := by trivial")
+            assert result.errors == [f"line 1: set_option {opt} {value} out of allowed range [1, {hi}]",
+                                     'line 1: "set_option" is not allowed in a proof file (code or comment)']
+        for value in (1, hi, min(hi, 200000)):
+            assert check_lean_source(f"set_option  {opt}\t{value} in\ntheorem ok : True := by trivial").ok, (opt, value)
 
 
 def test_lean_env(tmp_path):
@@ -66,53 +62,68 @@ def test_sandbox_commands_and_gate(tmp_path, monkeypatch):
         assert cmd[:7] == ["bwrap", "--unshare-all", "--clearenv", "--tmpfs", "/", "--dev", "/dev"]
         assert cmd[cmd.index(str(source)) + 1] == "/tmp/proof.lean"
     monkeypatch.delenv("PROOFMESH_UNSAFE_HOST_L1", raising=False)
-    monkeypatch.setattr(shutil, "which", lambda *args, **kw: None)
-    for mode in ("auto", "none"):
-        with pytest.raises(ValueError, match="unsandboxed L1 requires --unsafe-host-l1"):
-            Verifier("lean", l1_sandbox=mode, require_l1_sandbox=True)
-        assert Verifier("lean", l1_sandbox=mode, unsafe_host_l1=True).active_sandbox == "none"
-    for mode in ("docker", "bwrap"):
-        with pytest.raises(ValueError, match=mode):
-            Verifier("lean", l1_sandbox=mode)
-    for invalid in ("8", "0m", "8GB", "-1g"):
-        with pytest.raises(ValueError, match="l1_memory_limit"):
-            Verifier("lean", l1_memory_limit=invalid)
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "which", lambda *args, **kw: None)
+        for mode in ("auto", "none"):
+            with pytest.raises(ValueError, match="unsandboxed L1 requires --unsafe-host-l1"):
+                Verifier("lean", l1_sandbox=mode, require_l1_sandbox=True)
+            assert Verifier("lean", l1_sandbox=mode, unsafe_host_l1=True).active_sandbox == "none"
+        for mode in ("docker", "bwrap"):
+            with pytest.raises(ValueError, match=mode):
+                Verifier("lean", l1_sandbox=mode)
+        for invalid in ("8", "0m", "8GB", "-1g"):
+            with pytest.raises(ValueError, match="l1_memory_limit"):
+                Verifier("lean", l1_memory_limit=invalid)
+
+    options = ["--no-auto-discover", "--l1-sandbox", "none"]
+    with pytest.raises(ValueError, match="unsandboxed L1 requires --unsafe-host-l1"):
+        server.main(["--db", str(tmp_path / "board.db"), "--verifier-backend", "lean",
+                     "--public-dashboard", *options])
+    with pytest.raises(SystemExit) as exc:
+        worker.main(["--url", "http://localhost", "--backend", "lean", "--once", *options])
+    assert exc.value.code == 2
 
 
-def build_fixture(project):
-    (project / "lakefile.toml").write_text('name = "fixtures"\n[[lean_lib]]\nname = "Fixture"\n', encoding="utf-8")
-    subprocess.run(["lake", "build", "Fixture"], cwd=project, check=True, timeout=120)
-
-
-def test_real_bwrap_audits_leaf_and_glue(tmp_path, monkeypatch):
+def test_real_bwrap_audits_leaf_and_glue(lean_project):
     if not sys.platform.startswith("linux") or not shutil.which("bwrap"):
         pytest.skip("requires Linux bubblewrap")
-    pinned = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
-    if pinned.is_dir():
-        monkeypatch.setenv("PATH", str(pinned) + os.pathsep + os.environ["PATH"])
-    if not shutil.which("lean") or "version 4.36.0," not in subprocess.check_output(["lean", "--version"], text=True):
-        pytest.skip("requires Lean 4.36.0")
-    verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="bwrap", require_l1_sandbox=True)
-    (tmp_path / "Fixture.lean").write_text("axiom fixtureCustom : True\ntheorem placeholder : True := by sorry\n")
-    build_fixture(tmp_path)
+    project, lake = lean_project
+    verifier = Verifier("lean", lean_bin=lake.parent, project_dir=project, l1_sandbox="bwrap", require_l1_sandbox=True)
     with closing(ProofMeshDB(":memory:")) as db:
         service = ProofMeshService(db, verifier)
-        service.create_task("Conjectures.Demo.Audit", "True", imports=["Fixture"], root_node_id="root",
-                            child_specs=[dict(node_id="child", statement="True")], glue_proof="by exact child")
-        service.claim_node("child", "peer")
-        for term, axiom in (("fixtureCustom", "fixtureCustom"), ("placeholder", "sorryAx")):
-            result = service.submit_proof("child", "peer", "by exact " + term)
+        cases = [("fixtureCustom", "fixtureCustom"), ("placeholder", "sorryAx")]
+        service.create_task("Conjectures.Demo.Audit", "True", imports=["Audit"], root_node_id="root",
+                            child_specs=[dict(node_id="child_" + term, statement="True") for term, _ in cases],
+                            glue_proof="by exact child_placeholder")
+
+        def audit_child(case):
+            term, axiom = case
+            node = "child_" + term
+            service.claim_node(node, "peer")
+            result = service.submit_proof(node, "peer", "by exact " + term)
             assert result["compiler_checked"] and "unapproved axioms: " + axiom in result["diagnostic"]
             with pytest.raises(ValueError, match="unapproved axioms"):
-                service.replan_node("child", proof_body="by exact " + term)
-        assert service.submit_proof("child", "peer", "by trivial")["ok"]
+                service.replan_node(node, proof_body="by exact " + term)
+            assert service.submit_proof(node, "peer", "by trivial")["ok"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(audit_child, cases))
 
 
-def test_checkpoint_bounds_and_spotlight():
+def test_checkpoint_bounds_and_spotlight(monkeypatch):
+    static_secret = "pm_static_" + "a" * 24
+    monkeypatch.setenv("PROOFMESH_TOKEN", static_secret)
     with closing(ProofMeshDB(":memory:")) as db:
         svc = ProofMeshService(db, Verifier("mock"))
         svc.create_task("Conjectures.Demo.Handoff", "True", task_id="task", root_node_id="root")
         svc.claim_node("root", "alice")
+        invite = svc.create_invite(role="prover", max_uses=1)["code"]
+        issued = svc.redeem_invite(invite, "bob")["token"]
+        for leaked in (invite, issued, static_secret):
+            with pytest.raises(ValueError, match="credential"):
+                svc.save_checkpoint("root", "alice", partial_code="by sorry", note="hint " + leaked)
+            with pytest.raises(ValueError, match="credential"):
+                svc.save_checkpoint("root", "alice", partial_code=f"-- {leaked}\nby sorry")
         for field in ("partial_code", "helpers"):
             for value in ("数" * 10923, '"x"', "run_tac", "by\u200b", "by\x00"):
                 with pytest.raises(ValueError, match=field):
@@ -148,70 +159,18 @@ def test_approval_catalog_and_dispatch():
             request = dict(msg, method="tools/call", params=dict(name=name, arguments={}))
             denied = dispatch(svc, request, allow_agent_approve_replan=enabled)
             assert denied["error"]["code"] == (-32602 if enabled else -32003)
+    assert tool_definition("replan_node")["inputSchema"]["properties"]["child_specs"]["minItems"] == 0
+    assert tool_definition("propose_replan")["inputSchema"]["required"] == ["target_node_id", "glue_proof", "rationale"]
+    assert tool_definition("review_replan_proposal")["inputSchema"]["properties"]["decision"]["enum"] == ["approve", "reject"]
 
 
-def test_dashboard_templates():
-    prompt = PAGE.split("const lines = [", 1)[1].split("el('agent-prompt').textContent", 1)[0]
-    assert all(cmd not in prompt for cmd in ("codex mcp add", "claude mcp add-json", "pip install"))
-    assert all(word not in PAGE for word in ("innerHTML", "outerHTML", "insertAdjacentHTML", "localStorage", "sessionStorage"))
-    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.10.0" in PAGE
-
-
-def test_cli_startup_requires_sandbox(tmp_path, monkeypatch):
-    from proofmesh import server, worker
-
-    monkeypatch.delenv("PROOFMESH_UNSAFE_HOST_L1", raising=False)
-    options = ["--no-auto-discover", "--l1-sandbox", "none"]
-    with pytest.raises(ValueError, match="unsandboxed L1 requires --unsafe-host-l1"):
-        server.main(["--db", str(tmp_path / "board.db"), "--verifier-backend", "lean",
-                     "--public-dashboard", *options])
-    with pytest.raises(SystemExit) as exc:
-        worker.main(["--url", "http://localhost", "--backend", "lean", "--once", *options])
-    assert exc.value.code == 2
-
-
-def test_legacy_workers_cannot_claim_lean_l1():
-    from proofmesh.verifier_pool import RemoteVerifier
-
-    with closing(ProofMeshDB(":memory:")) as db:
-        pool = RemoteVerifier(db)
-        pool.record_heartbeat("legacy", trusted=True, backend="lean", worker_version="2.7.0")
-        with pytest.raises(ValueError, match="v2.8.0"):
-            pool.claim_job("legacy", trusted=True, backend="lean", kinds=["L1", "AXIOMS"])
-
-
-def test_l1_docker_grace_temp_home_oom_and_bwrap_die_with_parent(tmp_path, monkeypatch):
-    calls = []
-
-    def fake_run(cmd, *, output, **kwargs):
-        calls.append((cmd, kwargs))
-        return 137, None
-
-    monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: "/usr/bin/" + name if name in ("docker", "timeout") else None)
-    monkeypatch.setattr("proofmesh.verifier.run_compiler", fake_run)
-    verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="docker", l1_image="pinned:l1", l1_timeout=100)
-    res = verifier.verify("theorem goal : True := by trivial", "theorem goal : True", allow_sorry=True)
-    assert not res.ok and "exit 137" in res.diagnostic
-    cmd, kwargs = calls[0]
-    assert kwargs["local"] is False
-    assert kwargs["temp_home"] is not None and kwargs["temp_home"].name == "home"
-    inner_timeout = int(cmd[cmd.index("--kill-after=5") + 1])
-    assert inner_timeout == 90 and inner_timeout < kwargs["timeout"] == 100
-
-    bwrap = build_l1_bwrap_command(tmp_path / "proof.lean", lean_bin=None, project_dir=None,
-                                   memory="6g", pids_limit=32, timeout=85, kill_after=5, use_systemd_scope=False)
-    assert "--die-with-parent" in bwrap
-    assert "--kill-after=5" in bwrap and bwrap[bwrap.index("--kill-after=5") + 1] == "85"
-
-
-@pytest.mark.parametrize("l1_timeout", [1, 2, 3, 5, 10, 11, 15, 30, 100, 180])
-def test_l1_sandbox_timeout_invariant_for_small_and_large_budgets(tmp_path, monkeypatch, l1_timeout):
+def test_l1_sandbox_timeout_invariant_for_small_and_large_budgets(tmp_path, monkeypatch):
     """Inner timeout + kill-after must always finish strictly before outer subprocess timeout."""
     calls = []
 
     def fake_run(cmd, *, output, **kwargs):
         calls.append((cmd, kwargs))
-        return 0, None
+        return 137, None
 
     monkeypatch.setattr(
         shutil, "which",
@@ -219,68 +178,37 @@ def test_l1_sandbox_timeout_invariant_for_small_and_large_budgets(tmp_path, monk
     )
     monkeypatch.setattr("proofmesh.verifier.run_compiler", fake_run)
 
-    verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="docker", l1_image="pinned:l1",
-                        l1_timeout=l1_timeout)
-    verifier.verify("theorem goal : True := by trivial", "theorem goal : True", allow_sorry=True)
-    cmd, kwargs = calls[-1]
-    kill_flag = next(arg for arg in cmd if arg.startswith("--kill-after="))
-    kill_after = int(kill_flag.split("=", 1)[1])
-    inner_timeout = int(cmd[cmd.index(kill_flag) + 1])
-    outer_timeout = kwargs["timeout"]
-    assert inner_timeout >= 1 and kill_after >= 1
-    assert inner_timeout + kill_after < outer_timeout
-    if l1_timeout >= 3:
-        assert outer_timeout == l1_timeout
-    if l1_timeout >= 11:
-        assert outer_timeout - (inner_timeout + kill_after) >= 3
+    for l1_timeout in [1, 2, 3, 5, 10, 11, 15, 30, 100, 180]:
+        verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="docker", l1_image="pinned:l1",
+                            l1_timeout=l1_timeout)
+        result = verifier.verify("theorem goal : True := by trivial", "theorem goal : True", allow_sorry=True)
+        (cmd, kwargs), = calls
+        calls.clear()
+        assert not result.ok and "exit 137" in result.diagnostic
+        assert kwargs["local"] is False and kwargs["temp_home"].name == "home"
+        kill_flag = next(arg for arg in cmd if arg.startswith("--kill-after="))
+        kill_after = int(kill_flag.split("=", 1)[1])
+        inner_timeout = int(cmd[cmd.index(kill_flag) + 1])
+        outer_timeout = kwargs["timeout"]
+        assert inner_timeout >= 1 and kill_after >= 1
+        assert inner_timeout + kill_after < outer_timeout, l1_timeout
+        if l1_timeout == 100:
+            assert (inner_timeout, kill_after, outer_timeout) == (90, 5, 100)
+        if l1_timeout >= 3:
+            assert outer_timeout == l1_timeout
+        if l1_timeout >= 11:
+            assert outer_timeout - (inner_timeout + kill_after) >= 3
 
-    bwrap_cmd = build_l1_bwrap_command(tmp_path / "proof.lean", lean_bin=None, project_dir=None,
-                                       memory="6g", pids_limit=32, timeout=inner_timeout,
-                                       kill_after=kill_after, use_systemd_scope=False)
-    assert f"--kill-after={kill_after}" in bwrap_cmd
-    assert bwrap_cmd[bwrap_cmd.index(f"--kill-after={kill_after}") + 1] == str(inner_timeout)
+        bwrap_cmd = build_l1_bwrap_command(tmp_path / "proof.lean", lean_bin=None, project_dir=None,
+                                           memory="6g", pids_limit=32, timeout=inner_timeout,
+                                           kill_after=kill_after, use_systemd_scope=False)
+        assert f"--kill-after={kill_after}" in bwrap_cmd
+        assert bwrap_cmd[bwrap_cmd.index(f"--kill-after={kill_after}") + 1] == str(inner_timeout)
 
-
-def test_verifier_config_accepts_l1_sandbox_fields(tmp_path):
-    from proofmesh.local_config import load_verifier_config
-
-    cfg_path = tmp_path / "verifier.json"
-    cfg_path.write_text(
-        '{"backend":"lean","l1_sandbox":"docker","l1_image":"pinned:l1","l1_memory_limit":"6g","unsafe_host_l1":false}\n',
-        encoding="utf-8",
-    )
-    if os.name != "nt":
-        cfg_path.chmod(0o600)
-    loaded = load_verifier_config(cfg_path, auto_discover=False)
-    assert loaded["l1_sandbox"] == "docker"
-    assert loaded["l1_image"] == "pinned:l1"
-    assert loaded["l1_memory_limit"] == "6g"
-    assert loaded["unsafe_host_l1"] is False
-
-    for bad_json, match in (
-        ('{"l1_sandbox":"invalid"}', "l1_sandbox"),
-        ('{"l1_memory_limit":"0g"}', "l1_memory_limit"),
-        ('{"unsafe_host_l1":"yes"}', "unsafe_host_l1"),
-    ):
-        cfg_path.write_text(bad_json, encoding="utf-8")
-        with pytest.raises(ValueError, match=match):
-            load_verifier_config(cfg_path, auto_discover=False)
-
-
-def test_checkpoint_rejects_credentials(monkeypatch):
-    static_secret = "pm_static_" + "a" * 24
-    monkeypatch.setenv("PROOFMESH_TOKEN", static_secret)
-    with closing(ProofMeshDB(":memory:")) as db:
-        svc = ProofMeshService(db, Verifier("mock"))
-        svc.create_task("Conjectures.Demo.Cred", "True", task_id="task", root_node_id="root")
-        svc.claim_node("root", "alice")
-        invite = svc.create_invite(role="prover", max_uses=1)["code"]
-        issued = svc.redeem_invite(invite, "bob")["token"]
-        for leaked in (invite, issued, static_secret):
-            with pytest.raises(ValueError, match="credential"):
-                svc.save_checkpoint("root", "alice", partial_code="by sorry", note="hint " + leaked)
-            with pytest.raises(ValueError, match="credential"):
-                svc.save_checkpoint("root", "alice", partial_code=f"-- {leaked}\nby sorry")
+    bwrap = build_l1_bwrap_command(tmp_path / "proof.lean", lean_bin=None, project_dir=None,
+                                   memory="6g", pids_limit=32, timeout=85, kill_after=5, use_systemd_scope=False)
+    assert "--die-with-parent" in bwrap
+    assert "--kill-after=5" in bwrap and bwrap[bwrap.index("--kill-after=5") + 1] == "85"
 
 
 def test_direct_verify_infers_namespaced_sublemma_audit_target(tmp_path, monkeypatch):

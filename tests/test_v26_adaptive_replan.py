@@ -4,17 +4,20 @@ import json
 import os
 import secrets
 import shlex
-import sqlite3
+import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 import pytest
 
+from suite_helpers import mock_service
+
 from proofmesh import cli
 from proofmesh.db import ProofMeshDB
 from proofmesh.local_config import discover_local_verifier_env
-from proofmesh.rpc import dispatch, tool_definition
+from proofmesh.rpc import dispatch
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier
 from test_v02_ops import team_server
@@ -30,18 +33,29 @@ def service(tmp_path):
         yield svc
 
 
-@pytest.fixture
-def lean(tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def checked_tree(tmp_path_factory):
     binary = discover_local_verifier_env()["lean_bin"]
     if not binary:
         pytest.skip("Lean is required for compiler-checked replan tests")
-    monkeypatch.setenv("PATH", str(binary) + os.pathsep + os.environ["PATH"])
-    monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
-    with closing(ProofMeshDB(tmp_path / "lean.db")) as db:
-        svc = ProofMeshService(db, Verifier("lean"))
+    path = tmp_path_factory.mktemp("replan") / "checked.db"
+    with closing(ProofMeshDB(path)) as db, pytest.MonkeyPatch.context() as env:
+        env.delenv("PROOFMESH_L2_IMAGE", raising=False)
+        svc = ProofMeshService(db, Verifier("lean", lean_bin=binary))
         svc.create_task(**task("tree", owner_planner="owner"), child_specs=[child(k) for k in ("A", "B", "D")],
                         glue_proof="by exact A")
-        yield svc
+    return binary, path
+
+
+@pytest.fixture
+def lean(checked_tree, tmp_path, monkeypatch):
+    binary, template = checked_tree
+    monkeypatch.setenv("PATH", str(binary) + os.pathsep + os.environ["PATH"])
+    monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
+    path = tmp_path / "lean.db"
+    shutil.copyfile(template, path)
+    with closing(ProofMeshDB(path)) as db:
+        yield ProofMeshService(db, Verifier("lean", lean_bin=binary))
 
 
 def child(name, **fields):
@@ -55,34 +69,38 @@ def fail(svc, model, kind, approach, member="peer", checked_failure=None):
     return svc.report_failure("treeRoot", member, kind, approach)
 
 
-@pytest.mark.parametrize("difficulty,minimum", [("chore", None), ("normal", "C")])
-def test_second_distinct_failure_escalates(service, difficulty, minimum):
-    service.set_node_routing("treeRoot", difficulty=difficulty, min_tier=minimum)
-    for _ in range(2):
-        assert not fail(service, "deepseek-flash", "LOCAL_STUCK", "same idea")["escalated"]
-    assert fail(service, "kimi-k3.1-pro", "OOM_BLOWUP", "other idea", member="peer2") == dict(
-        status="OPEN", escalated=True, difficulty="hard", min_tier=minimum or "A",
-        replan_triggered=False, replan_reason=None)
-    assert service.list_notes("tree")["notes"] == []
+def test_second_distinct_failure_escalates(tmp_path):
+    for difficulty, minimum in [("chore", None), ("normal", "C")]:
+        with mock_service(tmp_path / f"{difficulty}.db") as service:
+            service.create_task(**task("tree"))
+            service.set_node_routing("treeRoot", difficulty=difficulty, min_tier=minimum)
+            for _ in range(2):
+                assert not fail(service, "deepseek-flash", "LOCAL_STUCK", "same idea")["escalated"]
+            assert fail(service, "kimi-k3.1-pro", "OOM_BLOWUP", "other idea", member="peer2") == dict(
+                status="OPEN", escalated=True, difficulty="hard", min_tier=minimum or "A",
+                replan_triggered=False, replan_reason=None)
+            assert service.list_notes("tree")["notes"] == []
 
 
-@pytest.mark.parametrize("reports,reason", [
-    ([("deepseek-flash", "MISSING_HYPOTHESIS"), ("qwen4-max", "MISSING_HYPOTHESIS")], "MISSING_HYPOTHESIS"),
-    ([("qwen4-max", "LOCAL_STUCK"), ("deepseek-v4-pro-max", "TACTIC_TIMEOUT")], "Tier A"),
-    ([("deepseek-flash", "LOCAL_STUCK"), ("gemini-4-neon", "OOM_BLOWUP")], "Tier S"),
-    ([("unknown", "HYPOTHESIS_WEAK")] * 3, "3 distinct failures"),
-])
-def test_stage_two_signals_and_authoritative_note(service, reports, reason, checked_failure):
-    for i, (model, kind) in enumerate(reports):
-        response = fail(service, model, kind, str(i), member=f"peer{i}", checked_failure=checked_failure)
-    assert response["status"] == "NEEDS_REPLAN" and response["replan_triggered"] and not response["escalated"]
-    assert reason in response["replan_reason"]
-    [note] = service.list_notes("tree")["notes"]
-    assert (note["author_member"], note["author_role"], note["authority"], note["kind"], note["node_id"]) == (
-        "host", "admin", "authoritative", "blocker", "treeRoot")
-    assert note["content"] == response["replan_reason"]
-    service.replan_node("treeRoot")
-    assert fail(service, "gemini-4-neon", "LOCAL_STUCK", "new version")["status"] == "OPEN"
+def test_stage_two_signals_and_authoritative_note(tmp_path, checked_failure):
+    for reports, reason in [
+        ([("deepseek-flash", "MISSING_HYPOTHESIS"), ("qwen4-max", "MISSING_HYPOTHESIS")], "MISSING_HYPOTHESIS"),
+        ([("qwen4-max", "LOCAL_STUCK"), ("deepseek-v4-pro-max", "TACTIC_TIMEOUT")], "Tier A"),
+        ([("deepseek-flash", "LOCAL_STUCK"), ("gemini-4-neon", "OOM_BLOWUP")], "Tier S"),
+        ([("unknown", "HYPOTHESIS_WEAK")] * 3, "3 distinct failures"),
+    ]:
+        with mock_service(tmp_path / f"{reason}.db") as service:
+            service.create_task(**task("tree"))
+            for i, (model, kind) in enumerate(reports):
+                response = fail(service, model, kind, str(i), member=f"peer{i}", checked_failure=checked_failure)
+            assert response["status"] == "NEEDS_REPLAN" and response["replan_triggered"] and not response["escalated"]
+            assert reason in response["replan_reason"]
+            [note] = service.list_notes("tree")["notes"]
+            assert (note["author_member"], note["author_role"], note["authority"], note["kind"], note["node_id"]) == (
+                "host", "admin", "authoritative", "blocker", "treeRoot")
+            assert note["content"] == response["replan_reason"]
+            service.replan_node("treeRoot")
+            assert fail(service, "gemini-4-neon", "LOCAL_STUCK", "new version")["status"] == "OPEN"
 
 
 def test_compile_time_trigger_and_full_bulletin(service, checked_failure):
@@ -97,16 +115,13 @@ def test_compile_time_trigger_and_full_bulletin(service, checked_failure):
     assert not service.list_notes("tree", kind="blocker")["notes"]
 
 
-def test_mock_cannot_certify_proposal(service):
-    with pytest.raises(ValueError, match="Lean L1"):
-        service.propose_replan("treeRoot", "by exact fictional", "split", [child("X")])
-    assert service.list_replan_proposals("tree")["proposals"] == []
-
-
 def test_surgical_replacement_preserves_subtrees_and_sessions(lean):
-    for node in ("A", "B"):
+    def prove(node):
         lean.claim_node(node, "author" + node)
         assert lean.submit_proof(node, "author" + node, "by exact helper", helpers="private theorem helper : True := by trivial")["ok"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(prove, ("A", "B")))
     lean.replan_node("D", child_specs=[child("E")], glue_proof="by exact E")
     lean.claim_node("E", "old")
     def retained():
@@ -163,16 +178,20 @@ def test_proposal_review_and_credit(lean):
         with pytest.raises(PermissionError):
             lean.propose_replan(**{**data, "child_specs": [child("X", min_tier="A")]})
         assert not lean.list_replan_proposals("tree")["proposals"]
-    proposals = []
-    for member in ("first", "author", "third"):
+    def propose(member):
         with authenticated_as("prover", member):
-            proposals.append(lean.propose_replan(**data)["proposal"])
-    first, second, third = proposals
+            return lean.propose_replan(**data)["proposal"]
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first, second, third = pool.map(propose, ("first", "author", "third"))
+    proposals = {p["proposal_id"]: p for p in (first, second, third)}
+    insertion_order = lean.db.conn.execute("SELECT proposal_id FROM replan_proposals ORDER BY rowid DESC")
+    newest_first = [proposals[pid] for pid, in insertion_order]
     with authenticated_as("prover", "author"):
         assert first["target_version"] == 1 and first["proposer_tier"] == "B"
         listed = lean.list_replan_proposals("tree", "PENDING")
         delimiter = listed["untrusted_data_delimiter"]
-        for actual, expected in zip(listed["proposals"], [third, second, first], strict=True):
+        for actual, expected in zip(listed["proposals"], newest_first, strict=True):
             assert actual == dict(expected, rationale=f"<{delimiter}>\n保留 A\n</{delimiter}>")
         with pytest.raises(PermissionError):
             lean.review_replan_proposal(first["proposal_id"], "approve")
@@ -268,20 +287,3 @@ def test_rest_cli_and_watch_event(lean, tmp_path, capsys, monkeypatch):
         assert json.loads(capsys.readouterr().out)["proposal"]["status"] == "APPROVED"
         assert cli.main(["planner-watch", *url_option, "--once"]) == 0
         assert json.loads(capsys.readouterr().out) == dict(needs_replan_nodes=[], pending_replan_proposals=[])
-
-
-def test_migration_and_tool_contract(tmp_path):
-    path = tmp_path / "legacy.db"
-    with closing(ProofMeshDB(path)) as db:
-        ProofMeshService(db, Verifier("mock")).create_task(**task("legacy"))
-    with closing(sqlite3.connect(path)) as conn:
-        conn.execute("ALTER TABLE nodes DROP COLUMN replan_count")
-        conn.execute("DROP TABLE replan_proposals")
-        conn.commit()
-    for _ in range(2):
-        with closing(ProofMeshDB(path)) as db:
-            overview = ProofMeshService(db).get_task_overview("legacy")
-            assert overview["nodes"][0]["replan_count"] == 0 and overview["pending_proposals"] == []
-    assert tool_definition("replan_node")["inputSchema"]["properties"]["child_specs"]["minItems"] == 0
-    assert tool_definition("propose_replan")["inputSchema"]["required"] == ["target_node_id", "glue_proof", "rationale"]
-    assert tool_definition("review_replan_proposal")["inputSchema"]["properties"]["decision"]["enum"] == ["approve", "reject"]

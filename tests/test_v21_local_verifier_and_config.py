@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from suite_helpers import case_context
+
 from proofmesh import cli, local_config, server
 from proofmesh.db import ProofMeshDB
 from proofmesh.service import ProofMeshService
@@ -83,13 +85,13 @@ def test_dual_role_http(service, tmp_path, capsys):
         assert shared.run_once(3) and proof.result()["ok"]
 
 
-@pytest.mark.parametrize("identity", [
-    {"roles": ["prover", "planner"]}, {"roles": ["prover", "admin"]}, {"roles": ["admin", "planner"]},
-    {"roles": []}, {"roles": ["other"]}, {"roles": "prover"}, {"roles": ["admin"], "role": "planner"},
-])
-def test_invalid_roles(identity):
-    with pytest.raises(ValueError):
-        server.member_roles(identity)
+def test_invalid_roles():
+    for identity in [
+        {"roles": ["prover", "planner"]}, {"roles": ["prover", "admin"]}, {"roles": ["admin", "planner"]},
+        {"roles": []}, {"roles": ["other"]}, {"roles": "prover"}, {"roles": ["admin"], "role": "planner"},
+    ]:
+        with case_context(identity=identity), pytest.raises(ValueError):
+            server.member_roles(identity)
 
 
 def wait_queued(pool):
@@ -103,32 +105,34 @@ def finish(pool, job):
                       member_id=job["worker_member_id"])
 
 
-@pytest.mark.parametrize("mode", ["saturated", "stale", "wrong-kind", "wrong-backend", "hung", "disabled"])
-def test_fallback(service, mode):
-    pool = service.verifier
-    if mode == "disabled":
-        pool.affinity_grace_seconds = 0
-    service.create_task(**task("fallback"))
-    service.claim_node("fallbackRoot", "alice:editor")
-    pool.record_heartbeat("alice-local", trusted=True, member_id="alice", backend="lean" if mode == "wrong-backend" else "mock",
-                          active_jobs=int(mode == "saturated"), capabilities={"kinds": ["L2" if mode == "wrong-kind" else "L1"]})
-    if mode == "stale":
-        with pool.db.transaction() as conn:
-            conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0")
-    with ThreadPoolExecutor(2) as clients:
-        # Long poll can already be asleep before the job arrives.
-        shared = clients.submit(pool.claim_job, "shared-1", trusted=True, backend="mock", member_id="gpu1", wait_seconds=3)
-        proof = clients.submit(service.verify_draft, "fallbackRoot", "alice:editor", "by trivial")
-        job = shared.result(timeout=4)["job"]
-        assert job["preferred_member_id"] == "alice"
-        delay = job["affinity_until"] - job["created_at"]
-        if mode == "hung":
-            assert delay == pytest.approx(.8, abs=.001)
-            assert job["affinity_until"] <= job["started_at"] < job["affinity_until"] + 1
-        else:
-            assert delay == 0
-        finish(pool, job)
-        assert proof.result()["ok"]
+def test_fallback(tmp_path):
+    for mode in ["saturated", "stale", "wrong-kind", "wrong-backend", "hung", "disabled"]:
+        with closing(ProofMeshDB(tmp_path / f"{mode}.db")) as db:
+            pool = RemoteVerifier(db, "mock", affinity_grace_seconds=.8, l1_timeout=4)
+            service = ProofMeshService(db, pool)
+            if mode == "disabled":
+                pool.affinity_grace_seconds = 0
+            service.create_task(**task("fallback"))
+            service.claim_node("fallbackRoot", "alice:editor")
+            pool.record_heartbeat("alice-local", trusted=True, member_id="alice", backend="lean" if mode == "wrong-backend" else "mock",
+                                  active_jobs=int(mode == "saturated"), capabilities={"kinds": ["L2" if mode == "wrong-kind" else "L1"]})
+            if mode == "stale":
+                with pool.db.transaction() as conn:
+                    conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0")
+            with ThreadPoolExecutor(2) as clients:
+                # Long poll can already be asleep before the job arrives.
+                shared = clients.submit(pool.claim_job, "shared-1", trusted=True, backend="mock", member_id="gpu1", wait_seconds=3)
+                proof = clients.submit(service.verify_draft, "fallbackRoot", "alice:editor", "by trivial")
+                job = shared.result(timeout=4)["job"]
+                assert job["preferred_member_id"] == "alice"
+                delay = job["affinity_until"] - job["created_at"]
+                if mode == "hung":
+                    assert delay == pytest.approx(.8, abs=.001)
+                    assert job["affinity_until"] <= job["started_at"] < job["affinity_until"] + 1
+                else:
+                    assert delay == 0
+                finish(pool, job)
+                assert proof.result()["ok"]
 
 
 def test_available_slot_and_own_priority(service):
@@ -299,10 +303,37 @@ def test_config_resolution_and_validation(layout, tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             local_config.load_verifier_config(first)
 
+    cfg_path = tmp_path / "verifier.json"
+    cfg_path.write_text(
+        '{"backend":"lean","l1_sandbox":"docker","l1_image":"pinned:l1","l1_memory_limit":"6g","unsafe_host_l1":false}\n',
+        encoding="utf-8",
+    )
+    if os.name != "nt":
+        cfg_path.chmod(0o600)
+    loaded = local_config.load_verifier_config(cfg_path, auto_discover=False)
+    assert loaded["l1_sandbox"] == "docker"
+    assert loaded["l1_image"] == "pinned:l1"
+    assert loaded["l1_memory_limit"] == "6g"
+    assert loaded["unsafe_host_l1"] is False
 
-def test_upgrade_persisted_queue(tmp_path):
+    for bad_json, match in (
+        ('{"l1_sandbox":"invalid"}', "l1_sandbox"),
+        ('{"l1_memory_limit":"0g"}', "l1_memory_limit"),
+        ('{"unsafe_host_l1":"yes"}', "unsafe_host_l1"),
+    ):
+        cfg_path.write_text(bad_json, encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            local_config.load_verifier_config(cfg_path, auto_discover=False)
+
+
+def test_upgrade_persisted_workers_and_queue(tmp_path):
     path = tmp_path / "v20.db"
     with closing(sqlite3.connect(path)) as conn:
+        conn.execute("""CREATE TABLE verifier_workers (worker_id TEXT PRIMARY KEY, member_id TEXT, backend TEXT NOT NULL,
+            max_concurrency INTEGER DEFAULT 1, active_jobs INTEGER DEFAULT 0, capabilities TEXT DEFAULT '{}',
+            last_heartbeat_at REAL, jobs_completed INTEGER DEFAULT 0, jobs_failed INTEGER DEFAULT 0,
+            total_compile_ms INTEGER DEFAULT 0)""")
+        conn.execute("INSERT INTO verifier_workers(worker_id,backend,last_heartbeat_at) VALUES('original','mock',0)")
         conn.execute("""CREATE TABLE verification_jobs(job_id TEXT PRIMARY KEY, status TEXT, backend TEXT,
             kind TEXT, created_at REAL, lease_expires_at REAL, worker_id TEXT, worker_member_id TEXT, started_at REAL,
             lease_epoch INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 3,
@@ -310,8 +341,11 @@ def test_upgrade_persisted_queue(tmp_path):
         conn.execute("INSERT INTO verification_jobs(job_id,status,backend,kind,created_at) VALUES('old','QUEUED','mock','L1',0)")
         conn.commit()
     for _ in range(2):
-        with closing(ProofMeshDB(path)) as db, db.transaction(write=False) as conn:
-            assert tuple(conn.execute("SELECT preferred_member_id,affinity_until FROM verification_jobs").fetchone()) == (None, None)
+        with closing(ProofMeshDB(path)) as db:
+            entry, = RemoteVerifier(db).pool_status()["workers"]
+            assert entry["worker_id"] == "original" and entry["worker_version"] == "unknown"
+            assert not entry["update_available"]
+            assert tuple(db.conn.execute("SELECT preferred_member_id,affinity_until FROM verification_jobs").fetchone()) == (None, None)
     with closing(ProofMeshDB(path)) as db:
         job = RemoteVerifier(db, "mock").claim_job("shared", trusted=True, backend="mock")["job"]
         assert job["job_id"] == "old"

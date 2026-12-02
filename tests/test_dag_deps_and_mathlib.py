@@ -8,11 +8,13 @@ import subprocess
 from contextlib import closing
 from pathlib import Path
 
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 from proofmesh import import_gap
 from proofmesh.db import ProofMeshDB
-from proofmesh.merger import merge_task, obligation, theorem_signature
+from proofmesh.merger import theorem_signature
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 
@@ -67,10 +69,13 @@ def exercise_dag(svc):
                                    "by exact keep sub_1 right", helpers=keep)
     assert result["ok"], result["diagnostic"]
     # Work can finish in reverse dependency order. Compilation supplies closed hypotheses.
-    prove(svc, "sub_3", "by exact keep sub_2 ProofMesh.Shared.witness", helpers=keep)
-    prove(svc, "right", "by exact keep left ProofMesh.Shared.witness", helpers=keep)
-    prove(svc, "left", "ProofMesh.Shared.witness")
-    prove(svc, "sub_1", "ProofMesh.Shared.witness")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        later = pool.submit(prove, svc, "sub_3", "by exact keep sub_2 ProofMesh.Shared.witness", helpers=keep)
+        prove(svc, "right", "by exact keep left ProofMesh.Shared.witness", helpers=keep)
+        later.result()
+        earlier = pool.submit(prove, svc, "sub_1", "ProofMesh.Shared.witness")
+        prove(svc, "left", "ProofMesh.Shared.witness")
+        earlier.result()
     merged = svc.get_merged_proof("dag")
     assert merged["status"] == "MERGED", merged["merge_error"]
     source = merged["merged_source"]
@@ -87,7 +92,12 @@ def exercise_dag(svc):
 
 def test_mock_dag():
     with closing(ProofMeshDB(":memory:")) as db:
-        exercise_dag(ProofMeshService(db, Verifier("mock")))
+        svc = ProofMeshService(db, Verifier("mock"))
+        for invalid in ("/- unclosed", "theorem bad : True := by sorry", "theorem bad : True := by\n  fail"):
+            with pytest.raises(ValueError):
+                svc.create_task(MODULE, "True", shared_prelude=invalid)
+        assert not svc.list_tasks()
+        exercise_dag(svc)
 
 
 def test_core_lean_dag(lean436, tmp_path):
@@ -170,25 +180,6 @@ def test_skeleton_and_legacy_defaults(tmp_path):
         with closing(ProofMeshDB(store)) as db:
             task = ProofMeshService(db, Verifier("mock")).get_task_overview("demo")
             assert task["shared_prelude"] == "" and all(n["depends_on"] == [] for n in task["nodes"])
-
-
-def test_merge_rejects_dependency_cycle_and_binder_collision():
-    root = dict(node_id="root", statement="True", parent_node_id=None, imports=[], status="DECOMPOSED")
-    a = dict(root, node_id="a", parent_node_id="root", depends_on=["b"])
-    b = dict(a, node_id="b", depends_on=["a"])
-    result = merge_task(dict(module_name=MODULE, frozen_statement="True"), [root, a, b])
-    assert not result.ok and "cycle" in result.errors[0]
-    with pytest.raises(ValueError, match="hypothesis name"):
-        obligation("goal", "True", [], "by trivial", [a], deps=[a])
-
-
-def test_shared_prelude_checked_before_creation():
-    with closing(ProofMeshDB(":memory:")) as db:
-        svc = ProofMeshService(db, Verifier("mock"))
-        for invalid in ("/- unclosed", "theorem bad : True := by sorry", "theorem bad : True := by\n  fail"):
-            with pytest.raises(ValueError):
-                svc.create_task(MODULE, "True", shared_prelude=invalid)
-        assert not svc.list_tasks()
 
 
 def test_timeouts(monkeypatch):

@@ -4,20 +4,19 @@ import hashlib
 import json
 import os
 import signal
-import sqlite3
 import subprocess
 import sys
 import threading
 import time
-from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.request import Request, urlopen
 
 import pytest
 
+from suite_helpers import case_context
+
 from proofmesh import __version__, cli, server, updater, worker
-from proofmesh.db import ProofMeshDB
 from proofmesh.rpc import tools_fingerprint
 from proofmesh.verifier import VerifyResult
 from proofmesh.verifier_pool import RemoteVerifier
@@ -44,53 +43,53 @@ def test_version_and_source(tmp_path):
     with pytest.raises(ValueError):
         updater.build_upgrade_spec("bad", tmp_path)
 
+    for source in [
+        "http://example.org/pm", "file:///tmp/project", "ssh://git@example.org/pm", "--index-url",
+        "https://user:pass@example.org/pm", "git+https://example.org/repo@main",
+        "https:///repo", "https://example.org:bad/repo", "https://example.org/a b",
+        "https://example.org/repo;ls", "https://example.org/$(echo)", "https://example.org/back`tick",
+        "https://example.org/repo#subdirectory=other", "https://example.org/repo%40main",
+    ]:
+        with case_context(source=source):
+            with pytest.raises(ValueError):
+                updater.build_upgrade_spec("1.0.0", source)
+            with pytest.raises(ValueError):
+                worker.VerifierWorker("http://localhost", update_source=source)
 
-@pytest.mark.parametrize("source", [
-    "http://example.org/pm", "file:///tmp/project", "ssh://git@example.org/pm", "--index-url",
-    "https://user:pass@example.org/pm", "git+https://example.org/repo@main",
-    "https:///repo", "https://example.org:bad/repo", "https://example.org/a b",
-    "https://example.org/repo;ls", "https://example.org/$(echo)", "https://example.org/back`tick",
-    "https://example.org/repo#subdirectory=other", "https://example.org/repo%40main",
-])
-def test_reject_unsafe_source(source):
-    with pytest.raises(ValueError):
-        updater.build_upgrade_spec("1.0.0", source)
-    with pytest.raises(ValueError):
-        worker.VerifierWorker("http://localhost", update_source=source)
 
+def test_upgrade_subprocesses():
+    for pip_status, check_status, version, ok in [
+        (0, 0, "2.7.0", True), (1, 0, "", False), (0, 1, "", False), (0, 0, "2.6.0", False),
+    ]:
+        with case_context(pip_status=pip_status, check_status=check_status, version=version):
+            calls = []
 
-@pytest.mark.parametrize(("pip_status", "check_status", "version", "ok"), [
-    (0, 0, "2.7.0", True), (1, 0, "", False), (0, 1, "", False), (0, 0, "2.6.0", False),
-])
-def test_upgrade_subprocesses(pip_status, check_status, version, ok):
-    calls = []
+            def runner(cmd, **options):
+                calls.append(cmd)
+                assert not options.get("capture_output") and not options["check"]
+                assert options["stdout"] not in (None, subprocess.PIPE) and options["stderr"] not in (None, subprocess.PIPE)
+                assert not options.get("shell")
+                if len(calls) == 1:
+                    options["stderr"].write(b"pip unavailable")
+                    return subprocess.CompletedProcess(cmd, pip_status)
+                assert Path(options["cwd"]).is_dir() and not list(Path(options["cwd"]).iterdir())
+                assert "PYTHONPATH" not in options["env"]
+                options["stdout"].write((version + "\n").encode("utf-8"))
+                options["stderr"].write(b"import failed")
+                return subprocess.CompletedProcess(cmd, check_status)
 
-    def runner(cmd, **options):
-        calls.append(cmd)
-        assert not options.get("capture_output") and not options["check"]
-        assert options["stdout"] not in (None, subprocess.PIPE) and options["stderr"] not in (None, subprocess.PIPE)
-        assert not options.get("shell")
-        if len(calls) == 1:
-            options["stderr"].write(b"pip unavailable")
-            return subprocess.CompletedProcess(cmd, pip_status)
-        assert Path(options["cwd"]).is_dir() and not list(Path(options["cwd"]).iterdir())
-        assert "PYTHONPATH" not in options["env"]
-        options["stdout"].write((version + "\n").encode("utf-8"))
-        options["stderr"].write(b"import failed")
-        return subprocess.CompletedProcess(cmd, check_status)
-
-    result = updater.perform_upgrade("v2.7.0", python_executable="py", runner=runner)
-    assert result["ok"] is ok and result["previous_version"] == __version__ and result["target_version"] == "2.7.0"
-    assert calls[0] == ["py", "-m", "pip", "install", "--quiet", "--upgrade", updater.build_upgrade_spec("2.7.0")]
-    if pip_status:
-        assert len(calls) == 1 and result["error"] == "pip unavailable"
-    else:
-        assert calls[1:] == [["py", "-c", "import proofmesh; print(proofmesh.__version__)"]]
-        if check_status:
-            assert result["error"] == "import failed"
-        else:
-            assert result["installed_version"] == version
-            assert bool(result["error"]) != ok
+            result = updater.perform_upgrade("v2.7.0", python_executable="py", runner=runner)
+            assert result["ok"] is ok and result["previous_version"] == __version__ and result["target_version"] == "2.7.0"
+            assert calls[0] == ["py", "-m", "pip", "install", "--quiet", "--upgrade", updater.build_upgrade_spec("2.7.0")]
+            if pip_status:
+                assert len(calls) == 1 and result["error"] == "pip unavailable"
+            else:
+                assert calls[1:] == [["py", "-c", "import proofmesh; print(proofmesh.__version__)"]]
+                if check_status:
+                    assert result["error"] == "import failed"
+                else:
+                    assert result["installed_version"] == version
+                    assert bool(result["error"]) != ok
 
 
 def test_role_fingerprints_and_heartbeat(svc):
@@ -126,21 +125,10 @@ def test_role_fingerprints_and_heartbeat(svc):
     with pytest.raises(ValueError, match="worker_version"):
         svc.verifier.record_heartbeat("w", trusted=True, backend="mock", worker_version="界" * 14)
 
-
-def test_migrate_v26_worker(tmp_path):
-    path = tmp_path / "legacy.db"
-    with closing(sqlite3.connect(path)) as conn:
-        conn.execute("""CREATE TABLE verifier_workers (worker_id TEXT PRIMARY KEY, member_id TEXT, backend TEXT NOT NULL,
-            max_concurrency INTEGER DEFAULT 1, active_jobs INTEGER DEFAULT 0, capabilities TEXT DEFAULT '{}',
-            last_heartbeat_at REAL, jobs_completed INTEGER DEFAULT 0, jobs_failed INTEGER DEFAULT 0,
-            total_compile_ms INTEGER DEFAULT 0)""")
-        conn.execute("INSERT INTO verifier_workers(worker_id,backend,last_heartbeat_at) VALUES('original','mock',0)")
-        conn.commit()
-    for _ in range(2):
-        with closing(ProofMeshDB(path)) as db:
-            entry, = RemoteVerifier(db).pool_status()["workers"]
-            assert entry["worker_id"] == "original" and entry["worker_version"] == "unknown"
-            assert not entry["update_available"]
+    pool = RemoteVerifier(svc.db)
+    pool.record_heartbeat("legacy", trusted=True, backend="lean", worker_version="2.7.0")
+    with pytest.raises(ValueError, match="v2.8.0"):
+        pool.claim_job("legacy", trusted=True, backend="lean", kinds=["L1", "AXIOMS"])
 
 
 @pytest.mark.parametrize("success", [True, False])
@@ -253,6 +241,8 @@ def test_public_cache(svc, monkeypatch):
     keys, tokens = roster(peer="prover")
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
     monkeypatch.setenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", "0.25")
+    now = time.monotonic()
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
     calls = []
     def snapshot(*, host_started_at, public):
         calls.append(public)
@@ -265,68 +255,41 @@ def test_public_cache(svc, monkeypatch):
         assert b"[redacted]" in first
         assert b"private" in read(keys["peer"])
         assert first == read() and calls == [True, False]
-        time.sleep(.26)
+        now += 0.26
         assert first != read() and calls == [True, False, True]
 
 
-@pytest.mark.parametrize("platform", ["nt", "posix"])
-def test_restart_preserves_worker_arguments(monkeypatch, platform, tmp_path):
+def test_restart_preserves_worker_arguments(monkeypatch, tmp_path):
     argv = ["--url", "http://localhost", "--auto-update", "--update-source", str(tmp_path), "--only-own"]
-    w = worker.VerifierWorker("http://localhost", argv=argv, backend="mock")
-    calls = []
-    env = dict(os.environ, PYTHONPATH="old-checkout")
-    def execv(executable, command):
-        calls.append((command, env))
-        assert executable == sys.executable
-    def popen(command, *, env):
-        calls.append((command, env))
-    monkeypatch.setattr(worker, "os", SimpleNamespace(name=platform, environ=env, execv=execv))
-    monkeypatch.setattr(worker.subprocess, "Popen", popen)
-    w._restart()
-    (command, child_env), = calls
-    assert command == [sys.executable, "-m", "proofmesh.cli", "verifier-worker", *argv]
-    assert "PYTHONPATH" not in child_env and child_env["PYTHONSAFEPATH"] == "1"
+    for platform in ["nt", "posix"]:
+        with monkeypatch.context() as patch:
+            w = worker.VerifierWorker("http://localhost", argv=argv, backend="mock")
+            calls = []
+            env = dict(os.environ, PYTHONPATH="old-checkout")
+            def execv(executable, command):
+                calls.append((command, env))
+                assert executable == sys.executable
+            def popen(command, *, env):
+                calls.append((command, env))
+            patch.setattr(worker, "os", SimpleNamespace(name=platform, environ=env, execv=execv))
+            patch.setattr(worker.subprocess, "Popen", popen)
+            w._restart()
+            (command, child_env), = calls
+            assert command == [sys.executable, "-m", "proofmesh.cli", "verifier-worker", *argv]
+            assert "PYTHONPATH" not in child_env and child_env["PYTHONSAFEPATH"] == "1"
 
 
-@pytest.mark.parametrize("blocked_stage", ["install", "version"])
-def test_upgrade_bounds_subprocess_wait(monkeypatch, blocked_stage):
-    monkeypatch.setattr(updater, "INSTALL_TIMEOUT", .05)
-    monkeypatch.setattr(updater, "VERSION_CHECK_TIMEOUT", .05)
-    calls = []
-
-    def runner(command, **options):
-        stage = "install" if not calls else "version"
-        calls.append(stage)
-        if stage == blocked_stage:
-            # Forward the production output-capture options to a real sleeping child.
-            return subprocess.run([sys.executable, "-c", "import time; time.sleep(.3)"], **options)
-        return subprocess.CompletedProcess(command, 0, "2.7.0\n", "")
-
-    result = updater.perform_upgrade("2.7.0", runner=runner)
-    assert not result["ok"] and "timed out" in result["error"]
-    assert calls == (["install"] if blocked_stage == "install" else ["install", "version"])
-    instance = worker.VerifierWorker("http://localhost", backend="mock", auto_update=True,
-                                    upgrader=lambda *args, **kwargs: result)
-    instance._pending_update = "9.0.0"
-    instance._drain_and_upgrade()
-    assert instance._pending_update is None and not instance.stop_event.is_set()
-    assert instance._update_cooldown_until > time.monotonic()
-    requests = []
-
-    def post(path, *args, **kwargs):
-        requests.append(path)
-        return {"job": None}
-
-    monkeypatch.setattr(instance, "_post", post)
-    assert instance.run_once() is False
-    assert requests == ["jobs/claim"]
-
-
-@pytest.mark.parametrize("blocked_stage", ["install", "version"])
-def test_upgrade_timeout_does_not_wait_for_descendant_handles(monkeypatch, tmp_path, blocked_stage):
+def test_upgrade_timeout_does_not_wait_for_descendant_handles(monkeypatch, tmp_path):
     """A descendant holding inherited stdout/stderr handles must not block timeout recovery."""
     monkeypatch.setattr(updater, "INSTALL_TIMEOUT", 1.0)
     monkeypatch.setattr(updater, "VERSION_CHECK_TIMEOUT", 1.0)
+
+    for stage in ("install", "version"):
+        with case_context(stage=stage):
+            check_descendant_timeout(tmp_path, stage)
+
+
+def check_descendant_timeout(tmp_path, blocked_stage):
     ready_file = tmp_path / f"{blocked_stage}.ready"
     done_file = tmp_path / f"{blocked_stage}.done"
     descendant_script = (

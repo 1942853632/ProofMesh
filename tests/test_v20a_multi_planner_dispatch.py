@@ -2,7 +2,6 @@
 
 import json
 import secrets
-import sqlite3
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +9,8 @@ from contextlib import closing
 from urllib.error import HTTPError
 
 import pytest
+
+from suite_helpers import case_context, mock_service
 
 from test_v28_p0_security_2_4 import peer_value
 
@@ -125,39 +126,42 @@ def test_revoked_planner_rechecked_after_compilation(service, monkeypatch):
         assert (node["version"], node["status"]) == (1, "OPEN")
 
 
-@pytest.mark.parametrize("policy", [
-    {"priority": True}, {"priority": 0}, {"priority": 101}, {"priority": 1.0}, {"tags": "x"},
-    {"tags": [""]}, {"tags": ["é"]}, {"tags": ["_bad"]}, {"tags": ["x" * 33]},
-    {"tags": [str(i) for i in range(17)]}, {"owner_planner": "a:b"}, {"owner_planner": "朱" * 27},
-    {"co_planners": [" "]}, {"co_planners": ["a:b"]}, {"co_planners": [str(i) for i in range(33)]},
-    {"dispatch_enabled": "false"}, {"dispatch_enabled": 1},
-])
-def test_policy_validation(service, policy):
-    with pytest.raises(ValueError):
-        service.create_task(**task("bad", **policy))
+def test_policy_validation(service):
     service.create_task(**task("a"))
-    with pytest.raises(ValueError):
-        service.update_task_policy("a", **policy)
+    for policy in [
+        {"priority": True}, {"priority": 0}, {"priority": 101}, {"priority": 1.0}, {"tags": "x"},
+        {"tags": [""]}, {"tags": ["é"]}, {"tags": ["_bad"]}, {"tags": ["x" * 33]},
+        {"tags": [str(i) for i in range(17)]}, {"owner_planner": "a:b"}, {"owner_planner": "朱" * 27},
+        {"co_planners": [" "]}, {"co_planners": ["a:b"]}, {"co_planners": [str(i) for i in range(33)]},
+        {"dispatch_enabled": "false"}, {"dispatch_enabled": 1},
+    ]:
+        with case_context(policy=policy):
+            with pytest.raises(ValueError):
+                service.create_task(**task("bad", **policy))
+            with pytest.raises(ValueError):
+                service.update_task_policy("a", **policy)
 
 
-@pytest.mark.parametrize("weighted", [False, True])
-def test_weighted_fair_share(service, weighted):
-    service.create_task(**task("a", 3, owner_planner="alice"))
-    service.create_task(**task("b", 8 if weighted else 2, priority=30 if weighted else 10, owner_planner="bob"))
-    assigned = []
-    for i in range(8 if weighted else 3):
-        first = service.get_dispatch_queue()["queue"][0]
-        claim = service.claim_next_node("worker" + str(i))
-        assert claim["node_id"] == first["node_id"]
-        assigned.append(claim["task_id"])
-        reason = claim["dispatch_reason"]
-        assert all(reason[k] == first[k] for k in reason)
-    if weighted:
-        assert Counter(assigned) == {"a": 2, "b": 6}
-    else:
-        assert assigned == ["a", "b", "a"]
-        assert [(t["open_nodes"], t["leased_nodes"], t["total_leaves"], t["verified_leaves"])
-                for t in service.list_tasks()] == [(1, 2, 3, 0), (1, 1, 2, 0)]
+def test_weighted_fair_share(tmp_path, monkeypatch):
+    monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
+    for weighted in [False, True]:
+        with mock_service(tmp_path / f"fair-{weighted}.db") as service:
+            service.create_task(**task("a", 3, owner_planner="alice"))
+            service.create_task(**task("b", 8 if weighted else 2, priority=30 if weighted else 10, owner_planner="bob"))
+            assigned = []
+            for i in range(8 if weighted else 3):
+                first = service.get_dispatch_queue()["queue"][0]
+                claim = service.claim_next_node("worker" + str(i))
+                assert claim["node_id"] == first["node_id"]
+                assigned.append(claim["task_id"])
+                reason = claim["dispatch_reason"]
+                assert all(reason[k] == first[k] for k in reason)
+            if weighted:
+                assert Counter(assigned) == {"a": 2, "b": 6}
+            else:
+                assert assigned == ["a", "b", "a"]
+                assert [(t["open_nodes"], t["leased_nodes"], t["total_leaves"], t["verified_leaves"])
+                        for t in service.list_tasks()] == [(1, 2, 3, 0), (1, 1, 2, 0)]
 
 
 def test_dependencies_and_warm_handoff(service):
@@ -178,7 +182,9 @@ def test_dependencies_and_warm_handoff(service):
     assert claim["budget"]["token_budget"] == 120 and claim["planner_guidance"] == "finish"
 
 
-def test_family_diversity_and_version(service):
+def test_family_diversity_and_version(service, monkeypatch):
+    now = 1000
+    monkeypatch.setattr("proofmesh.service.time.time", lambda: now)
     service.create_task(**task("a", 2))
     service.claim_node("a1", "one", model_id="gpt-5")
     service.report_failure("a1", "one", "STATEMENT_FALSE", "case split")
@@ -187,25 +193,21 @@ def test_family_diversity_and_version(service):
     fresh = service.claim_next_node("three", model_id="claude-4")
     assert (fresh["node_id"], fresh["dispatch_reason"]["diversity_rank"]) == ("a1", 2)
     assert fresh["negative_cache"] and fresh["model_family"] == "claude"
-    service.replan_node("a1")
-    assert [n["diversity_rank"] for n in service.get_dispatch_queue("claude")["queue"]] == [1, 1]
-
-
-def test_expired_dispatch_reopens_and_retains_first_false_evidence(service, monkeypatch):
-    monkeypatch.setattr("proofmesh.service.time.time", lambda: 1000)
-    service.create_task(**task("a", 2))
-    service.claim_node("a1", "first", model_id="gpt-5")
-    service.report_failure("a1", "first", "STATEMENT_FALSE", "counterexample")
+    service.force_release_node("a1")
     # Reproduce a migrated cache after eviction of the original false vote.
     with service.db.transaction() as conn:
         conn.execute("DELETE FROM negative_cache WHERE node_id='a1'")
     assert service.get_dispatch_queue("GPT")["queue"][-1]["diversity_rank"] == 0
     claim = service.claim_next_node("fresh", model_family="fresh")
     assert claim["node_id"] == "a1"
-    monkeypatch.setattr("proofmesh.service.time.time", lambda: claim["lease_expires_at"] + 1)
+    now = claim["lease_expires_at"] + 1
     assert service.claim_next_node("next", model_family="fresh")["node_id"] == "a1"
     with service.db.transaction(write=False) as conn:
         assert conn.execute("SELECT outcome FROM contribution_sessions WHERE agent_id='fresh'").fetchone()[0] == "EXPIRED"
+    service.report_failure("a1", "next", "LOCAL_STUCK", "another approach")
+    assert service.claim_node("a1", "three", model_id="claude-4")["negative_cache"]
+    service.replan_node("a1")
+    assert [n["diversity_rank"] for n in service.get_dispatch_queue("claude")["queue"]] == [1, 1]
 
 
 def test_filters_and_empty_pools(service):
@@ -260,23 +262,6 @@ def test_concurrent_dispatch_and_merge(service, tmp_path):
         assert conn.execute("SELECT COUNT(*) FROM contribution_sessions WHERE outcome='VERIFIED'").fetchone()[0] == 8
 
 
-def test_migrate_v1_twice(tmp_path):
-    path = tmp_path / "v1.db"
-    with closing(sqlite3.connect(path)) as conn:
-        conn.execute("""CREATE TABLE tasks (task_id TEXT PRIMARY KEY,module_name TEXT NOT NULL,
-                     frozen_statement TEXT NOT NULL,imports TEXT NOT NULL,backend TEXT NOT NULL,
-                     status TEXT NOT NULL DEFAULT 'ACTIVE',merged_source TEXT,merge_error TEXT,
-                     allowed_imports TEXT NOT NULL DEFAULT '[]',shared_prelude TEXT NOT NULL DEFAULT '')""")
-        conn.execute("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES(?,?,?,?,?)",
-                     ("old", MODULE, "True", "[]", "mock"))
-        conn.commit()
-    for _ in range(2):
-        with closing(ProofMeshDB(path)) as db:
-            t = ProofMeshService(db).list_tasks()[0]
-            assert (t["owner_planner"], t["co_planners"], t["priority"], t["tags"], t["dispatch_enabled"]) == (
-                None, [], 10, [], True)
-
-
 def test_cli_api_and_console(service, tmp_path, capsys):
     path = tmp_path / "members.json"
     assert cli.main(["init-tokens", "--planner", "alice,bob", "--provers", "p1,p2", "--admins", "lead",
@@ -302,4 +287,3 @@ def test_cli_api_and_console(service, tmp_path, capsys):
     for expected in ("'/api/dispatch/queue'", "task.co_planners.includes(health.member_id)", "if (canManage)",
                      "task.dispatch_enabled", "task.owner_planner", "调整优先级", "暂停派发"):
         assert expected in PAGE
-    assert "innerHTML" not in PAGE

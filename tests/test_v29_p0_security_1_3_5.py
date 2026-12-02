@@ -17,6 +17,8 @@ from urllib.request import urlopen
 
 import pytest
 
+from suite_helpers import mock_service
+
 from proofmesh import local_config, server
 from proofmesh.db import SCHEMA, ProofMeshDB
 from proofmesh.guard import check_scoped_fragment
@@ -35,84 +37,85 @@ def svc(tmp_path):
         yield ProofMeshService(db, Verifier("mock"))
 
 
-@pytest.mark.parametrize("role", ["verifier", "trusted_verifier", "draft_verifier", "admin"])
-def test_g1_invite_primary_and_extra_roles(svc, role):
-    with pytest.raises(ValueError):
-        svc.create_invite(role=role)
-    with pytest.raises(ValueError):
-        svc.create_invite(roles=["prover", role])
-    assert svc.list_invites() == []
+def test_g1_worker_endpoints_enforce_token_origin(tmp_path):
+    for static_role in ["trusted_verifier", "verifier", "admin"]:
+        with mock_service(tmp_path / f"{static_role}.db") as svc:
+            pool = svc.verifier = RemoteVerifier(svc.db, "mock")
+            legacy = svc.redeem_invite(svc.create_invite()["code"], "legacy")
+            static, draft = secrets.token_urlsafe(), secrets.token_urlsafe()
+            tokens = {static: dict(role=static_role, member_id="host"), draft: dict(role="draft_verifier", member_id="member")}
+            with svc.db.transaction() as conn:
+                conn.execute("UPDATE member_tokens SET role='verifier',roles=?", (json.dumps(["verifier"]),))
+                conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,preferred_member_id)
+                    VALUES(?,'L1','mock','example',0,?,?)""", [
+                        ("strict", "AUTHORITATIVE", None), ("a", "DRAFT", "legacy"), ("b", "DRAFT", "member")])
+            result = asdict(VerifyResult.failure("mock", "diagnostic"))
+            route = "/api/verifiers/jobs/"
+            with team_server(svc, tokens) as base:
+                for name, key, own in [("legacy", legacy["token"], "a"), ("member", draft, "b")]:
+                    worker = dict(backend="mock", worker_id=name)
+                    assert request(base, "/api/verifiers/heartbeat", {**worker, "capabilities": {"only_own": False}}, key)[0] == 200
+                    assert request(base, route + "claim", {**worker, "trusted": True}, key)[0] == 400
+                    status, data = request(base, route + "claim", {**worker, "only_own": False}, key)
+                    assert status == 200 and data["job"]["job_id"] == own
+                    lease = dict(worker_id=name, lease_epoch=data["job"]["lease_epoch"])
+                    for other in ("strict", "a" if own == "b" else "b"):
+                        assert request(base, route + other + "/heartbeat", lease, key)[0] == 403
+                        assert request(base, route + other + "/complete", dict(**lease, result=result), key)[0] == 403
+                    assert request(base, route + own + "/heartbeat", lease, key)[0] == 200
+                    assert request(base, route + own + "/complete", dict(**lease, result=result), key)[0] == 200
+                    assert request(base, route + "claim", worker, key)[1] == {"job": None}
+                status, data = request(base, route + "claim", dict(worker_id="host", backend="mock"), static)
+                job = data["job"]
+                assert status == 200 and job["job_id"] == "strict"
+                lease = dict(worker_id="host", lease_epoch=job["lease_epoch"])
+                assert request(base, route + "strict/complete", dict(**lease, result=result), static)[0] == 200
+                for workers in (pool.pool_status()["workers"], svc.get_cluster_live()["leaderboards"]["verifiers"]):
+                    assert {w["worker_id"]: w["trusted"] for w in workers} == {"host": True, "legacy": False, "member": False}
 
 
-@pytest.mark.parametrize("static_role", ["trusted_verifier", "verifier", "admin"])
-def test_g1_worker_endpoints_enforce_token_origin(svc, static_role):
-    pool = svc.verifier = RemoteVerifier(svc.db, "mock")
-    legacy = svc.redeem_invite(svc.create_invite()["code"], "legacy")
-    static, draft = secrets.token_urlsafe(), secrets.token_urlsafe()
-    tokens = {static: dict(role=static_role, member_id="host"), draft: dict(role="draft_verifier", member_id="member")}
-    with svc.db.transaction() as conn:
-        conn.execute("UPDATE member_tokens SET role='verifier',roles=?", (json.dumps(["verifier"]),))
-        conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,preferred_member_id)
-            VALUES(?,'L1','mock','example',0,?,?)""", [
-                ("strict", "AUTHORITATIVE", None), ("a", "DRAFT", "legacy"), ("b", "DRAFT", "member")])
-    result = asdict(VerifyResult.failure("mock", "diagnostic"))
-    route = "/api/verifiers/jobs/"
-    with team_server(svc, tokens) as base:
-        for name, key, own in [("legacy", legacy["token"], "a"), ("member", draft, "b")]:
-            worker = dict(backend="mock", worker_id=name)
-            assert request(base, "/api/verifiers/heartbeat", {**worker, "capabilities": {"only_own": False}}, key)[0] == 200
-            assert request(base, route + "claim", {**worker, "trusted": True}, key)[0] == 400
-            status, data = request(base, route + "claim", {**worker, "only_own": False}, key)
-            assert status == 200 and data["job"]["job_id"] == own
-            lease = dict(worker_id=name, lease_epoch=data["job"]["lease_epoch"])
-            for other in ("strict", "a" if own == "b" else "b"):
-                assert request(base, route + other + "/heartbeat", lease, key)[0] == 403
-                assert request(base, route + other + "/complete", dict(**lease, result=result), key)[0] == 403
-            assert request(base, route + own + "/heartbeat", lease, key)[0] == 200
-            assert request(base, route + own + "/complete", dict(**lease, result=result), key)[0] == 200
-            assert request(base, route + "claim", worker, key)[1] == {"job": None}
-        status, data = request(base, route + "claim", dict(worker_id="host", backend="mock"), static)
-        job = data["job"]
-        assert status == 200 and job["job_id"] == "strict"
-        lease = dict(worker_id="host", lease_epoch=job["lease_epoch"])
-        assert request(base, route + "strict/complete", dict(**lease, result=result), static)[0] == 200
-        for workers in (pool.pool_status()["workers"], svc.get_cluster_live()["leaderboards"]["verifiers"]):
-            assert {w["worker_id"]: w["trusted"] for w in workers} == {"host": True, "legacy": False, "member": False}
+def test_g1_dispatch_assigns_tier_before_claim(tmp_path):
+    for kind, allow_sorry in [("L1", True), ("L1", False), ("L2", False), ("AXIOMS", False)]:
+        with closing(ProofMeshDB(tmp_path / f"{kind}-{allow_sorry}.db")) as db:
+            pool = RemoteVerifier(db, "mock", l2_enabled=True)
+            signature = "theorem Example : True"
+
+            def check():
+                with verification_requester("alice"):
+                    return pool._check(signature + " := by trivial", None if kind == "AXIOMS" else signature,
+                                       allow_sorry, "Example", [], kind == "L2", "Example")
+
+            with ThreadPoolExecutor(1) as client:
+                future = client.submit(check)
+                try:
+                    job = pool.claim_job("host", member_id="alice", trusted=True, backend="mock", kinds=[kind], wait_seconds=2)["job"]
+                    assert job["trust_tier"] == ("DRAFT" if allow_sorry else "AUTHORITATIVE")
+                    assert job["preferred_member_id"] == ("alice" if allow_sorry else None)
+                    assert (job["affinity_until"] is None) == (not allow_sorry)
+                finally:
+                    pool.close()
+                assert not future.result().ok
 
 
-@pytest.mark.parametrize("kind,allow_sorry", [("L1", True), ("L1", False), ("L2", False), ("AXIOMS", False)])
-def test_g1_dispatch_assigns_tier_before_claim(svc, kind, allow_sorry):
-    pool = RemoteVerifier(svc.db, "mock", l2_enabled=True)
-    signature = "theorem Example : True"
-    def check():
-        with verification_requester("alice"):
-            return pool._check(signature + " := by trivial", None if kind == "AXIOMS" else signature,
-                               allow_sorry, "Example", [], kind == "L2", "Example")
-    with ThreadPoolExecutor(1) as client:
-        future = client.submit(check)
-        try:
-            job = pool.claim_job("host", member_id="alice", trusted=True, backend="mock", kinds=[kind], wait_seconds=2)["job"]
-            assert job["trust_tier"] == ("DRAFT" if allow_sorry else "AUTHORITATIVE")
-            assert job["preferred_member_id"] == ("alice" if allow_sorry else None)
-            assert (job["affinity_until"] is None) == (not allow_sorry)
-        finally:
-            pool.close()
-        assert not future.result().ok
+def test_g4_fragment_scope_and_comments():
+    for source in [
+        "end", "end; section", "section", "namespace Inner", "mutual", "/-", "ProofMeshHelpers",
+        "ProofMesh.Node_tmp", "proofMeshRootFrozenContract", "namespace ProofMesh.X\nend ProofMesh.X",
+        "instance", "export Foo (bar)", "end ProofMesh",
+    ]:
+        assert check_scoped_fragment(source), source
 
-
-@pytest.mark.parametrize("source", [
-    "end", "end; section", "section", "namespace Inner", "mutual", "/-", "ProofMeshHelpers",
-    "ProofMesh.Node_tmp", "proofMeshRootFrozenContract", "namespace ProofMesh.X\nend ProofMesh.X",
-    "instance", "export Foo (bar)", "end ProofMesh",
-])
-def test_g4_rejects_invalid_fragment(source):
-    assert check_scoped_fragment(source)
-
-
-def test_g4_scoped_helpers_and_comments():
     source = "/- /- end -/ end -/\nsection Inner\nopen Nat\nlocal instance : Inhabited Nat := ⟨0⟩\nend Inner"
     assert check_scoped_fragment(source) == []
     assert check_scoped_fragment("section; namespace Aux; end Aux; end") == []
+
+    for opener in ["section", "namespace Inner", "mutual", "section\nnamespace Inner"]:
+        for declaration in ["instance : Inhabited Nat := ⟨0⟩", "export Nat (succ)"]:
+            fragment = opener + "\n" + declaration + "\nend" * len(opener.splitlines())
+            assert check_scoped_fragment(fragment) == ["global instance or export in fragment"], fragment
+            assert check_scoped_fragment(fragment, allow_global_open=True) == []
+            if declaration.startswith("instance"):
+                assert check_scoped_fragment(fragment.replace(declaration, "local " + declaration)) == []
 
 
 def test_g4_all_submission_paths_validate_fragments(svc):
@@ -141,27 +144,34 @@ def test_g4_all_submission_paths_validate_fragments(svc):
             svc.propose_replan("root", body, "split", child_specs=child, glue_helpers=helpers)
 
 
-@pytest.mark.parametrize("statement,body", [
-    ("∀ n : Nat, n = n", "by intro n; rfl"),
-    ("∀ (α : Type _) (_ : α = Nat), True", "by intros; trivial"),
-    ("∀ {α : Type _} (x : α), x = x", "by intro α x; rfl"),
-])
-def test_g4_lean_kernel_accepts_frozen_root(svc, statement, body):
+def test_g4_lean_kernel_accepts_frozen_root(tmp_path):
     lean_bin = local_config.discover_local_verifier_env()["lean_bin"]
     if not lean_bin:
         pytest.skip("local Lean toolchain unavailable")
-    svc.verifier = Verifier("lean", lean_bin=lean_bin)
     name = "Conjectures.Demo.Frozen"
-    svc.create_task(name, statement, task_id="t", root_node_id="root", shared_prelude="def n : Nat := 1",
-                    child_specs=[dict(node_id="child", statement="True")], glue_proof=body)
-    svc.claim_node("child", "member")
-    assert svc.submit_proof("child", "member", "by trivial")["ok"]
-    merged = svc.get_merged_proof("t")["merged_source"]
-    assert merged.index("end ProofMesh.Shared") < merged.index("private abbrev proofMeshRootFrozenContract")
-    assert merged.index("private abbrev proofMeshRootFrozenContract") < merged.index("namespace ProofMesh.Node_child")
-    assert merged.rstrip().endswith("example : proofMeshRootFrozenContract := @" + name)
-    compiled = svc.verifier.verify(merged, f"theorem {name} : {statement}")
-    assert compiled.ok and compiled.compiler_checked, compiled.diagnostic
+    cases = [
+        ("∀ n : Nat, n = n", "by intro n; rfl"),
+        ("∀ (α : Type _) (_ : α = Nat), True", "by intros; trivial"),
+        ("∀ {α : Type _} (x : α), x = x", "by intro α x; rfl"),
+    ]
+
+    def check_root(case):
+        index, (statement, body) = case
+        with closing(ProofMeshDB(tmp_path / f"root-{index}.db")) as db:
+            svc = ProofMeshService(db, Verifier("lean", lean_bin=lean_bin))
+            svc.create_task(name, statement, task_id="t", root_node_id="root", shared_prelude="def n : Nat := 1",
+                            child_specs=[dict(node_id="child", statement="True")], glue_proof=body)
+            svc.claim_node("child", "member")
+            assert svc.submit_proof("child", "member", "by trivial")["ok"]
+            merged = svc.get_merged_proof("t")["merged_source"]
+            assert merged.index("end ProofMesh.Shared") < merged.index("private abbrev proofMeshRootFrozenContract")
+            assert merged.index("private abbrev proofMeshRootFrozenContract") < merged.index("namespace ProofMesh.Node_child")
+            assert merged.rstrip().endswith("example : proofMeshRootFrozenContract := @" + name)
+            compiled = svc.verifier.verify(merged, f"theorem {name} : {statement}")
+            assert compiled.ok and compiled.compiler_checked, compiled.diagnostic
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(check_root, enumerate(cases)))
 
 
 def test_g6_identity_reservation_and_revocation(svc):
@@ -221,6 +231,9 @@ def test_g6_public_metadata_and_member_note_limits(svc, monkeypatch):
 
 def test_g6_proposal_limits_before_compile(svc):
     svc.create_task("Conjectures.Demo.Proposal", "True", task_id="t", root_node_id="r")
+    with pytest.raises(ValueError, match="Lean L1"):
+        svc.propose_replan("r", "by exact fictional", "split", [dict(node_id="X", statement="True")])
+    assert svc.list_replan_proposals("t")["proposals"] == []
     def propose():
         return svc.propose_replan("r", "by exact child", "reason", child_specs=[dict(node_id="child", statement="True")])
     with authenticated_as("prover", "peer"):
@@ -258,7 +271,7 @@ def test_g6_real_ip_and_no_auth_startup(tmp_path, monkeypatch, capsys):
 
 def test_g6_connection_cap_security_headers_and_request_limits(svc):
     with server.ProofMeshHTTPServer(("127.0.0.1", 0), svc, max_connections=1) as host:
-        thread = threading.Thread(target=host.serve_forever)
+        thread = threading.Thread(target=host.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
         base = f"http://127.0.0.1:{host.server_port}"
         try:
@@ -330,3 +343,15 @@ def test_g1_g6_migrate_old_queue_and_failure_records(tmp_path):
             assert list(map(tuple, jobs)) == [("DRAFT", "peer", 10), ("AUTHORITATIVE", None, None)]
             assert conn.execute("SELECT trusted FROM verifier_workers").fetchone()[0] == 0
             assert "member_key" in {r["name"] for r in conn.execute("PRAGMA table_info(negative_cache)")}
+
+    with closing(sqlite3.connect(path)) as conn:
+        for status in ("QUEUED", "CLAIMED", "DONE", "FAILED", "EXPIRED"):
+            conn.execute("""INSERT INTO verification_jobs(job_id,status,kind,backend,source,created_at)
+                VALUES(?,?,'L1','mock','example',0)""", (status, status))
+        conn.commit()
+    with closing(ProofMeshDB(path)) as db:
+        jobs = db.conn.execute("SELECT * FROM verification_jobs WHERE job_id NOT IN ('strict', 'draft')").fetchall()
+        assert {job["status"] for job in jobs} == {"QUEUED", "CLAIMED", "DONE", "FAILED", "EXPIRED"}
+        for job in jobs:
+            assert job["source"] == ("example" if job["status"] in ("QUEUED", "CLAIMED") else "")
+            assert job["kind"] == "L1" and job["trust_tier"] == "AUTHORITATIVE"

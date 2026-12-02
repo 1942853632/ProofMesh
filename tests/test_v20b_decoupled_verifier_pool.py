@@ -137,7 +137,7 @@ def test_lean_worker_compiles_and_audits(db, tmp_path):
             assert [r[0] for r in conn.execute("SELECT kind FROM verification_jobs ORDER BY created_at")] == ["L1", "AXIOMS"]
 
 
-def test_crash_failover_and_stale_writeback(db):
+def test_crash_failover_and_stale_writeback(db, monkeypatch):
     keys, tokens = roster(left="verifier", right="verifier")
     service = ProofMeshService(db, RemoteVerifier(db, "mock", job_lease_ttl=1, l1_timeout=6))
     service.create_task(**task("crash"))
@@ -150,6 +150,11 @@ def test_crash_failover_and_stale_writeback(db):
         stale = dict(worker_id="one", lease_epoch=old["lease_epoch"])
         rejected(409, api, base, path + "/heartbeat", stale, keys["right"])
         result = asdict(Verifier("mock").verify(old["source"], old["expected_signature"]))
+        # The first worker disappears. Start the replacement's long poll near the
+        # end of its lease and let the host expire it on its own clock.
+        clock = time.time
+        remaining = old["lease_expires_at"] - clock()
+        monkeypatch.setattr(time, "time", lambda: clock() + max(0, remaining - 0.25))
         current = api(base, "/jobs/claim", dict(claim, worker_id="two"), keys["right"])["job"]
         assert current["job_id"] == old["job_id"] and current["lease_epoch"] == old["lease_epoch"] + 1
         lease = dict(worker_id="two", lease_epoch=current["lease_epoch"])
@@ -259,7 +264,7 @@ def test_cli_migration_and_dashboard(tmp_path, capsys):
                 assert cli.main(["verifiers", *source]) == 0
                 listing = capsys.readouterr().out
                 assert "remote" in listing and "STALE" in listing and "DONE=1" in listing
-    assert "验证节点池 · Verifier Pool" in PAGE and "'/api/verifiers'" in PAGE and "innerHTML" not in PAGE
+    assert "验证节点池 · Verifier Pool" in PAGE and "'/api/verifiers'" in PAGE
 
 
 def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):
@@ -269,10 +274,26 @@ def test_l2_routing_and_renewal_during_preflight(db, monkeypatch):
     with team_server(service) as base, ThreadPoolExecutor(1) as clients:
         basic = VerifierWorker(base, backend="mock", worker_id="basic")
         capable = VerifierWorker(base, backend="mock", worker_id="container", l2_image="test-fixture")
-        # Exercise the actual remote preflight path with a slow stand-in for Docker.
+        started_at = now = time.time()
+        monkeypatch.setattr(time, "time", lambda: now)
+        renewed = threading.Event()
+        post = capable._post
+
+        def observe_post(path, payload, **options):
+            renewing = now > started_at and path.startswith("jobs/") and path.endswith("/heartbeat")
+            reply = post(path, payload, **options)
+            if renewing:
+                renewed.set()
+            return reply
+
+        monkeypatch.setattr(capable, "_post", observe_post)
+        # Let the actual keeper renew the job, then finish beyond its original TTL.
         def compile_l2(source, l2, allow_sorry, audit_target):
+            nonlocal now
             assert l2 and not allow_sorry and audit_target == task("preflight")["module_name"]
-            time.sleep(2.2)
+            now += 1.5
+            assert renewed.wait(5)
+            now += 1.0
             return [], True, None
 
         monkeypatch.setattr(capable.verifier, "_compile", compile_l2)

@@ -2,7 +2,6 @@
 
 import json
 import secrets
-import sqlite3
 import time
 from contextlib import closing
 from urllib.error import HTTPError
@@ -11,7 +10,7 @@ import pytest
 
 from proofmesh import cli
 from proofmesh.local_config import discover_local_verifier_env
-from proofmesh.db import ProofMeshDB, SCHEMA, touch_presence
+from proofmesh.db import ProofMeshDB, touch_presence
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 from proofmesh.verifier_pool import RemoteVerifier
@@ -172,20 +171,6 @@ def test_routes_and_cli(svc, tmp_path, capsys):
             assert data["online"]["verifiers"]["verifier_mode"] == "remote"
             assert data["runtime"]["verify_pass_rate_pct"] == 0
             assert cli.main(["live", *source]) == 0 and "ProofMesh Live" in capsys.readouterr().out
-
-
-def test_presence_migration_and_idempotent_refresh(tmp_path):
-    path = tmp_path / "previous.db"
-    before, _, after = SCHEMA.partition("CREATE TABLE IF NOT EXISTS member_presence")
-    with closing(sqlite3.connect(path)) as conn:
-        conn.executescript(before + after.split(");", 1)[1])
-        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='member_presence'").fetchone()
-    with closing(ProofMeshDB(path)) as db, db.transaction() as conn:
-        touch_presence(conn, "member", role="prover", harness="codex", model_id="m", now=1)
-    with closing(ProofMeshDB(path)) as db, db.transaction() as conn:
-        touch_presence(conn, "member", role="prover", model_id="unknown", action="renew_lease", now=2)
-        [row] = conn.execute("SELECT * FROM member_presence").fetchall()
-        assert (row["last_seen_at"], row["harness"], row["model_id"], row["last_action"]) == (2, "codex", "m", "renew_lease")
 
 
 def test_prover_activity_and_recent_limits(svc):

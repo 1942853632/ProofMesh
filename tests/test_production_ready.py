@@ -1,17 +1,14 @@
 import json
-import os
-import shutil
 import sqlite3
 import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from pathlib import Path
 
 import pytest
 
-from test_v28_p0_security_2_4 import build_fixture, peer_value
+from test_v28_p0_security_2_4 import peer_value
 
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
@@ -46,6 +43,16 @@ def test_frozen_multiline_contract():
             proposition(bad)
     assert proposition(" " + STATEMENT + "\r\n ") == STATEMENT
     assert len(proposition("True" + " " * (16384 - 8) + "→T").encode()) == 16384
+
+    verifier = Verifier("mock")
+    sig = "theorem goal : True"
+    assert verifier.verify(sig + " := by trivial", sig).ok
+    for source in ("theorem goal : False := by trivial",
+                   f"/- /- nested -/\n{sig} :=\n-/\ntheorem goal : False := by trivial",
+                   f"-- {sig} :=\ntheorem goal : False := by trivial"):
+        assert not verifier.verify(source, sig).ok
+    assert not verifier.verify(sig + " := by sorry", sig).guard_ok
+    assert verifier.verify(sig + " := by sorry", sig, allow_sorry=True).ok
 
 
 def test_helper_rpc_checkpoint_and_import_policy(monkeypatch):
@@ -149,50 +156,58 @@ def test_concurrent_compiles_and_live_diagnostics(monkeypatch):
         assert tuple(sizes.fetchone()) == (300, 300)
 
 
-def test_lean_436_multiline_collision_and_merge(tmp_path, monkeypatch):
-    pinned = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
-    if (pinned / "lean").is_file():
-        monkeypatch.setenv("PATH", str(pinned) + os.pathsep + os.environ["PATH"])
-    if not shutil.which("lean") or not shutil.which("lake"):
-        pytest.skip("Lean 4.36.0 toolchain unavailable")
-    version = subprocess.run(["lean", "--version"], capture_output=True, text=True)
-    if "version 4.36.0," not in version.stdout:
-        pytest.skip("requires Lean 4.36.0")
-    # Core Lean spells this command 'theorem'. Supply the lemma spelling in a
-    # test-only import so this integration test also runs without a Mathlib cache.
-    fixture = tmp_path / "Fixture.lean"
-    fixture.write_text(
-        'import Lean\nopen Lean.Parser.Command in\n'
-        'macro mods:declModifiers "lemma " id:declId sig:declSig val:declVal : command =>\n'
-        '  `($mods:declModifiers theorem $id $sig:declSig $val:declVal)\n'
-    )
-    build_fixture(tmp_path)
+def test_lean_436_multiline_collision_and_merge(lean_project, tmp_path, monkeypatch):
+    project, lake = lean_project
     monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
-    verifier = Verifier("lean", project_dir=tmp_path)
+    verifier = Verifier("lean", project_dir=project, lean_bin=lake.parent)
     with closing(ProofMeshDB(tmp_path / "real.db")) as db:
         svc = ProofMeshService(db, verifier)
         glue = "private theorem keep (p : Prop) (h : p) : p := h"
         svc.create_task(MODULE, STATEMENT, imports=["Fixture"], task_id="real", root_node_id="root",
-                        child_specs=children("left", "right"), glue_proof="by exact keep _ left", helpers=glue)
-        svc.claim_node("left", "planner")
-        with pytest.raises(ValueError, match="unclosed"):
-            svc.verify_draft("left", "planner", "by intro n; rfl", helpers="namespace Elsewhere")
-        unknown = "missingLemma" + "X" * 500
-        failed = svc.verify_draft("left", "planner", "by exact " + unknown)
-        assert failed["compiler_checked"] and unknown in failed["diagnostic"]
-        assert len(failed["lean_error_digest"]) == 300
-        refinement = svc.submit_refinement("left", "planner", children("one", "two"), "by exact keep _ one", helpers=glue)
-        assert refinement["compiler_checked"] and refinement["ok"], refinement["diagnostic"]
-        proof = "by\n  intro n\n  exact aux n"
-        for node in ("one", "two", "right"):
-            svc.claim_node(node, "prover")
-            result = svc.submit_proof(node, "prover", proof, helpers=SIBLING_HELPERS)
-            assert result["ok"] and result["compiler_checked"], result["diagnostic"]
+                        child_specs=[*children("left", "right"), dict(node_id="leaf", statement="True")],
+                        glue_proof="by exact (fun (_ : True) => keep _ left) leaf", helpers=glue)
+
+        def prepare_replacement():
+            svc.replan_node("leaf", child_specs=[dict(node_id="old", statement="True")], glue_proof="by exact old")
+            with pytest.raises(ValueError):
+                svc.replan_node("leaf", proof_body="by exact False.elim True.intro")
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            replacement = pool.submit(prepare_replacement)
+            svc.claim_node("left", "planner")
+            with pytest.raises(ValueError, match="unclosed"):
+                svc.verify_draft("left", "planner", "by intro n; rfl", helpers="namespace Elsewhere")
+            unknown = "missingLemma" + "X" * 500
+            failed = svc.verify_draft("left", "planner", "by exact " + unknown)
+            assert failed["compiler_checked"] and unknown in failed["diagnostic"]
+            assert len(failed["lean_error_digest"]) == 300
+            refinement = svc.submit_refinement("left", "planner", children("one", "two"), "by exact keep _ one", helpers=glue)
+            assert refinement["compiler_checked"] and refinement["ok"], refinement["diagnostic"]
+            proof = "by\n  intro n\n  exact aux n"
+
+            def submit_leaf(node):
+                svc.claim_node(node, "prover")
+                result = svc.submit_proof(node, "prover", proof, helpers=SIBLING_HELPERS)
+                assert result["ok"] and result["compiler_checked"], result["diagnostic"]
+
+            list(pool.map(submit_leaf, ("one", "two", "right")))
+            replacement.result()
+
+        overview = svc.replan_node("leaf", proof_helpers="private theorem doneHere : True := True.intro",
+                                   proof_body="by exact doneHere")
+        assert overview["status"] == "MERGED"
         merged = svc.get_merged_proof("real")
         assert merged["status"] == "MERGED", merged["merge_error"]
         source = merged["merged_source"]
+        assert "doneHere" in source and "Node_old" not in source
         assert source.count("@[local simp] private lemma aux") == 3
         assert source.count("private theorem keep") == 2
         sig = obligation(MODULE, STATEMENT, [], "by trivial")[1]
         final = verifier.verify(source, sig, target_module=MODULE, allowed_imports={"Fixture"})
         assert final.ok and final.compiler_checked, final.diagnostic
+
+        # Also elaborate the saved standalone file through the project's Lake environment.
+        path = tmp_path / "Merged.lean"
+        path.write_text(source, encoding="utf-8")
+        subprocess.run([lake, "env", "lean", str(path)],
+                       cwd=project, check=True, timeout=120)

@@ -14,7 +14,7 @@ from examples.run_demo import run_flow
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE, TASK, seed_demo
 from proofmesh.guard import check_lean_source
-from proofmesh.merger import merge_task
+from proofmesh.merger import merge_task, obligation
 from proofmesh.rpc import DESCRIPTIONS
 from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
@@ -28,7 +28,7 @@ def live(tmp_path, token=None, ttl=10):
         service = ProofMeshService(db, Verifier("mock"))
         seed_demo(service)
         with ProofMeshHTTPServer(("127.0.0.1", 0), service, token) as server:
-            worker = threading.Thread(target=server.serve_forever)
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
             worker.start()
             try:
                 yield f"http://127.0.0.1:{server.server_port}", service
@@ -96,20 +96,21 @@ def test_full_http_churn_and_merge(tmp_path):
         assert sum(n["status"] == "DECOMPOSED" for n in nodes) == 2
 
 
-@pytest.mark.parametrize("mode", ["local", "remote"])
-def test_stdio_mcp(tmp_path, mode):
+def test_stdio_mcp(tmp_path):
     token = os.urandom(16).hex()
     messages = [rpc("initialize"), rpc("notifications/initialized", id=None), rpc("tools/list", id=2),
                 rpc("tools/call", {"name": "claim_node", "arguments": {"node_id": "sub_1", "agent_id": "stdio"}}, id=3)]
-    with live(tmp_path, token) as (base, _):
-        args = ["--url", base + "/mcp", "--token", token] if mode == "remote" else [
-            "--db", str(tmp_path / "test.sqlite3"), "--verifier-backend", "mock"]
-        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", *args], text=True, encoding="utf-8",
-                              capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n", check=True, timeout=10)
-    replies = [json.loads(line) for line in proc.stdout.splitlines()]
-    assert [r["id"] for r in replies] == [1, 2, 3]
-    assert {t["name"] for t in replies[1]["result"]["tools"]} == set(DESCRIPTIONS) - {"review_replan_proposal"}
-    assert json.loads(replies[2]["result"]["content"][0]["text"])["node_id"] == "sub_1"
+    with live(tmp_path, token) as (base, service):
+        for mode in ("local", "remote"):
+            args = ["--url", base + "/mcp", "--token", token] if mode == "remote" else [
+                "--db", str(tmp_path / "test.sqlite3"), "--verifier-backend", "mock"]
+            proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", *args], text=True, encoding="utf-8",
+                                  capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n", check=True, timeout=10)
+            replies = [json.loads(line) for line in proc.stdout.splitlines()]
+            assert [r["id"] for r in replies] == [1, 2, 3]
+            assert {t["name"] for t in replies[1]["result"]["tools"]} == set(DESCRIPTIONS) - {"review_replan_proposal"}
+            assert json.loads(replies[2]["result"]["content"][0]["text"])["node_id"] == "sub_1"
+            service.force_release_node("sub_1")
 
 
 def test_namespaces_hoist_imports_and_normalize():
@@ -129,17 +130,13 @@ def test_namespaces_hoist_imports_and_normalize():
     assert body.index("end ProofMesh.Node_bb") < body.index("theorem " + MODULE)
     assert not merge_task(task, [dict(nodes[0], parent_node_id="root")]).ok
 
-
-def test_frozen_signature_and_strict_guard():
-    verifier = Verifier("mock")
-    sig = "theorem goal : True"
-    assert verifier.verify(sig + " := by trivial", sig).ok
-    for source in ("theorem goal : False := by trivial",
-                   f"/- /- nested -/\n{sig} :=\n-/\ntheorem goal : False := by trivial",
-                   f"-- {sig} :=\ntheorem goal : False := by trivial"):
-        assert not verifier.verify(source, sig).ok
-    assert not verifier.verify(sig + " := by sorry", sig).guard_ok
-    assert verifier.verify(sig + " := by sorry", sig, allow_sorry=True).ok
+    root = dict(node_id="root", statement="True", parent_node_id=None, imports=[], status="DECOMPOSED")
+    a = dict(root, node_id="a", parent_node_id="root", depends_on=["b"])
+    b = dict(a, node_id="b", depends_on=["a"])
+    result = merge_task(task, [root, a, b])
+    assert not result.ok and "cycle" in result.errors[0]
+    with pytest.raises(ValueError, match="hypothesis name"):
+        obligation("goal", "True", [], "by trivial", [a], deps=[a])
 
 
 def test_real_backend_and_l2_command(monkeypatch, tmp_path):

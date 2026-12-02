@@ -57,6 +57,11 @@ def test_doctor_explicit_paths_and_optional_tools(tmp_path, monkeypatch, capsys)
 
 def test_init_tokens_private_atomic_rotation(tmp_path, capsys):
     path = tmp_path / "members.json"
+    for planner, provers in [
+        ("", "a"), ("a:b", "p"), ("a", "a"), ("a", "p,p"), ("a", "p, "), ("a", ""), ("a", "b:c"),
+    ]:
+        assert cli.main(["init-tokens", "--planner", planner, "--provers", provers, "--out", str(path)]) == 1, (planner, provers)
+        assert not path.exists()
     args = ["init-tokens", "--planner", "p", "--provers", "a,b", "--out", str(path)]
     assert cli.main(args) == 0
     tokens = json.loads(path.read_text())
@@ -79,14 +84,6 @@ def test_init_tokens_private_atomic_rotation(tmp_path, capsys):
     if sys.platform != "win32":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert list(tmp_path.iterdir()) == [path]
-
-
-@pytest.mark.parametrize(("planner", "provers"), [("", "a"), ("a:b", "p"), ("a", "a"), ("a", "p,p"),
-                                                   ("a", "p, "), ("a", ""), ("a", "b:c")])
-def test_invalid_rosters(tmp_path, planner, provers):
-    path = tmp_path / "tokens"
-    assert cli.main(["init-tokens", "--planner", planner, "--provers", provers, "--out", str(path)]) == 1
-    assert not path.exists()
 
 
 def test_simultaneous_init_cannot_overwrite(tmp_path):
@@ -121,7 +118,7 @@ def live(svc):
     roster = {role: "pm_" + secrets.token_urlsafe(32) for role in ("planner", "prover")}
     tokens = {k: dict(role=role, member_id=role + "-one") for role, k in roster.items()}
     with ProofMeshHTTPServer(("127.0.0.1", 0), svc, tokens=tokens) as server:
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
         try:
             yield f"http://127.0.0.1:{server.server_port}", roster
@@ -226,12 +223,18 @@ def test_dashboard_dom_integrity():
     assert len(parser.ids) == len(set(parser.ids))
     assert {"identity", "tasks", "counts", "progress", "nodes", "prelude", "runs", "cache",
             "copy-proof", "copy-credits", "download"} <= set(parser.ids)
-    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+    assert {"redeem-code", "redeem-member", "redeem-submit", "redeem-token", "redeem-result",
+            "admin-invites-panel", "invite-role", "invite-member", "admin-command"} <= set(parser.ids)
+    for sink in ("localStorage", "sessionStorage", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
         assert sink not in PAGE
     for required in ("role === 'planner'", "n.status === 'LEASED'", "'/guidance'", "'/release'",
                      "'/verifications'", "navigator.clipboard.writeText", "URL.createObjectURL",
                      "document.createElement", "textContent", "tick", "n.depends_on"):
         assert required in PAGE
+
+    prompt = PAGE.split("const lines = [", 1)[1].split("el('agent-prompt').textContent", 1)[0]
+    assert all(cmd not in prompt for cmd in ("codex mcp add", "claude mcp add-json", "pip install"))
+    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.10.0" in PAGE
 
 
 def test_smoke_test_real_http_and_failure(tmp_path, monkeypatch, capsys):

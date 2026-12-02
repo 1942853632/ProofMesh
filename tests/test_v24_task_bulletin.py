@@ -12,7 +12,7 @@ import pytest
 from test_v28_p0_security_2_4 import peer_value
 
 from proofmesh import cli
-from proofmesh.db import NOTE_KINDS, SCHEMA, ProofMeshDB
+from proofmesh.db import NOTE_KINDS, SCHEMA, ProofMeshDB, touch_presence
 from proofmesh.service import PEER_POLICY, ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier
 from test_mcp_and_merger import rpc
@@ -197,12 +197,14 @@ def test_cli_local_and_http(service, tmp_path, capsys, monkeypatch):
         assert "credential" in error and static not in error
 
 
-def test_v23_migration_preserves_tasks_and_notes(tmp_path):
+def test_migration_preserves_task_notes_and_presence(tmp_path):
     path = tmp_path / "existing.db"
     before, _, rest = SCHEMA.partition("CREATE TABLE IF NOT EXISTS task_notes")
     legacy = before + "CREATE TABLE IF NOT EXISTS nodes" + rest.split("CREATE TABLE IF NOT EXISTS nodes", 1)[1]
     with closing(sqlite3.connect(path)) as conn:
         conn.executescript(legacy)
+        conn.execute("DROP TABLE member_presence")
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='member_presence'").fetchone()
         conn.execute("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES(?,?,?,?,?)",
                      ("old", "Conjectures.Demo.EvenSumBound", "True", "[]", "mock"))
         conn.commit()
@@ -211,6 +213,12 @@ def test_v23_migration_preserves_tasks_and_notes(tmp_path):
         svc = ProofMeshService(db)
         assert svc.get_task_overview("old")["recent_notes"] == []
         note = svc.post_note("old", "preserved")["note"]
+        with db.transaction() as conn:
+            touch_presence(conn, "member", role="prover", harness="codex", model_id="m", now=1)
     with closing(ProofMeshDB(path)) as db:
         assert "task_notes_task" in {r["name"] for r in db.conn.execute("PRAGMA index_list(task_notes)")}
         assert ProofMeshService(db).list_notes("old")["notes"] == [note]
+        with db.transaction() as conn:
+            touch_presence(conn, "member", role="prover", model_id="unknown", action="renew_lease", now=2)
+            [row] = conn.execute("SELECT * FROM member_presence WHERE member_key='member'").fetchall()
+            assert (row["last_seen_at"], row["harness"], row["model_id"], row["last_action"]) == (2, "codex", "m", "renew_lease")
