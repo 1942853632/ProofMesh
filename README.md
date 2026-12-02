@@ -16,7 +16,7 @@ ProofMesh 让不同时在线的 Codex CLI、Claude Code 和 Cursor 成员接力�
 
 </details>
 
-仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、按角色提供的 MCP 工具（Prover 11 个，Planner 和 Admin 各 22 个），以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
+仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、按角色提供的 MCP 工具（Prover 12 个，Planner 和 Admin 各 24 个），以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
 
 一台机器即可兼任房主、Planner 和 Prover。Planner 使用同一 MCP 端点自主证明、拆分 1–8 个子引理、写指导意见、回收租约，以及取回合并证明和鸣谢。可把单人模式或相应团队角色的提示词直接交给 Codex。[五分钟角色指南](docs/ROLE_GUIDES.md)
 
@@ -127,6 +127,12 @@ proofmesh serve --db team.sqlite3 --tokens-file team-tokens.json --verifier-back
 ```
 
 具名 Planner 建题后成为 `owner_planner`，可用 `update_task_policy` 添加 `co_planners`、调整 `priority` 或暂停自动派发。Admin 可管理全黑板。Prover 调用 `claim_next_node` 即可从多位 Planner 的任务中认领下一节点，指定节点时仍可用 `claim_node`。控制台、`GET /api/dispatch/queue` 和 `proofmesh dispatch-queue --url "$BASE"` 展示同一排名，Planner 和 Admin 也可调用 MCP 的 `get_dispatch_queue`。
+
+### 按模型能力派发
+
+ProofMesh 2.5 的 Host 以 MathArena（ETH Zurich）、FrontierMath（Epoch AI）和 Goldbach.tech Lean 4 为分级参考。随版本发布的 S/A/B/C 目录分别代表前沿攻坚、强证明、常规证明和机械工作，未收录且无法匹配的模型归 U。运行 `proofmesh tiers` 查看完整目录，或用 `proofmesh tiers gpt-6.2-astra deepseek-flash --json` 分类。查询运行中的 Host 可加 `--url "$BASE"`。
+
+Planner 可在 `child_specs` 中用 `{"difficulty":"hard","min_tier":"A"}` 标记瓶颈，或在工作台点击「调整分级」。常规展开可设为 `chore`。Prover 认领时传实际的 `model_id`。Host 优先派发难度匹配的节点，最低档位允许时也会跨档派发。
 
 用 `proofmesh status --db team.sqlite3` 查看任务 ID。任务合并后可用 `proofmesh export-merged "$TASK_ID" --db team.sqlite3 --check-axioms --out Proof.lean` 导出经 Lean 公理检查的源码。远程操作可把 `--db team.sqlite3` 换成 `--url "$BASE"`，并通过环境变量 `PROOFMESH_TOKEN` 提供令牌。控制台显示最近验证耗时和峰值内存，Planner 可直接设置指导或释放租约。
 

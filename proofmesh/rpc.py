@@ -7,9 +7,11 @@ import sqlite3
 from . import __version__
 from .attribution import canonical_member
 from .db import FAILURE_CLASSES, NOTE_KINDS, touch_presence
+from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
 from .service import ProofMeshService, authenticated_as
 
 PROVER_TOOLS = {
+    "get_model_tiers": "Read the Host math-capability catalog and optionally classify a model_id.",
     "post_note": "Share a task-wide mathematical hint, blocker or question. Planners and admins can broadcast guidance.",
     "list_notes": "Read chronological task notes, optionally filtered by kind, node and exclusive note ID cursor.",
     "list_open_nodes": "List claimable nodes in a task.",
@@ -23,6 +25,7 @@ PROVER_TOOLS = {
     "renew_lease": "Renew your rolling inactivity lease without spending a draft verification attempt.",
 }
 PLANNER_TOOLS = {
+    "set_node_routing": "Set difficulty, minimum and preferred model tier. Omitted fields are preserved.",
     "get_cluster_verifiers": "Inspect verifier workers, capacity and verification jobs.",
     "get_dispatch_queue": "Inspect the host dispatch ranking for a model family and tags.",
     "update_task_policy": "Update task ownership, collaboration and dispatch settings.",
@@ -37,9 +40,14 @@ PLANNER_TOOLS = {
 }
 DESCRIPTIONS = {**PROVER_TOOLS, **PLANNER_TOOLS}
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
+ROUTING_SCHEMA = {
+    "difficulty": {"type": "string", "enum": list(NODE_DIFFICULTIES)},
+    "min_tier": {"type": ["string", "null"], "enum": [*MODEL_TIERS, None]},
+    "preferred_tier": {"type": ["string", "null"], "enum": [*MODEL_TIERS, None]},
+}
 CHILD_SCHEMA = {
     "type": "object", "required": ["node_id", "statement"], "additionalProperties": False,
-    "properties": {"node_id": {"type": "string"}, "statement": {"type": "string"},
+    "properties": {**ROUTING_SCHEMA, "node_id": {"type": "string"}, "statement": {"type": "string"},
                    "imports": {"type": "array", "items": {"type": "string"}},
                    "depends_on": {"type": "array", "items": {"type": "string"}}},
 }
@@ -61,6 +69,10 @@ def tool_definition(name):
             schema["description"] = "Task-wide Lean declarations in the ProofMesh.Shared namespace."
         elif key == "helpers":
             schema["description"] = "Node-local Lean declarations available to the proof term."
+        elif key in ROUTING_SCHEMA:
+            schema = dict(ROUTING_SCHEMA[key])
+            if key in ("min_tier", "preferred_tier"):
+                schema["enum"] = [*MODEL_TIERS, "", None]
         elif key == "owner_planner":
             schema = {"type": ["string", "null"]}
         elif key == "kind":
@@ -87,7 +99,7 @@ def tool_definition(name):
             schema["enum"] = list(FAILURE_CLASSES)
         if param.default is inspect.Parameter.empty:
             required.append(key)
-        elif param.default is not None and key != "owner_planner":
+        elif param.default is not None and key not in ("owner_planner", "min_tier", "preferred_tier"):
             schema["default"] = param.default
         fields[key] = schema
     return dict(name=name, description=DESCRIPTIONS[name], inputSchema=dict(

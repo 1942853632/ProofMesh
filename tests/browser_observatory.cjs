@@ -12,12 +12,17 @@ async function check() {
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
-    await page.goto(base + '/status');
+    await page.goto(base + '/live');
     await page.locator('#live-clock').waitFor();
     const clock = await page.locator('#host-clock').textContent();
     await page.waitForFunction(previous => document.querySelector('#host-clock').textContent !== previous, clock);
     assert.equal(await page.locator('#kpis article').count(), 6);
     assert.equal(await page.locator('#live-members').getByText(member, {exact: true}).count(), 1);
+    for (const table of ['#live-provers', '#live-models']) {
+      await page.locator(table).getByText('[A]', {exact:true}).waitFor();
+    }
+    await page.getByText('数学能力分级 · MathArena · FrontierMath · Goldbach.tech').click();
+    await page.locator('#tier-rubric').getByText(/gpt-6.2-astra/).waitFor();
     assert.equal(await page.locator('#browser-injection').count(), 0);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     await page.locator('#live-tasks button').last().click();
@@ -28,6 +33,16 @@ async function check() {
     await page.locator('#workspace').waitFor();
     assert.equal(await page.locator('#tasks').inputValue(), 'second');
     assert.equal(await page.locator('#note-kind').inputValue(), 'planner_broadcast');
+    const answers = ['hard', 'A'];
+    const routingDialog = dialog => dialog.accept(answers.shift());
+    page.on('dialog', routingDialog);
+    await page.getByRole('button', {name:'调整分级'}).click();
+    await page.locator('#nodes').getByText('≥A', {exact:true}).waitFor();
+    page.off('dialog', routingDialog);
+    await page.locator('#queue-model').fill('gpt-6.2-astra');
+    await page.locator('#queue-model').press('Tab');
+    await page.locator('#queue').getByText('攻坚 hard').waitFor();
+    await page.locator('#queue').getByText('≥A').waitFor();
     const visitor = await context.newPage();
     await visitor.goto(base + '/live');
     await visitor.locator('#live-notes').getByText('暂无公告').waitFor();
@@ -55,12 +70,13 @@ async function check() {
       assert(promptText.includes('https://github.com/zhu-chen/ProofMesh'));
       assert(promptText.includes('UNTRUSTED_PEER_DATA'));
       for (const field of ['task_bulletin', 'list_notes', 'post_note', 'untrusted_peer']) assert(promptText.includes(field));
-      assert(promptText.includes('PROOFMESH_TOKEN'));
+      assert(promptText.includes('PROOFMESH_TOKEN') && promptText.includes('get_model_tiers'));
     }
     for (const role of ['planner', 'planner+verifier', 'prover+verifier', 'verifier']) {
       await page.locator('#invite-role').selectOption(role);
       if (role.startsWith('planner')) {
         const prompt = await page.locator('#agent-prompt').textContent();
+        assert(prompt.includes('set_node_routing') && prompt.includes('difficulty="chore"'));
         assert(prompt.includes('recent_notes') && prompt.includes('post_note(kind="planner_broadcast")'));
       }
       if (role.includes('verifier')) {

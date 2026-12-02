@@ -16,8 +16,9 @@ from urllib.parse import parse_qs, urlsplit
 from .dashboard import PAGE
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
-from .invites import SECRET_PATTERN, credential_pattern, member_roles, static_token_map
+from .invites import credential_pattern, member_roles, static_token_map
 from .local_config import add_local_options, load_verifier_config, resolve_local_paths
+from .model_tiers import load_tier_overrides
 from .rpc import dispatch, error
 from .service import ProofMeshService, authenticated_as, member_identifier
 from .verifier import Verifier
@@ -25,8 +26,12 @@ from .verifier_pool import LeaseConflict, RemoteVerifier
 
 
 class Handler(BaseHTTPRequestHandler):
+    def log_request(self, code="-", size="-"):
+        logging.getLogger(__name__).debug("HTTP response %s (%s bytes)", code, size)
+
     def log_message(self, fmt, *args):
-        logging.getLogger(__name__).debug("%s", SECRET_PATTERN.sub("[redacted]", fmt % args))
+        # Request targets can contain credentials in paths or query parameters.
+        logging.getLogger(__name__).debug("HTTP request handled")
 
     def reply(self, status, value=None, *, html=False):
         data = b"" if value is None else (value.encode() if html else json.dumps(value, ensure_ascii=False).encode())
@@ -73,7 +78,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(403, {"error": "admin role required"})
             return False
         if self.roles == {"verifier"} and not (
-                (self.command == "GET" and path in ("/api/health", "/api/verifiers", "/api/cluster/live")) or path.startswith("/api/verifiers/")):
+                (self.command == "GET" and path in ("/api/health", "/api/verifiers", "/api/cluster/live", "/api/models/tiers")) or path.startswith("/api/verifiers/")):
             self.reply(403, {"error": "verifier role restricted to worker endpoints"})
             return False
         return True
@@ -87,7 +92,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path in ("/live", "/status") or (path == "/" and not self.headers.get("Authorization")):
             return self.reply(200, PAGE, html=True)
-        if not self.allowed(public_live=path == "/api/cluster/live"):
+        if not self.allowed(public_live=path in ("/api/cluster/live", "/api/models/tiers")):
             return
         service = self.server.service
         if path == "/":
@@ -116,11 +121,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(405)
         parts = path.strip("/").split("/")
         try:
+            if path == "/api/models/tiers":
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                model_id = query.get("model_id", [None])[0]
+                if model_id is not None and self.server.credential_pattern.search(model_id):
+                    raise ValueError("invalid model_id")
+                return self.reply(200, self.server.redact_public_metadata(service.get_model_tiers(model_id)))
             if path == "/api/dispatch/queue":
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                 return self.reply(200, service.get_dispatch_queue(
                     model_family=query.get("model_family", ["unknown"])[0], required_tags=query.get("required_tags"),
-                    limit=int(query.get("limit", ["50"])[0])))
+                    limit=int(query.get("limit", ["50"])[0]), model_id=query.get("model_id", ["unknown"])[0]))
             if parts[:2] == ["api", "tasks"]:
                 if len(parts) == 4 and parts[3] == "notes":
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
@@ -151,7 +162,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(429, {"error": "too many invite attempts; try again later"})
         revoke = re.fullmatch(r"/api/admin/(invites|tokens)/([^/]+)/revoke", path)
         create_invite = path == "/api/admin/invites"
-        node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release)", path)
+        node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release|routing)", path)
         policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
         notes_route = re.fullmatch(r"/api/tasks/([^/]+)/notes", path)
         job_route = re.fullmatch(r"/api/verifiers/jobs/([^/]+)/(heartbeat|complete)", path)
@@ -224,7 +235,7 @@ class Handler(BaseHTTPRequestHandler):
                         if service._node(conn, node_id)["task_id"] != task_id:
                             raise KeyError(node_id)
                     tool = {"replan": service.replan_node, "guidance": service.set_node_guidance,
-                            "release": service.force_release_node}[action]
+                            "release": service.force_release_node, "routing": service.set_node_routing}[action]
                     return self.reply(200, tool(node_id, **data))
                 task = service.create_task(**data)
                 self.reply(201, task)
@@ -339,6 +350,7 @@ def main(argv=None):
     parser.add_argument("--max-concurrent-checks", type=int, help="maximum concurrent compiler processes")
     parser.add_argument("--token", default=os.environ.get("PROOFMESH_TOKEN"))
     parser.add_argument("--tokens-file", default=os.getenv("PROOFMESH_TOKENS_FILE"))
+    parser.add_argument("--model-tiers-file", default=os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
     parser.add_argument("--public-dashboard", action="store_true", default=os.getenv("PROOFMESH_PUBLIC_DASHBOARD") == "1",
                         help="allow anonymous access to the sanitized live snapshot")
     parser.add_argument("--seed-demo", action="store_true")
@@ -346,7 +358,8 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO)
     try:
         tokens = static_token_map(args.tokens_file)
-    except ValueError as exc:
+        overrides = load_tier_overrides(args.model_tiers_file)
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
     db = ProofMeshDB(args.db, args.lease_ttl)
     try:
@@ -366,7 +379,7 @@ def main(argv=None):
                                 project_dir=paths["lean_project"], lean_bin=paths["lean_bin"],
                                 l2_image=args.l2_image or config.get("l2_image"), toolkit_dir=paths["toolkit_dir"],
                                 goldbach_repo=paths["goldbach_repo"], **timeouts)
-        service = ProofMeshService(db, verifier)
+        service = ProofMeshService(db, verifier, tier_overrides=overrides)
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard) as server:
             logging.info("ProofMesh listening on %s:%d (%s %s)", args.host, server.server_port,
                          verifier.mode, verifier.backend)

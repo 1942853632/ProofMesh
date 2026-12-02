@@ -19,6 +19,8 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
 from . import import_gap, server, worker
+from .attribution import normalize_model_id
+from .model_tiers import classify_model, load_tier_overrides, tier_catalog_payload
 from .db import NOTE_KINDS, ProofMeshDB
 from .local_config import (REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, find_lake_in_dir,
                            is_lean_project, load_verifier_config, resolve_local_paths)
@@ -375,6 +377,31 @@ def live(args):
         print(alert["code"], alert["message"])
 
 
+def tiers(args):
+    endpoint = "/api/models/tiers"
+    models = [normalize_model_id(model) for model in args.models]
+    if args.url:
+        if models:
+            result = [request_json(args, endpoint + "?" + urlencode({"model_id": model}))["classification"]
+                      for model in models]
+        else:
+            result = request_json(args, endpoint)
+    else:
+        overrides = load_tier_overrides(args.model_tiers_file or os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
+        result = [classify_model(model, overrides) for model in models] if models else tier_catalog_payload(overrides)
+    if args.json:
+        print_json(result)
+    elif models:
+        for item in result:
+            print(f"[{item['tier']}] {item['canonical_model']} ({item['label']}, {item['matched_by']})")
+    else:
+        print(" · ".join(result["sources"]))
+        for tier, group in result["tiers"].items():
+            print(f"[{tier}] {group['label']} — {group['description']}")
+            if group["models"]:
+                print("    " + ", ".join(group["models"]))
+
+
 def dispatch_queue(args):
     data = read_payload(args, "dispatch-queue")
     if args.json:
@@ -432,6 +459,14 @@ def main(argv=None):
     commands.add_parser("verifier-worker", help="run an outbound verifier worker")
     commands.add_parser("serve", help="start the HTTP and MCP server")
     commands.add_parser("import-gap", help="import a Goldbach lease")
+    p = commands.add_parser("tiers", help="inspect the math capability rubric or classify models")
+    p.add_argument("models", nargs="*")
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--url")
+    source.add_argument("--model-tiers-file", type=Path)
+    p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=tiers)
     p = commands.add_parser("doctor", help="inspect the verifier environment")
     add_local_options(p)
     p.add_argument("--write-config", type=Path)

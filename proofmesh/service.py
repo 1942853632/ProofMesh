@@ -18,6 +18,8 @@ from .db import FAILURE_CLASSES, NOTE_KINDS, ProofMeshDB, sqlite_count, start_se
 from .guard import MAX_PROOF_BYTES, check_lean_source, normalize_sublemma_hygiene, visible_source
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, static_token_map, string
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
+from .model_tiers import (LABELS, MODEL_TIERS, NODE_DIFFICULTIES, SOURCES, TIER_RANKS, canonical_model_name, classify_model,
+                          load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
 from .verifier_pool import pool_snapshot, pool_status, verification_requester
 from .verifier import Verifier
 
@@ -210,6 +212,15 @@ def modules(values, target, allowed_imports=None):
     return values
 
 
+def routing_fields(difficulty, min_tier, preferred_tier):
+    if difficulty not in NODE_DIFFICULTIES:
+        raise ValueError("invalid difficulty")
+    for key, tier in (("min_tier", min_tier), ("preferred_tier", preferred_tier)):
+        if tier is not None and tier not in MODEL_TIERS:
+            raise ValueError(f"invalid {key}")
+    return dict(difficulty=difficulty, min_tier=min_tier, preferred_tier=preferred_tier)
+
+
 def child_nodes(specs, imports, target, allowed_imports=None, *, min_children=1, max_children=8):
     if not isinstance(specs, list) or not min_children <= len(specs) <= max_children:
         raise ValueError(f"a refinement requires {min_children} to {max_children} child specs")
@@ -221,6 +232,7 @@ def child_nodes(specs, imports, target, allowed_imports=None, *, min_children=1,
         if not isinstance(dep_ids, list):
             raise ValueError("depends_on must be a list of node identifiers")
         children.append(dict(
+            **routing_fields(spec.get("difficulty", "normal"), spec.get("min_tier"), spec.get("preferred_tier")),
             depends_on=list(dict.fromkeys(identifier(dep) for dep in dep_ids)),
             node_id=identifier(spec.get("node_id")),
             statement=proposition(spec.get("statement"), allowed_imports),
@@ -283,9 +295,10 @@ def add_children(conn, task_id, parent, children):
     if children and prepare_children(active_graph(conn, task_id), parent, children) != children:
         raise ValueError("dependency imports changed during verification")
     for child in children:
-        conn.execute("INSERT INTO nodes(node_id,task_id,parent_node_id,statement,imports,depends_on) VALUES(?,?,?,?,?,?)",
+        conn.execute("""INSERT INTO nodes(node_id,task_id,parent_node_id,statement,imports,depends_on,
+                     difficulty,min_tier,preferred_tier) VALUES(?,?,?,?,?,?,?,?,?)""",
                      (child["node_id"], task_id, parent, child["statement"], json.dumps(child["imports"]),
-                      json.dumps(child["depends_on"])))
+                      json.dumps(child["depends_on"]), child["difficulty"], child["min_tier"], child["preferred_tier"]))
 
 
 def record(conn, node_id, epoch, result, tier="L1"):
@@ -466,7 +479,12 @@ def member_markdown(members):
 
 
 class ProofMeshService(InviteService):
-    def __init__(self, db: ProofMeshDB, verifier=None):
+    def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None):
+        self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE")) if tier_overrides is None
+                               else validate_tier_overrides(tier_overrides))
+        catalog = tier_catalog_payload(self.tier_overrides)
+        self.model_tiers_summary = dict(sources=list(SOURCES), labels=dict(LABELS),
+                                        examples={key: tier["models"][:3] for key, tier in catalog["tiers"].items()})
         self.db = db
         self.verifier = verifier or Verifier()
         self.host_credential_pattern = None
@@ -685,6 +703,28 @@ class ProofMeshService(InviteService):
             self.run_preflight(node["task_id"])
         return self.get_task_overview(node["task_id"])
 
+    def get_model_tiers(self, model_id=None):
+        catalog = tier_catalog_payload(self.tier_overrides)
+        if model_id is not None:
+            catalog["classification"] = classify_model(normalize_model_id(model_id), self.tier_overrides)
+        return catalog
+
+    def set_node_routing(self, node_id, difficulty=None, min_tier=_UNSET, preferred_tier=_UNSET):
+        with self.db.transaction() as conn:
+            node = required(conn, "SELECT task_id,difficulty,min_tier,preferred_tier FROM nodes WHERE node_id=?", node_id)
+            assert_can_manage_task(conn, node["task_id"])
+            if min_tier is _UNSET:
+                min_tier = node["min_tier"]
+            if preferred_tier is _UNSET:
+                preferred_tier = node["preferred_tier"]
+            fields = routing_fields(node["difficulty"] if difficulty is None else difficulty,
+                                    None if min_tier == "" else min_tier,
+                                    None if preferred_tier == "" else preferred_tier)
+            result = dict(node_id=node_id, **fields)
+            conn.execute("""UPDATE nodes SET difficulty=:difficulty,min_tier=:min_tier,preferred_tier=:preferred_tier
+                            WHERE node_id=:node_id""", result)
+        return result
+
     def set_node_guidance(self, node_id, guidance):
         guidance = string(guidance, "guidance", 4096, empty=True)
         guidance = clean_peer_text(guidance)
@@ -793,6 +833,10 @@ class ProofMeshService(InviteService):
                                                       last_seen_at=lease["last_seen_at"], last_action=lease["last_action"],
                                                       leased_nodes=0))
             prover["leased_nodes"] += 1
+        for member in provers.values():
+            member["model_tier"] = classify_model(member["model_id"] or "unknown", self.tier_overrides)["tier"]
+        for model in report["models"]:
+            model["model_tier"] = classify_model(model["model_id"], self.tier_overrides)["tier"]
         online_members = {p["member"] for p in planners} | provers.keys()
         workers = []
         for w in pool["workers"]:
@@ -829,7 +873,8 @@ class ProofMeshService(InviteService):
         expiring = [r["node_id"] for r in leases if r["lease_expires_at"] <= now + 180]
         if expiring:
             alerts.append(dict(severity="info", code="EXPIRING_LEASES", message="请及时续租或交接：" + "、".join(expiring)))
-        return dict(runtime=dict(server_time=now, host_started_at=started, uptime_seconds=max(0, int(now - started)),
+        return dict(model_tiers_summary=self.model_tiers_summary,
+                    runtime=dict(server_time=now, host_started_at=started, uptime_seconds=max(0, int(now - started)),
                                  total_active_minutes=round(active / 60, 2), total_compile_seconds=duration / 1000,
                                  verify_runs_total=runs, verify_runs_passed=passed,
                                  verify_pass_rate_pct=round(100 * passed / runs, 1) if runs else 0.0),
@@ -854,7 +899,7 @@ class ProofMeshService(InviteService):
                                             owner_planner,co_planners,priority,tags,dispatch_enabled
                                      FROM tasks WHERE task_id=?""", task_id)
             nodes = [dict(r) for r in conn.execute("""SELECT node_id,parent_node_id,status,statement,version,depends_on,
-                     claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version,planner_guidance
+                     difficulty,min_tier,preferred_tier,claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version,planner_guidance
                      FROM nodes WHERE task_id=? ORDER BY rowid""",
                                                    (task_id,))]
             for n in nodes:
@@ -962,7 +1007,7 @@ class ProofMeshService(InviteService):
         harness = normalize_harness(harness)
         harness_version = normalize_harness_version(harness_version)
         model_id = normalize_model_id(model_id)
-        model_family = infer_model_family(model_id, string(model_family, "model_family"))
+        model_family = infer_model_family(canonical_model_name(model_id), string(model_family, "model_family"))
         bounded_integer(available_minutes, "available_minutes", 10080)
         if max_verify_attempts is None and "PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS" in os.environ:
             max_verify_attempts = int(os.environ["PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS"])
@@ -977,6 +1022,11 @@ class ProofMeshService(InviteService):
         node = self._node(conn, node_id)
         if node["status"] != "OPEN":
             raise ValueError("node is not open")
+        caller_tier = classify_model(model_id, self.tier_overrides)["tier"]
+        minimum = node["min_tier"]
+        if minimum and TIER_RANKS[caller_tier] < TIER_RANKS[minimum]:
+            if not {"planner", "admin"}.intersection(_identity.get()[2]):
+                raise PermissionError(f"node requires model tier >= {minimum} (got {caller_tier} for {model_id})")
         if node["backend"] != self.verifier.backend:
             raise ValueError("server verifier backend differs from task backend")
         now = time.time()
@@ -1008,7 +1058,10 @@ class ProofMeshService(InviteService):
                     negative_cache=cache_entries(conn, node_id, node["version"]),
                     draft_checkpoint=checkpoint)
 
-    def _dispatch_candidates(self, conn, family, required_tags, limit, preferred=None, included=None, excluded=()):
+    def _dispatch_candidates(self, conn, family, required_tags, limit, preferred=None, included=None, excluded=(),
+                             model_id="unknown"):
+        caller = classify_model(model_id, self.tier_overrides)
+        blocked = 0
         tasks = []
         ranked = []
         for row in conn.execute("""SELECT task_id,module_name,owner_planner,priority,tags FROM tasks
@@ -1021,7 +1074,7 @@ class ProofMeshService(InviteService):
             if not required_tags.issubset(task["tags"]):
                 continue
             nodes = conn.execute("""SELECT rowid,node_id,status,depends_on,first_false_family,first_false_version,
-                                  version,draft_checkpoint IS NOT NULL AS has_checkpoint FROM nodes
+                                  difficulty,min_tier,preferred_tier,version,draft_checkpoint IS NOT NULL AS has_checkpoint FROM nodes
                                   WHERE task_id=? AND status!='PRUNED'""", (task_id,)).fetchall()
             leased = sum(n["status"] == "LEASED" for n in nodes)
             load = leased / task["priority"]
@@ -1037,6 +1090,11 @@ class ProofMeshService(InviteService):
             for node in nodes:
                 if node["status"] != "OPEN":
                     continue
+                minimum = node["min_tier"]
+                if minimum and caller["rank"] < TIER_RANKS[minimum]:
+                    blocked += 1
+                    continue
+                fit = tier_distance(caller["tier"], node["difficulty"], node["preferred_tier"])
                 key = node["node_id"]
                 families = failed[key]
                 if node["first_false_version"] == node["version"] and node["first_false_family"]:
@@ -1047,12 +1105,14 @@ class ProofMeshService(InviteService):
                 ready = verified.issuperset(dependencies[key])
                 checkpoint = bool(node["has_checkpoint"])
                 match = preferred == task_id
-                order = (-match, -ready, -diversity, load, -unblocks[key], -checkpoint, -task["priority"], node["rowid"])
-                ranked.append((order, dict(task, node_id=key, deps_ready=ready, diversity_rank=diversity,
+                order = (-match, -ready, fit, -diversity, load, -unblocks[key], -checkpoint, -task["priority"], node["rowid"])
+                ranked.append((order, dict(task, node_id=key, difficulty=node["difficulty"], min_tier=minimum,
+                                           preferred_tier=node["preferred_tier"], tier_distance=fit, caller_tier=caller["tier"],
+                                           deps_ready=ready, diversity_rank=diversity,
                                            fair_share_load=load, unblock_count=unblocks[key], has_checkpoint=checkpoint,
                                            preferred_match=match, active_leased_in_task=leased)))
         top = heapq.nsmallest(limit, ranked, key=lambda item: item[0])
-        return tasks, [item for _, item in top]
+        return tasks, [item for _, item in top], caller["tier"], blocked
 
     def claim_next_node(self, agent_id, model_family="unknown", harness="unknown", model_id="unknown",
                         harness_version="unknown", available_minutes=None, max_verify_attempts=None,
@@ -1068,26 +1128,36 @@ class ProofMeshService(InviteService):
         self.db.reclaim_expired_leases()
         with self.db.transaction() as conn:
             touch_prover(conn, agent_id, "claim_next_node", options["harness"], options["model_id"])
-            _, queue = self._dispatch_candidates(conn, family, tags, 1, preferred_task_id, included, excluded)
+            _, queue, caller_tier, blocked = self._dispatch_candidates(
+                conn, family, tags, 1, preferred_task_id, included, excluded, options["model_id"])
             if not queue:
+                if blocked:
+                    return dict(dispatched=False, node_id=None, reason="no eligible open nodes for model tier",
+                                caller_tier=caller_tier, blocked_by_min_tier=blocked)
                 return {"dispatched": False, "node_id": None, "reason": "no claimable open nodes"}
             winner = queue[0]
             claim = self._lease_node(conn, winner["node_id"], **options)
             reason = {key: winner[key] for key in ("deps_ready", "diversity_rank", "fair_share_load",
-                                                   "unblock_count", "has_checkpoint", "preferred_match")}
+                                                   "unblock_count", "has_checkpoint", "preferred_match",
+                                                   "caller_tier", "difficulty", "min_tier", "preferred_tier", "tier_distance")}
             return dict(claim, dispatched=True, task_id=winner["task_id"], module_name=winner["module_name"],
                         owner_planner=winner["owner_planner"], task_priority=winner["priority"],
-                        task_tags=winner["tags"], dispatch_reason=reason)
+                        task_tags=winner["tags"], dispatch_reason=reason, model_tier=caller_tier,
+                        node_difficulty=winner["difficulty"], node_min_tier=winner["min_tier"],
+                        tier_distance=winner["tier_distance"])
 
-    def get_dispatch_queue(self, model_family="unknown", required_tags=None, limit=50):
+    def get_dispatch_queue(self, model_family="unknown", required_tags=None, limit=50, model_id="unknown"):
+        model_id = normalize_model_id(model_id)
         family = string(model_family, "model_family").strip().casefold()
         tags = set(unique_list(required_tags, "required_tags", normalized_tag, 16))
         if type(limit) is not int or limit < 1:
             raise ValueError("limit must be a positive integer")
+        family = infer_model_family(canonical_model_name(model_id), family)
         self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
-            tasks, queue = self._dispatch_candidates(conn, family, tags, limit)
-            return dict(backend=self.verifier.backend, active_tasks=tasks, queue=queue)
+            tasks, queue, caller_tier, blocked = self._dispatch_candidates(conn, family, tags, limit, model_id=model_id)
+            return dict(backend=self.verifier.backend, active_tasks=tasks, queue=queue,
+                        caller_tier=caller_tier, blocked_by_min_tier=blocked)
 
     def renew_lease(self, node_id, agent_id):
         with self.db.transaction() as conn:
@@ -1159,6 +1229,11 @@ class ProofMeshService(InviteService):
             touch_prover(conn, agent_id, action, node["harness"], node["model_id"])
             children = [] if specs is None else child_nodes(
                 specs, node["imports"], node["module_name"], node["allowed_imports"], min_children=2, max_children=4)
+            sets_min_tier = any(child["min_tier"] is not None for child in children)
+            if sets_min_tier:
+                if not {"planner", "admin"}.intersection(_identity.get()[2]):
+                    raise PermissionError("setting min_tier requires a task planner")
+                assert_can_manage_task(conn, node["task_id"])
             if children:
                 children = prepare_children(active_graph(conn, node["task_id"]), node_id, children)
             maximum = node["max_verify_attempts"]
@@ -1188,6 +1263,8 @@ class ProofMeshService(InviteService):
                 if draft:
                     budget = session_budget(current, now)
             else:
+                if sets_min_tier:
+                    assert_can_manage_task(conn, current["task_id"])
                 outcome = "DECOMPOSED" if children else "VERIFIED"
                 record_activity(conn, current, now, result=result, tokens=tokens, outcome=outcome)
                 add_children(conn, node["task_id"], node_id, children)

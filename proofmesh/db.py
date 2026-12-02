@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 
 from .attribution import canonical_member
+from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
 from .verifier import VerifyResult
 
 
@@ -59,6 +60,9 @@ CREATE TABLE IF NOT EXISTS nodes (
     statement TEXT NOT NULL, imports TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN
         ('OPEN','LEASED','DECOMPOSED','VERIFIED','NEEDS_REPLAN','PRUNED')),
+    difficulty TEXT NOT NULL DEFAULT 'normal' CHECK(difficulty IN ('hard','normal','chore')),
+    min_tier TEXT CHECK(min_tier IN ('S','A','B','C')),
+    preferred_tier TEXT CHECK(preferred_tier IN ('S','A','B','C')),
     claimed_by TEXT, model_family TEXT, harness TEXT, lease_expires_at REAL,
     lease_epoch INTEGER NOT NULL DEFAULT 0, verified_body TEXT, glue_proof TEXT,
     draft_checkpoint TEXT, contributor TEXT, first_false_family TEXT, first_false_version INTEGER,
@@ -189,6 +193,9 @@ class ProofMeshDB:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
             columns = {r["name"] for r in conn.execute("PRAGMA table_info(nodes)")}
             for name, definition in (
+                ("difficulty", "TEXT NOT NULL DEFAULT 'normal' CHECK(difficulty IN ('hard','normal','chore'))"),
+                ("min_tier", "TEXT CHECK(min_tier IN ('S','A','B','C'))"),
+                ("preferred_tier", "TEXT CHECK(preferred_tier IN ('S','A','B','C'))"),
                 ("verified_helpers", "TEXT NOT NULL DEFAULT ''"), ("glue_helpers", "TEXT NOT NULL DEFAULT ''"),
                 ("model_id", "TEXT NOT NULL DEFAULT 'unknown'"), ("harness_version", "TEXT NOT NULL DEFAULT 'unknown'"),
                 ("depends_on", "TEXT NOT NULL DEFAULT '[]'"), ("session_deadline_at", "REAL"), ("max_verify_attempts", "INTEGER"),
