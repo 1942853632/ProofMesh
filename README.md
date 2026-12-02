@@ -2,7 +2,19 @@
 
 **A logical agent cluster for collaborative Lean 4 theorem proving**
 
+> 可以把 ProofMesh 理解为一个**开源、透明、随时可摘下的「Lean 4 虚空终端（Akasha Terminal）」**：把社区里零散的 AI Agent 算力与碎片时间汇聚成共享集群，交给懂数学的 Planner 协作推进形式化证明。
+
 ProofMesh 让不同时在线的 Codex CLI、Claude Code 和 Cursor 成员接力证明同一个 Lean 4 定理。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成一个单文件。
+
+<details>
+<summary>如果你玩过《原神》，10 秒看懂 ProofMesh（开源透明版「虚空终端」）</summary>
+
+- **戴上虚空终端 ↔ 一行命令接入 MCP**：本地无需安装重型 Lean/Mathlib 环境，Codex CLI 一条命令连上就能贡献碎片化算力；**随时可摘**（支持 `available_minutes` / `token_budget` 自设上限，掉线自动保留 checkpoint 交接）。
+- **汇聚须弥算力 ↔ 分布式逻辑 Agent 集群**：把大家零散的 20–30 分钟和闲置 Token 聚成共享算力池，交给有数学背景的 **Planner** 规划方向与可控拆题——且不是“教令院一言堂”，支持复数 Planner 并行推进各自课题。
+- **拒绝“虚假的梦境” ↔ Lean 4 内核 + `#print axioms` 公理审计**：任何 `sorry`、占位符或越权公理都会被独立 Verifier 节点池当场拦下，只有严格通过编译检查的闭合引理才能合入最终证明。
+- **反大贤者黑箱 ↔ 公开透明的实时节点榜**：绝不暗箱收割算力，也不抢功——你证过的每条引理、交接的草稿、反挂机服务端活跃时长、自报 Token 与 Verifier 编译算力全部实时上榜，并写入最终鸣谢。
+
+</details>
 
 仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、按角色提供的 MCP 工具（Prover 9 个，Planner 和 Admin 各 20 个），以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
 
