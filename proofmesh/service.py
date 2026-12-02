@@ -1791,7 +1791,8 @@ class ProofMeshService(InviteService):
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
             touch_prover(conn, agent_id, 'report_failure', node["harness"], node["model_id"])
-            family = node["model_family"] if model_family == "unknown" else string(model_family, "model_family")
+            family = node["model_family"] if model_family == "unknown" else infer_model_family(
+                node["model_id"] or "unknown", string(model_family, "model_family"))
             if node["model_family"] not in ("unknown", family):
                 raise ValueError("model family differs from claim")
             family = family.strip().casefold()

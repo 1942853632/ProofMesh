@@ -699,10 +699,14 @@ def normalize_token_file(value):
     return value
 
 
+_PLACEHOLDERS = re.compile("|".join(map(re.escape, (TOKEN_FILE, TOKEN, URL))))
+
+
 def _substitute(text, url, token_env, token_file):
-    return (text.replace(TOKEN_FILE, token_file or DEFAULT_TOKEN_FILE)
-                .replace(TOKEN, token_env)
-                .replace(URL, url))
+    # One pass over the text: a substituted value is never scanned again, so a
+    # token variable named like a placeholder cannot rewrite the output.
+    values = {TOKEN_FILE: token_file or DEFAULT_TOKEN_FILE, TOKEN: token_env, URL: url}
+    return _PLACEHOLDERS.sub(lambda match: values[match.group()], text)
 
 
 def _substitute_tree(value, url, token_env, token_file):
@@ -749,7 +753,8 @@ def _yaml_stdio(text, url, token_env, token_file):
     # flat mcpServers block.
     match = re.search(rf"(?m)^([ \t]*)- {re.escape(url)}$", text)
     if match is None:
-        return text
+        raise ValueError(f"stdio YAML template has no '- {url}' argument line; "
+                         "--token-env and --token-file cannot be added")
     indent = match.group(1)
     extra = ""
     if token_env != DEFAULT_TOKEN_ENV:
@@ -782,6 +787,9 @@ def render(client, mode=None, *, url=DEFAULT_URL, token_env=DEFAULT_TOKEN_ENV,
                          f"use --mode stdio")
     if mode == "stdio" and not any((client.stdio_entry, client.stdio_yaml, client.stdio_argv)):
         raise ValueError(f"{client.id} has no documented stdio registration")
+    if mode == "remote" and token_file:
+        raise ValueError(f"{client.id} reads its token from an environment variable over remote HTTP; "
+                         f"use --mode stdio for a private token file or --token-env")
 
     if client.argv is not None and mode == "remote":
         argv = [_substitute(item, url, token_env, token_file) for item in client.argv]

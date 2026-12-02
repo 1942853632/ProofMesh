@@ -44,27 +44,46 @@ _ALIASES = {"gemini-neon": "gemini-4-neon", "big-fat-fish-v4.1-flash": "deepseek
 # have no result on any of the three boards.  Family-prefix rules must not hand
 # them a tier; only an explicit Host override may.
 _UNMEASURED_IDS = frozenset({"gpt-6-astra-pro", "deepseek-v4.1-flash-free"})
+# Every rule is anchored: a name that is neither in the catalog nor an explicitly
+# allowed variant falls back to U instead of inheriting a stronger model's tier.
 _RULES = (
     ("S", re.compile(r"^(?:gpt-6\.2-astra|gpt-6-astra|gpt-6\.1-sol|gpt-6\.2-sol|gemini-4-(?:neon|carbon)|"
-                     r"claude-(?:fable-5-2|mythos-5-2|opus-5-5))")),
+                     r"claude-(?:fable-5-2|mythos-5-2|opus-5-5))$")),
     ("A", re.compile(r"^(?:gpt-6\.1-terra|gpt-6-sol|gpt-5\.6-sol|gpt-5\.5-pro|gemini-4-(?:hydrogen|argon)|"
-                     r"claude-(?:fable-5(?:-1)?|opus-5|sonnet-5-5))")),
-    ("B", re.compile(r"^(?:gpt-5\.4(?:-pro)?$|gpt-6-luna|gpt-5\.6-terra|"
-                     r"claude-(?:opus-4-[78]|haiku-5-5)|gemini-3\.7-flash|qwen(?:4|3\.8)-max|muse-|kimi-k3\.1-pro)")),
-    ("C", re.compile(r"^(?:glm-5\.3|gemini-3\.(?:5|8)-flash|deepseek-v4\.1-flash|deepseek-v4-pro|"
-                     r"gpt-5\.2$|claude-(?:opus-4-6|sonnet-5)|grok-4-6|qwen3\.7-max|kimi-k3(?:-|$)|hy4)")),
+                     r"claude-(?:fable-5(?:-1)?|opus-5|sonnet-5-5))$")),
+    ("B", re.compile(r"^(?:gpt-5\.4(?:-pro)?|gpt-6-luna|gpt-5\.6-terra|"
+                     r"claude-(?:opus-4-[78]|haiku-5-5)|gemini-3\.7-flash|qwen(?:4|3\.8)-max|"
+                     r"muse-(?:spark-1[.-]3|wonder)|kimi-k3\.1-pro(?:-preview)?)$")),
+    ("C", re.compile(r"^(?:glm-5\.3|gemini-3\.(?:5|8)-flash|deepseek-(?:v4\.1-flash|v4-pro|flash(?:-preview)?)|"
+                     r"gpt-5\.2|claude-(?:opus-4-6|sonnet-5)|grok-4[.-]6|qwen3\.7-max|kimi-k3|hy4(?:-preview)?)$")),
 )
 
 
-def canonical_model_name(value):
+def _normalize_name(value):
     if not isinstance(value, str):
         raise ValueError("expected a model name")
     name = re.sub(r"[\s_]+", "-", value.strip().lower())
     name = re.sub(r"^(?:(?:openai|codex|anthropic|google|deepseek|moonshot|minimax)/)+", "", name)
-    name = re.sub(r"^(claude-[a-z]+-\d+)\.(\d+)", r"\1-\2", name)
+    return re.sub(r"^(claude-[a-z]+-\d+)\.(\d+)", r"\1-\2", name)
+
+
+def canonical_model_name(value):
+    name = _normalize_name(value)
     # Preserve catalog names such as qwen3-max when removing effort suffixes.
     while name not in _CATALOG and name != "qwen3-max" and name.endswith(("-low", "-medium", "-high", "-xhigh", "-max")):
         name = name.rsplit("-", 1)[0]
+    return _ALIASES.get(name, name)
+
+
+def override_pattern(value):
+    """Normalize a tier override key without stripping effort suffixes.
+
+    An override may raise a tier, so a key such as ``deepseek-*-max`` has to keep
+    matching that variant only instead of widening to the whole ``deepseek-*``
+    family.  Keys are matched against canonical model names, so an operator
+    writes the canonical name (or a glob over canonical names).
+    """
+    name = _normalize_name(value)
     return _ALIASES.get(name, name)
 
 
@@ -73,10 +92,16 @@ def validate_tier_overrides(overrides):
         raise ValueError("model tier overrides must be a JSON object")
     result = {}
     for key, tier in overrides.items():
-        pattern = canonical_model_name(key)
+        pattern = override_pattern(key)
         if (not re.fullmatch(r"[a-z0-9*?][a-z0-9.*?+:/-]{0,95}", pattern)
                 or tier not in MODEL_TIERS or pattern in result):
             raise ValueError("invalid or duplicate model tier override")
+        # Keys match canonical model names, and canonicalization strips effort suffixes, so an exact
+        # key that still carries one could never match. Reject it instead of silently doing nothing
+        # while tier_catalog_payload would list it under its catalog tier.
+        if "*" not in pattern and "?" not in pattern and canonical_model_name(pattern) != pattern:
+            raise ValueError(f"override key {key!r} is not a canonical model name and would never match; "
+                             "drop the effort suffix")
         result[pattern] = tier
     return result
 
@@ -106,7 +131,7 @@ def classify_model(model_id, overrides=None):
         tier = _CATALOG.get(name)
         matched_by = "catalog"
     if tier is None:
-        tier = next((value for value, pattern in _RULES if pattern.search(name)), "U")
+        tier = next((value for value, pattern in _RULES if pattern.fullmatch(name)), "U")
         matched_by = "unknown" if tier == "U" else "pattern"
     return dict(model_id=model_id, canonical_model=name, tier=tier, rank=TIER_RANKS[tier],
                 label=LABELS[tier], matched_by=matched_by, benchmark_sources=list(SOURCES))
