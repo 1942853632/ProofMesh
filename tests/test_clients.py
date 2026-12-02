@@ -361,3 +361,55 @@ def test_antigravity_adapter_contract(capsys):
     row = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("antigravity"))
     assert "antigravity" in row and "~/.gemini/config/mcp_config.json" in row
 
+
+def test_deepseek_harness_and_minimax_code_adapters():
+    minimax = clients.find("minimax-code")
+    assert minimax.transport == "remote"
+    assert minimax.config_path == ".mcp.json"
+    assert minimax.scope == "project"
+    assert minimax.harness_id == "minimax-code"
+    entry = clients.render(minimax)["payload"]["mcpServers"]["proofmesh"]
+    assert entry["type"] == "streamable-http"
+    assert entry["url"] == "http://127.0.0.1:8765/mcp"
+    assert entry["headers"]["Authorization"] == "Bearer ${PROOFMESH_TOKEN}"
+    assert entry["enabled"] is True
+    default_stdio = _stdio_text(clients.render(minimax, "stdio"), minimax)
+    assert "--token-env" not in default_stdio and "--token-file" not in default_stdio
+    custom = _stdio_text(clients.render(minimax, "stdio", token_env="MESH_TOKEN",
+                                        token_file="D:/private/token"), minimax)
+    assert "--token-env" in custom and "MESH_TOKEN" in custom
+    assert "--token-file" in custom and "D:/private/token" in custom
+
+    dsh = clients.find("deepseek-harness")
+    assert dsh.transport == "remote"
+    assert dsh.harness_id == "deepseek-harness"
+    assert dsh.config_path == "~/.dsh/cordis.patch.yml"
+    patch = clients.render(dsh)["payload"]
+    assert "- insert:" in patch
+    assert "@deepseek-ai/dsh-mcp-client" in patch
+    assert "transport: streamable-http" in patch
+    assert "http://127.0.0.1:8765/mcp" in patch
+    assert "${process.env.PROOFMESH_TOKEN}" in patch
+    default_stdio = _stdio_text(clients.render(dsh, "stdio"), dsh)
+    assert clients.STDIO_PROXY in default_stdio
+    assert "--token-env" not in default_stdio and "--token-file" not in default_stdio
+    # DSH scrubs ambient *TOKEN* names for stdio children, so config.env must
+    # explicitly re-export the selected variable (and only that variable).
+    assert "PROOFMESH_TOKEN: !!js process.env.PROOFMESH_TOKEN" in default_stdio
+    custom_stdio = _stdio_text(clients.render(dsh, "stdio", token_env="MESH_TOKEN",
+                                              token_file="D:/private dir/o'brien token"), dsh)
+    assert "--token-env" in custom_stdio and "MESH_TOKEN" in custom_stdio
+    assert "MESH_TOKEN: !!js process.env.MESH_TOKEN" in custom_stdio
+    assert "--token-file" in custom_stdio
+    assert "o''brien token" in custom_stdio  # YAML single-quote escaping
+    assert "D:/private dir/o'brien token" not in custom_stdio.replace("o''brien", "X")
+
+
+def test_new_harness_names_are_accepted_by_the_server_contract():
+    from proofmesh.attribution import normalize_harness
+
+    assert normalize_harness("DeepSeek Harness") == "deepseek-harness"
+    assert normalize_harness("MiniMax Code") == "minimax-code"
+    for bad in ("DeepSeek", "MiniMax"):
+        with pytest.raises(ValueError):
+            normalize_harness(bad)
