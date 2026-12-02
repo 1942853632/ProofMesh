@@ -178,3 +178,127 @@ def test_legacy_workers_cannot_claim_lean_l1():
         pool.record_heartbeat("legacy", trusted=True, backend="lean", worker_version="2.7.0")
         with pytest.raises(ValueError, match="v2.8.0"):
             pool.claim_job("legacy", trusted=True, backend="lean", kinds=["L1", "AXIOMS"])
+
+
+def test_l1_docker_grace_temp_home_oom_and_bwrap_die_with_parent(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(cmd, *, output, **kwargs):
+        calls.append((cmd, kwargs))
+        return 137, None
+
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: "/usr/bin/" + name if name in ("docker", "timeout") else None)
+    monkeypatch.setattr("proofmesh.verifier.run_compiler", fake_run)
+    verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="docker", l1_image="pinned:l1", l1_timeout=100)
+    res = verifier.verify("theorem goal : True := by trivial", "theorem goal : True", allow_sorry=True)
+    assert not res.ok and "exit 137" in res.diagnostic
+    cmd, kwargs = calls[0]
+    assert kwargs["local"] is False
+    assert kwargs["temp_home"] is not None and kwargs["temp_home"].name == "home"
+    inner_timeout = int(cmd[cmd.index("--kill-after=5") + 1])
+    assert inner_timeout == 90 and inner_timeout < kwargs["timeout"] == 100
+
+    bwrap = build_l1_bwrap_command(tmp_path / "proof.lean", lean_bin=None, project_dir=None,
+                                   memory="6g", pids_limit=32, timeout=85, kill_after=5, use_systemd_scope=False)
+    assert "--die-with-parent" in bwrap
+    assert "--kill-after=5" in bwrap and bwrap[bwrap.index("--kill-after=5") + 1] == "85"
+
+
+@pytest.mark.parametrize("l1_timeout", [1, 2, 3, 5, 10, 11, 15, 30, 100, 180])
+def test_l1_sandbox_timeout_invariant_for_small_and_large_budgets(tmp_path, monkeypatch, l1_timeout):
+    """Inner timeout + kill-after must always finish strictly before outer subprocess timeout."""
+    calls = []
+
+    def fake_run(cmd, *, output, **kwargs):
+        calls.append((cmd, kwargs))
+        return 0, None
+
+    monkeypatch.setattr(
+        shutil, "which",
+        lambda name, *a, **kw: "/usr/bin/" + name if name in ("docker", "bwrap", "timeout") else None,
+    )
+    monkeypatch.setattr("proofmesh.verifier.run_compiler", fake_run)
+
+    verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="docker", l1_image="pinned:l1",
+                        l1_timeout=l1_timeout)
+    verifier.verify("theorem goal : True := by trivial", "theorem goal : True", allow_sorry=True)
+    cmd, kwargs = calls[-1]
+    kill_flag = next(arg for arg in cmd if arg.startswith("--kill-after="))
+    kill_after = int(kill_flag.split("=", 1)[1])
+    inner_timeout = int(cmd[cmd.index(kill_flag) + 1])
+    outer_timeout = kwargs["timeout"]
+    assert inner_timeout >= 1 and kill_after >= 1
+    assert inner_timeout + kill_after < outer_timeout
+    if l1_timeout >= 3:
+        assert outer_timeout == l1_timeout
+    if l1_timeout >= 11:
+        assert outer_timeout - (inner_timeout + kill_after) >= 3
+
+    bwrap_cmd = build_l1_bwrap_command(tmp_path / "proof.lean", lean_bin=None, project_dir=None,
+                                       memory="6g", pids_limit=32, timeout=inner_timeout,
+                                       kill_after=kill_after, use_systemd_scope=False)
+    assert f"--kill-after={kill_after}" in bwrap_cmd
+    assert bwrap_cmd[bwrap_cmd.index(f"--kill-after={kill_after}") + 1] == str(inner_timeout)
+
+
+def test_verifier_config_accepts_l1_sandbox_fields(tmp_path):
+    from proofmesh.local_config import load_verifier_config
+
+    cfg_path = tmp_path / "verifier.json"
+    cfg_path.write_text(
+        '{"backend":"lean","l1_sandbox":"docker","l1_image":"pinned:l1","l1_memory_limit":"6g","unsafe_host_l1":false}\n',
+        encoding="utf-8",
+    )
+    if os.name != "nt":
+        cfg_path.chmod(0o600)
+    loaded = load_verifier_config(cfg_path, auto_discover=False)
+    assert loaded["l1_sandbox"] == "docker"
+    assert loaded["l1_image"] == "pinned:l1"
+    assert loaded["l1_memory_limit"] == "6g"
+    assert loaded["unsafe_host_l1"] is False
+
+    for bad_json, match in (
+        ('{"l1_sandbox":"invalid"}', "l1_sandbox"),
+        ('{"l1_memory_limit":"0g"}', "l1_memory_limit"),
+        ('{"unsafe_host_l1":"yes"}', "unsafe_host_l1"),
+    ):
+        cfg_path.write_text(bad_json, encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            load_verifier_config(cfg_path, auto_discover=False)
+
+
+def test_checkpoint_rejects_credentials(monkeypatch):
+    static_secret = "pm_static_" + "a" * 24
+    monkeypatch.setenv("PROOFMESH_TOKEN", static_secret)
+    with closing(ProofMeshDB(":memory:")) as db:
+        svc = ProofMeshService(db, Verifier("mock"))
+        svc.create_task("Conjectures.Demo.Cred", "True", task_id="task", root_node_id="root")
+        svc.claim_node("root", "alice")
+        invite = svc.create_invite(role="prover", max_uses=1)["code"]
+        issued = svc.redeem_invite(invite, "bob")["token"]
+        for leaked in (invite, issued, static_secret):
+            with pytest.raises(ValueError, match="credential"):
+                svc.save_checkpoint("root", "alice", partial_code="by sorry", note="hint " + leaked)
+            with pytest.raises(ValueError, match="credential"):
+                svc.save_checkpoint("root", "alice", partial_code=f"-- {leaked}\nby sorry")
+
+
+def test_direct_verify_infers_namespaced_sublemma_audit_target(tmp_path, monkeypatch):
+    seen_sources = []
+
+    def fake_run(cmd, *, output, **kwargs):
+        proof_path = Path(cmd[-1])
+        seen_sources.append(proof_path.read_text(encoding="utf-8"))
+        output.write(b"'ProofMesh.Node_step1.goal' does not depend on any axioms\n")
+        return 0, None
+
+    monkeypatch.setattr("proofmesh.verifier.run_compiler", fake_run)
+    verifier = Verifier("lean", project_dir=tmp_path, l1_sandbox="none", unsafe_host_l1=True)
+    sub_source = (
+        "section\nnamespace ProofMesh.Node_step1\n"
+        "theorem goal : True :=\n  by trivial\n"
+        "end ProofMesh.Node_step1\nend\n"
+    )
+    res = verifier.verify(sub_source, "theorem goal : True", allow_sorry=False)
+    assert res.ok and res.compiler_checked
+    assert "#print axioms ProofMesh.Node_step1.goal" in seen_sources[0]

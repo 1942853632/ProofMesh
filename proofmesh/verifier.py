@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from .guard import check_lean_source, normalize_sublemma_hygiene, signature_present
+from .guard import check_lean_source, normalize_sublemma_hygiene, signature_present, visible_source
 from .local_config import build_lean_env, find_lake_in_dir
 
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
@@ -52,7 +52,26 @@ def prepare_source(source, signature, allow_sorry, target_module, allowed_import
     return source, guard, errors
 
 
-def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_limit):
+def _sandbox_timeouts(total_timeout, *, max_kill_after=5, max_grace=15):
+    """Split total_timeout into (inner, kill_after, outer) with inner + kill_after < outer."""
+    if total_timeout >= max_kill_after + 6:
+        kill_after = max_kill_after
+        grace = max(kill_after + 3, min(max_grace, total_timeout // 10))
+        inner = total_timeout - grace
+        outer = total_timeout
+    elif total_timeout >= 3:
+        kill_after = min(max_kill_after, max(1, total_timeout // 4))
+        teardown = max(1, min(3, (total_timeout - kill_after) // 3))
+        inner = max(1, total_timeout - kill_after - teardown)
+        outer = max(total_timeout, inner + kill_after + 1)
+    else:
+        inner = 1
+        kill_after = 1
+        outer = inner + kill_after + 1
+    return inner, kill_after, outer
+
+
+def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_limit, kill_after=5):
     return [
         "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
         "--pids-limit", str(pids_limit), "--cpus", str(cpus), "--memory", memory, "--memory-swap", memory,
@@ -60,7 +79,7 @@ def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_l
         "--user", "1000:1000", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=128m",
         "--env", "LAKE_ARTIFACT_CACHE=true", "--env", "LAKE_RESTORE_ARTIFACTS=true",
         "--mount", f"type=bind,src={Path(source_path).resolve()},dst=/proof.lean,readonly",
-        image, "timeout", "--kill-after=5", str(timeout), "lake", "env", "lean", "--threads=2",
+        image, "timeout", f"--kill-after={kill_after}", str(timeout), "lake", "env", "lean", "--threads=2",
         *LEAN_OPTIONS, "/proof.lean",
     ]
 
@@ -85,7 +104,7 @@ _BWRAP_RUNTIME = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc/ld.
 
 def _bwrap_rootfs(executable="bwrap"):
     command = [executable, "--unshare-all", "--clearenv", "--tmpfs", "/", "--dev", "/dev",
-               "--proc", "/proc", "--tmpfs", "/tmp"]
+               "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent"]
     for path in _BWRAP_RUNTIME:
         if Path(path).exists():
             command += ["--ro-bind", path, path]
@@ -125,14 +144,17 @@ def _scope_command(memory, cpus, pids_limit):
 
 def _bwrap_mount(path):
     home = Path.home().resolve()
-    private_dirs = (home / ".config", home / ".ssh", home / ".elan/toolchains")
-    if home.is_relative_to(path) or any(directory.resolve().is_relative_to(path) for directory in private_dirs):
+    secret_dirs = (home / ".config", home / ".ssh")
+    private_dirs = (*secret_dirs, home / ".elan/toolchains")
+    if (home.is_relative_to(path)
+            or any(directory.resolve().is_relative_to(path) for directory in private_dirs)
+            or any(path.is_relative_to(directory.resolve()) for directory in secret_dirs)):
         raise ValueError(f"refusing broad or private L1 sandbox mount: {path}")
     return ["--ro-bind", str(path), str(path)]
 
 
 def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_limit, cpus=2,
-                           use_systemd_scope=True):
+                           timeout=None, kill_after=5, use_systemd_scope=True):
     env = build_lean_env(lean_bin, temp_home="/tmp")
     command = list(_scope_command(memory, cpus, pids_limit)) if use_systemd_scope else []
     command += _bwrap_rootfs()
@@ -153,7 +175,11 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
     for name, value in env.items():
         command += ["--setenv", name, value]
     command += ["--remount-ro", "/", "--chdir", str(Path(project_dir).resolve()) if project_dir else "/tmp"]
-    return [*command, str(lake or "lake"), "env", "lean", *LEAN_OPTIONS, "/tmp/proof.lean"]
+    inner = [str(lake or "lake"), "env", "lean", *LEAN_OPTIONS, "/tmp/proof.lean"]
+    if timeout is not None:
+        timeout_bin = shutil.which("timeout", path=env["PATH"]) or "timeout"
+        inner = [timeout_bin, f"--kill-after={kill_after}", str(timeout), *inner]
+    return [*command, *inner]
 
 
 def build_l2_command(source_path, image, timeout=900):
@@ -184,8 +210,8 @@ def run_toolkit_guards(source_path, *, module, rel_path, community_imports=(),
                           env=build_lean_env(), capture_output=True, text=True, timeout=120, check=True)
 
 
-def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None):
-    env = build_lean_env(lean_bin)
+def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=None):
+    env = build_lean_env(lean_bin, temp_home=temp_home)
     if Path(cmd[0]).name == "systemd-run":
         env = _scope_env(env)
     if os.name == "nt":
@@ -318,6 +344,11 @@ class Verifier(VerificationChecks):
             declaration = re.match(r"theorem ([A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*)(?=\s)", signature or "")
             if declaration:
                 audit_target = declaration[1]
+                if audit_target == "goal":
+                    visible = visible_source(source)
+                    ns = visible and re.search(r"^\s*namespace\s+(ProofMesh\.Node_[A-Za-z0-9_]+)\s*$", visible, re.M)
+                    if ns:
+                        audit_target = f"{ns.group(1)}.goal"
             else:
                 errors.append("strict verification requires an audit target or a frozen theorem signature")
         compiled = False
@@ -361,9 +392,13 @@ class Verifier(VerificationChecks):
     def _compile(self, source, l2, allow_sorry, audit_target=None):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as output:
             path = Path(tmp, "Proof.lean")
+            home_dir = Path(tmp, "home")
+            home_dir.mkdir()
             if audit_target:
                 source += f"\n#print axioms {audit_target}\n"
             path.write_text(source, encoding="utf-8")
+            use_local_wait4 = not l2
+            outer_timeout = self.l2_timeout if l2 else self.l1_timeout
             if l2:
                 # The container runs as an unprivileged user.
                 path.chmod(0o644)
@@ -371,21 +406,27 @@ class Verifier(VerificationChecks):
                 cmd = build_l2_command(path, self.l2_image, timeout=self.l2_timeout - grace)
             elif self.active_sandbox == "docker":
                 path.chmod(0o644)
-                cmd = build_l1_docker_command(path, self.l1_image, timeout=self.l1_timeout,
-                                              memory=self.l1_memory_limit, cpus=self.l1_cpus,
-                                              pids_limit=self.l1_pids_limit)
+                inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(self.l1_timeout)
+                cmd = build_l1_docker_command(path, self.l1_image, timeout=inner_timeout,
+                                              kill_after=kill_after, memory=self.l1_memory_limit,
+                                              cpus=self.l1_cpus, pids_limit=self.l1_pids_limit)
+                use_local_wait4 = False
             elif self.active_sandbox == "bwrap":
+                inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(self.l1_timeout)
                 cmd = build_l1_bwrap_command(path, lean_bin=self.lean_bin, project_dir=self.project_dir,
                                              memory=self.l1_memory_limit, pids_limit=self.l1_pids_limit,
-                                             cpus=self.l1_cpus, use_systemd_scope=self.use_systemd_scope)
+                                             cpus=self.l1_cpus, timeout=inner_timeout, kill_after=kill_after,
+                                             use_systemd_scope=self.use_systemd_scope)
             else:
                 cmd = ["lake", "env", "lean", *LEAN_OPTIONS, str(path)]
             code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
-                                      timeout=self.l2_timeout if l2 else self.l1_timeout, local=not l2,
-                                      lean_bin=self.lean_bin)
+                                      timeout=outer_timeout, local=use_local_wait4,
+                                      lean_bin=self.lean_bin, temp_home=home_dir)
             output.seek(0)
             diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
             if code:
+                if code == 137 and not diagnostic.strip():
+                    return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, peak
                 lean_error = code == 1 and bool(re.search(r"\.lean:\d+:\d+: error", diagnostic))
                 return [diagnostic or f"compiler process exited with code {code}"], lean_error, peak
             if not allow_sorry:

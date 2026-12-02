@@ -1660,6 +1660,10 @@ class ProofMeshService(InviteService):
             if normalized != clean_peer_text(normalized):
                 raise ValueError(f"{key} contains control or invisible characters")
             checkpoint[key] = normalized
+        self.check_submission_credentials(checkpoint)
+        pattern = self._credential_pattern()
+        if any(pattern.search(checkpoint[key]) for key in ("note", "partial_code", "helpers")):
+            raise ValueError("submitted checkpoint contains a ProofMesh credential")
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
             touch_prover(conn, agent_id, 'save_checkpoint', node["harness"], node["model_id"])

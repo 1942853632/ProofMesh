@@ -278,9 +278,16 @@ def main(argv=None):
         config = load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
         paths = resolve_local_paths(args, config)
         keys = ("backend", "worker_id", "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait",
-                "heartbeat_interval", "only_own", "l2_image")
+                "heartbeat_interval", "only_own", "l1_sandbox", "l1_image", "l1_memory_limit",
+                "unsafe_host_l1", "l2_image")
         options = {key: config[key] for key in keys if key in config}
-        options.update({key: getattr(args, key) for key in keys if getattr(args, key) is not None})
+        for key in keys:
+            value = getattr(args, key)
+            if key == "unsafe_host_l1":
+                if value:
+                    options[key] = True
+            elif value is not None:
+                options[key] = value
         url = args.url or config.get("url") or os.getenv("PROOFMESH_URL")
         if not url:
             raise ValueError("set --url, verifier config url, or PROOFMESH_URL")
@@ -291,8 +298,7 @@ def main(argv=None):
                                 lean_bin=paths["lean_bin"], toolkit_dir=paths["toolkit_dir"],
                                 goldbach_repo=paths["goldbach_repo"], auto_update=args.auto_update,
                                 update_source=args.update_source, update_cooldown=args.update_cooldown,
-                                argv=argv, l1_sandbox=args.l1_sandbox, l1_image=args.l1_image,
-                                l1_memory_limit=args.l1_memory_limit, unsafe_host_l1=args.unsafe_host_l1, **options)
+                                argv=argv, **options)
     except ValueError as exc:
         parser.error(str(exc))
     if args.once:

@@ -15,7 +15,8 @@ CACHE_ENV = {"LAKE_ARTIFACT_CACHE": "true", "LAKE_RESTORE_ARTIFACTS": "true"}
 PATH_KEYS = ("lean_project", "lean_bin", "goldbach_repo", "toolkit_dir")
 REPO_MARKERS = ("tools/goldbach.py", ".github/scripts/outside-guard.mjs")
 TOOLKIT_MARKERS = ("scripts/check_guards.py",)
-CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", "project_dir", "l2_image",
+CONFIG_KEYS = {*PATH_KEYS, "url", "token", "token_env", "worker_id", "backend", "project_dir",
+               "l1_sandbox", "l1_image", "l1_memory_limit", "unsafe_host_l1", "l2_image",
                "max_concurrency", "l1_timeout", "l2_timeout", "poll_wait", "heartbeat_interval", "only_own"}
 
 
@@ -49,7 +50,7 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
         elif key in ("poll_wait", "heartbeat_interval"):
             valid = type(value) in (int, float) and math.isfinite(value)
             valid = valid and (0 <= value <= 30 if key == "poll_wait" else value > 0)
-        elif key == "only_own":
+        elif key in ("only_own", "unsafe_host_l1"):
             valid = type(value) is bool
         else:
             valid = isinstance(value, str) and bool(value.strip())
@@ -57,6 +58,12 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
             raise ValueError(f"invalid verifier config field {key}")
     if "backend" in config and config["backend"] not in ("lean", "mock"):
         raise ValueError("invalid verifier backend")
+    if "l1_sandbox" in config and config["l1_sandbox"] not in ("auto", "docker", "bwrap", "none"):
+        raise ValueError("invalid verifier l1_sandbox")
+    if "l1_memory_limit" in config:
+        limit = config["l1_memory_limit"]
+        if not re.fullmatch(r"[0-9]+[gGmM]", limit) or not limit[:-1].strip("0"):
+            raise ValueError("invalid verifier l1_memory_limit")
     if "token_env" in config and not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", config["token_env"]):
         raise ValueError("invalid token_env name")
     if "project_dir" in config:
