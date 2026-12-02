@@ -24,8 +24,9 @@ PROVER_TOOLS = {
     "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint.",
     "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry.",
     "submit_proof": "Strictly check a complete proof term and commit a leaf.",
+    "submit_skeleton": "Check a leased node’s skeleton and dispatch 1–8 named, closed have-holes (no free local variables) as async child nodes. Best for medium-granularity sub-lemmas (avoid splitting trivial 1–2 line tactics); set keep_hole to retain one hard hole immediately while chore holes run asynchronously.",
     "submit_refinement": "Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses.",
-    "save_checkpoint": "Save a partial proof term and handoff note, optionally releasing the lease.",
+    "save_checkpoint": "Save a partial proof and handoff note. For release=true, send lease_epoch and submission_id for safe retries.",
     "report_failure": "Record a bounded failure report and release the lease.",
     "renew_lease": "Renew your rolling inactivity lease without spending a draft verification attempt.",
 }
@@ -77,6 +78,30 @@ def tool_definition(name):
             schema["enum"] = ["PENDING", "APPROVED", "REJECTED"]
         elif key in ("imports", "allowed_imports", "task_ids", "exclude_task_ids", "tags", "required_tags", "co_planners"):
             schema = {"type": "array", "items": {"type": "string"}}
+            if key == "imports" and name == "submit_skeleton":
+                schema["description"] = "Additional allowed imports shared by all holes. Parent imports are inherited."
+        elif key == "hole_dependencies":
+            schema = {"type": "object", "maxProperties": 8,
+                      "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                      "description": "Map hole names to selected node IDs from the parent claim's depends_on. "
+                                     "Unlisted holes have no upstream hypotheses."}
+        elif key == "skeleton_proof":
+            schema["description"] = ("Lean proof term containing 1–8 distinct have name : closed_prop := by sorry "
+                                     "or := sorry holes. Other sorry occurrences are forbidden.")
+        elif key == "submission_id":
+            schema.update(pattern=r"^[A-Za-z0-9_.-]{1,96}$", description="Persist this client-generated ID before "
+                          "sending. Supply lease_epoch too. Retry with the same arguments to recover a successful submission.")
+        elif key == "lease_epoch":
+            schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1,
+                      "description": "Epoch returned by claim. Supply together with submission_id."}
+        elif key == "keep_fallback":
+            schema.update(enum=["rollback", "open"], description="If routing prevents keeping the hole, "
+                          "roll back or commit and leave the hard child open under the new minimum tier.")
+        elif key == "keep_hole":
+            schema = {"type": ["string", "null"], "description": "Optional hole name to lease immediately to the "
+                      "submitting agent as a hard child. Set available_minutes, max_verify_attempts and token_budget for the new lease; omitted limits use claim defaults. Read kept_claim for its template."}
+        elif key == "default_difficulty":
+            schema.update(enum=["chore", "normal"], description="Dispatch difficulty for every generated child.")
         elif key == "shared_prelude":
             schema["description"] = "Task-wide Lean declarations in the ProofMesh.Shared namespace."
         elif key == "helpers":
