@@ -63,7 +63,10 @@ def test_init_tokens_private_atomic_rotation(tmp_path, capsys):
     assert str(path) in out and "planner p" in out and all(k not in out for k in tokens)
     assert all(len(k) >= 43 for k in tokens)
     assert {i["member_id"]: i["role"] for i in tokens.values()} == {"p": "planner", "a": "prover", "b": "prover"}
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        # Windows has no POSIX permission bits: os.stat reports 0o666 whatever the
+        # file was created with, so the 0600 tightening can only be asserted on POSIX.
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     before = path.stat().st_ino
     assert cli.main(args) == 1
     assert json.loads(path.read_text()) == tokens
@@ -71,7 +74,9 @@ def test_init_tokens_private_atomic_rotation(tmp_path, capsys):
     assert cli.main([*args, "--force", "--print-secrets"]) == 0
     rotated = json.loads(capsys.readouterr().out)
     assert rotated == json.loads(path.read_text()) and not (tokens.keys() & rotated.keys())
-    assert path.stat().st_ino != before and stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert path.stat().st_ino != before
+    if sys.platform != "win32":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert list(tmp_path.iterdir()) == [path]
 
 

@@ -115,7 +115,12 @@ def atomic_write(path, content, *, replace=True):
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".proofmesh-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
-            os.fchmod(out.fileno(), 0o600)
+            # os.fchmod is POSIX-only: on Windows the attribute does not exist at all,
+            # which made every CLI path raise AttributeError. mkstemp already hands back
+            # a 0600 file on POSIX, and Windows has no descriptor-level mode to set, so
+            # only tighten where the call exists.
+            if hasattr(os, "fchmod"):
+                os.fchmod(out.fileno(), 0o600)
             out.write(content)
         if replace:
             os.replace(temp, path)
@@ -299,6 +304,12 @@ def verifiers(args):
 
 def smoke_test(args):
     start = time.monotonic()
+    if args.backend == "lean" and shutil.which("lake") is None:
+        # Fail with something an operator can act on. Letting the call raise instead
+        # surfaces as "[WinError 2] The system cannot find the file specified" on
+        # Windows, which does not name the missing toolchain.
+        print(f"FAIL {args.backend} {time.monotonic() - start:.2f}s  lake is not on PATH")
+        return 1
     try:
         run_smoke(args.backend, args.lean_project)
     except Exception as exc:
