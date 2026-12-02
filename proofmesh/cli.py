@@ -20,8 +20,8 @@ from urllib.request import Request, build_opener
 
 from . import import_gap, server, worker
 from .db import ProofMeshDB
-from .local_config import (REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, is_lean_project,
-                           load_verifier_config, resolve_local_paths)
+from .local_config import (REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, find_lake_in_dir,
+                           is_lean_project, load_verifier_config, resolve_local_paths)
 from .service import ProofMeshService, member_identifier
 from .smoke import run_smoke
 from .verifier import Verifier
@@ -46,8 +46,7 @@ def doctor(args):
     lean_bin = paths["lean_bin"]
     env = build_lean_env(lean_bin)
     if lean_bin:
-        candidate = lean_bin / "lake"
-        lake = str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+        lake = find_lake_in_dir(lean_bin)
     else:
         lake = shutil.which("lake")
         if lake:

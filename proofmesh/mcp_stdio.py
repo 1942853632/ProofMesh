@@ -71,7 +71,8 @@ def main():
                                 else error(message.get("id") if isinstance(message, dict) else None,
                                            -32603, "Proxy request failed"))
             if response is not None:
-                print(json.dumps(response, ensure_ascii=False), flush=True)
+                sys.stdout.buffer.write((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+                sys.stdout.buffer.flush()
     finally:
         if db:
             db.close()

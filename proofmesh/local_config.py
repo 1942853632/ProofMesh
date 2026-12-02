@@ -72,6 +72,12 @@ def is_lean_project(path):
     return any((path / marker).is_file() for marker in ("lakefile.lean", "lakefile.toml"))
 
 
+def find_lake_in_dir(directory):
+    if directory is None:
+        return None
+    return shutil.which("lake", path=str(directory))
+
+
 def _project_rank(project):
     toolchain = project / "lean-toolchain"
     try:
@@ -118,14 +124,14 @@ def discover_local_verifier_env(*, lean_project=None, lean_bin=None, goldbach_re
             paths["toolkit_dir"] = next((d for d in candidates if (d / TOOLKIT_MARKERS[0]).is_file()), None)
         if paths["lean_bin"] is None:
             pinned = home / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
-            if (pinned / "lake").is_file():
+            if find_lake_in_dir(pinned):
                 paths["lean_bin"] = pinned
             else:
                 lake = shutil.which("lake", path=env.get("PATH", os.defpath))
                 shim = home / ".elan/bin"
                 if lake:
                     paths["lean_bin"] = Path(lake).absolute().parent
-                elif (shim / "lake").is_file():
+                elif find_lake_in_dir(shim):
                     paths["lean_bin"] = shim
         for key, path in paths.items():
             if path is not None and sources[key] == "none":

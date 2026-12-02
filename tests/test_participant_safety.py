@@ -273,15 +273,17 @@ def test_stdio_budget_and_graceful_handoff(service, tmp_path, limit):
     packets = [json.dumps(dict(jsonrpc="2.0", id=i, **msg)) for i, msg in enumerate(messages)]
     if limit == "minutes":
         with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True) as proc:
+                              stderr=subprocess.PIPE, text=True, encoding="utf-8") as proc:
             proc.stdin.write("\n".join(packets[:2]) + "\n")
             proc.stdin.flush()
-            time.sleep(0.05)  # Exceed Windows ~15.6ms monotonic clock tick before capped calls.
-            stdout, stderr = proc.communicate("\n".join(packets[2:]) + "\n", timeout=10)
+            head = [proc.stdout.readline(), proc.stdout.readline()]
+            time.sleep(0.05)  # Exceed Windows ~15.6ms monotonic clock tick after child started.
+            rest, stderr = proc.communicate("\n".join(packets[2:]) + "\n", timeout=10)
             assert proc.returncode == 0, stderr
+            stdout = "".join(head) + rest
     else:
-        proc = subprocess.run(args, env=env, input="\n".join(packets) + "\n", text=True, capture_output=True,
-                              check=True, timeout=10)
+        proc = subprocess.run(args, env=env, input="\n".join(packets) + "\n", text=True, encoding="utf-8",
+                              capture_output=True, check=True, timeout=10)
         stdout = proc.stdout
     replies = [json.loads(line) for line in stdout.splitlines()]
     assert [r["id"] for r in replies] == list(range(len(messages)))

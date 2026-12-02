@@ -104,8 +104,8 @@ def test_stdio_mcp(tmp_path, mode):
     with live(tmp_path, token) as (base, _):
         args = ["--url", base + "/mcp", "--token", token] if mode == "remote" else [
             "--db", str(tmp_path / "test.sqlite3"), "--verifier-backend", "mock"]
-        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", *args], text=True, capture_output=True,
-                              input="\n".join(map(json.dumps, messages)) + "\n", check=True, timeout=10)
+        proc = subprocess.run([sys.executable, "-m", "proofmesh.mcp_stdio", *args], text=True, encoding="utf-8",
+                              capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n", check=True, timeout=10)
     replies = [json.loads(line) for line in proc.stdout.splitlines()]
     assert [r["id"] for r in replies] == [1, 2, 3]
     assert {t["name"] for t in replies[1]["result"]["tools"]} == set(DESCRIPTIONS)

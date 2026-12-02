@@ -1,6 +1,7 @@
 """Member-scoped verification, upgraded queues, and reuse of local verifier installations."""
 
 import json
+import os
 import secrets
 import sqlite3
 import stat
@@ -190,16 +191,21 @@ def layout(tmp_path, monkeypatch):
     toolkit = home / "goldbach-grh-circle-toolkit"
     lean_bin = home / ".elan/toolchains/leanprover--lean4---v4.36.0/bin"
     cache = project / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"
+    lake_exe = lean_bin / ("lake.cmd" if sys.platform == "win32" else "lake")
     for path in (cwd / "lakefile.toml", project / "lakefile.toml", project / "lean-toolchain", cache,
                  repo / "tools/goldbach.py", repo / ".github/scripts/outside-guard.mjs",
-                 toolkit / "scripts/check_guards.py", lean_bin / "lake", repo / ".git/goldbach-lease.json"):
+                 toolkit / "scripts/check_guards.py", lake_exe, repo / ".git/goldbach-lease.json"):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
     (project / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
-    (lean_bin / "lake").write_text("#!/bin/sh\necho 'Lean (version 4.36.0, fixture)'\n")
-    (lean_bin / "lake").chmod(0o700)
+    if sys.platform == "win32":
+        lake_exe.write_text("@echo Lean (version 4.36.0, fixture)\r\n")
+    else:
+        lake_exe.write_text("#!/bin/sh\necho 'Lean (version 4.36.0, fixture)'\n")
+        lake_exe.chmod(0o700)
     monkeypatch.chdir(cwd)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setattr(local_config, "DEFAULT_CONFIG_PATHS", [cwd / "proofmesh-verifier.json",
                                                                home / ".config/proofmesh/verifier.json"])
     for key in (*local_config.PATH_KEYS, "verifier_config", "l2_image"):
@@ -222,7 +228,7 @@ def test_discovery_and_sources(layout, monkeypatch, tmp_path, capsys):
     paths = local_config.discover_local_verifier_env(auto_discover=False)
     assert all(paths[k] is None for k in layout)
     assert local_config.build_lean_env(layout["lean_bin"], {"PATH": "/test"}) == {
-        **local_config.CACHE_ENV, "PATH": str(layout["lean_bin"]) + ":/test"}
+        **local_config.CACHE_ENV, "PATH": os.pathsep.join((str(layout["lean_bin"]), "/test"))}
 
     cfg = tmp_path / "settings.json"
     cfg.write_text(json.dumps({"project_dir": str(layout["lean_project"])}))
