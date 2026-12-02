@@ -10,12 +10,14 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
+from collections import Counter, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from .dashboard import PAGE
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
+from .invites import SECRET_PATTERN, member_roles
 from .local_config import add_local_options, load_verifier_config, resolve_local_paths
 from .rpc import dispatch, error
 from .service import ProofMeshService, authenticated_as, member_identifier
@@ -23,24 +25,9 @@ from .verifier import Verifier
 from .verifier_pool import LeaseConflict, RemoteVerifier
 
 
-def member_roles(identity):
-    roles = identity.get("roles", [identity.get("role")])
-    if (not isinstance(roles, list) or not roles
-            or any(role not in ("prover", "planner", "admin", "verifier") for role in roles)):
-        raise ValueError("invalid member roles")
-    roles = frozenset(roles)
-    primary = roles - {"verifier"}
-    if len(primary) > 1:
-        raise ValueError("conflicting primary roles")
-    role = next(iter(primary), "verifier")
-    if "role" in identity and identity["role"] != role:
-        raise ValueError("role must match the primary role")
-    return role, roles
-
-
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        logging.getLogger(__name__).debug(fmt, *args)
+        logging.getLogger(__name__).debug("%s", SECRET_PATTERN.sub("[redacted]", fmt % args))
 
     def reply(self, status, value=None, *, html=False):
         data = b"" if value is None else (value.encode() if html else json.dumps(value, ensure_ascii=False).encode())
@@ -57,19 +44,23 @@ class Handler(BaseHTTPRequestHandler):
         if data:
             self.wfile.write(data)
 
-    def allowed(self, *, public_live=False):
+    def allowed(self, *, public_live=False, redeem=False):
         origin = self.headers.get("Origin")
         if origin and origin not in self.server.origins:
             self.reply(403, {"error": "origin denied"})
             return False
         self.role, self.roles, self.member_id = "planner", frozenset({"planner"}), None
         self.public_view = False
-        if self.server.credentials or self.server.public_dashboard:
+        if redeem:
+            return True
+        matched = None
+        if self.server.credentials or self.server.public_dashboard or self.server.has_dynamic_tokens():
             supplied = self.headers.get("Authorization", "").encode()
-            matched = None
             for secret, identity in self.server.credentials.items():
                 if hmac.compare_digest(supplied, ("Bearer " + secret).encode()):
                     matched = identity
+            if matched is None and supplied.startswith(b"Bearer "):
+                matched = self.server.service.authenticate_dynamic_token(self.headers["Authorization"][7:])
             if matched is None:
                 if public_live and self.server.public_dashboard:
                     self.public_view = True
@@ -78,6 +69,10 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             self.role, self.roles, self.member_id = matched
         path = urlsplit(self.path).path
+        admin = self.role == "admin" or (self.role, self.member_id) == ("planner", None)
+        if path.startswith("/api/admin/") and (matched is None or not admin):
+            self.reply(403, {"error": "admin role required"})
+            return False
         if self.roles == {"verifier"} and not (
                 (self.command == "GET" and path in ("/api/health", "/api/verifiers", "/api/cluster/live")) or path.startswith("/api/verifiers/")):
             self.reply(403, {"error": "verifier role restricted to worker endpoints"})
@@ -100,9 +95,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, PAGE, html=True)
         if path.startswith("/api/") and not self.public_view:
             self.planner_presence("view_cluster" if path == "/api/cluster/live" else "view_blackboard")
+        if path == "/api/admin/invites":
+            return self.reply(200, service.list_invites())
+        if path == "/api/admin/tokens":
+            return self.reply(200, service.list_member_tokens(static_identities=self.server.credentials.values()))
         if path == "/api/cluster/live":
             snapshot = service.get_cluster_live(host_started_at=self.server.started_at, public=self.public_view)
-            if self.public_view and self.server.credential_pattern:
+            if self.public_view:
                 # A member can accidentally use a credential as a display name or tag.
                 snapshot = self.server.redact_public_metadata(snapshot)
             return self.reply(200, snapshot)
@@ -141,21 +140,27 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        if not self.allowed():
-            return
         path = urlsplit(self.path).path
+        redeem = path == "/api/invites/redeem"
+        if not self.allowed(redeem=redeem):
+            return
+        if redeem and not self.server.allow_invite_attempt(self.client_address[0]):
+            return self.reply(429, {"error": "too many invite attempts; try again later"})
+        revoke = re.fullmatch(r"/api/admin/(invites|tokens)/([^/]+)/revoke", path)
+        create_invite = path == "/api/admin/invites"
         node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release)", path)
         policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
         job_route = re.fullmatch(r"/api/verifiers/jobs/([^/]+)/(heartbeat|complete)", path)
         worker_route = path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim") or job_route
-        if path not in ("/mcp", "/api/tasks") and not (node_route or policy_route or worker_route):
+        if (path not in ("/mcp", "/api/tasks") and not
+                (node_route or policy_route or worker_route or redeem or create_invite or revoke)):
             return self.reply(404, {"error": "not found"})
         if worker_route:
             if self.roles.isdisjoint({"verifier", "admin"}) and (self.role, self.member_id) != ("planner", None):
                 return self.reply(403, {"error": "verifier role required"})
             if getattr(self.server.service.verifier, "mode", "local") != "remote":
                 return self.reply(400, {"error": "remote verifier mode required"})
-        elif path != "/mcp" and self.role not in ("planner", "admin"):
+        elif not redeem and path != "/mcp" and self.role not in ("planner", "admin"):
             return self.reply(403, {"error": "planner role required"})
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "expected application/json"})
@@ -171,6 +176,18 @@ class Handler(BaseHTTPRequestHandler):
             response = dispatch(service, data, member_id=self.member_id, role=self.role, roles=self.roles)
             return self.reply(202 if response is None else 200, response)
         try:
+            if redeem:
+                if not isinstance(data, dict) or set(data) != {"code", "member_id"}:
+                    raise ValueError("expected code and member_id")
+                return self.reply(201, service.redeem_invite(**data, reserved_members=self.server.reserved_members))
+            if create_invite:
+                if not isinstance(data, dict) or data.keys() - {"role", "roles", "max_uses", "expires_hours", "note"}:
+                    raise ValueError("invalid invite arguments")
+                return self.reply(201, service.create_invite(**data, created_by=self.member_id))
+            if revoke:
+                method = service.revoke_invite if revoke[1] == "invites" else service.revoke_member_token
+                return self.reply(200, method(revoke[2]))
+            service.check_submission_credentials(data)
             if worker_route:
                 if not isinstance(data, dict) or "member_id" in data:
                     raise ValueError("expected worker arguments")
@@ -202,7 +219,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, tool(node_id, **data))
                 task = service.create_task(**data)
                 self.reply(201, task)
-        except LeaseConflict as exc:
+        except (FileExistsError, LeaseConflict) as exc:
             self.reply(409, {"error": str(exc)})
         except PermissionError as exc:
             self.reply(403, {"error": str(exc)})
@@ -234,10 +251,12 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
                 self.credentials[secret] = (role, roles, member)
         if token:
             self.credentials[token] = ("planner", frozenset({"planner"}), None)
-        self.credential_pattern = None
-        if self.public_dashboard and self.credentials:
-            secrets = sorted(self.credentials, key=len, reverse=True)
-            self.credential_pattern = re.compile("|".join(map(re.escape, secrets)))
+        self.reserved_members = {member.strip() for _, _, member in self.credentials.values() if member is not None}
+        static_patterns = [re.escape(key) for key in sorted(self.credentials, key=len, reverse=True)]
+        self.credential_pattern = re.compile("|".join([SECRET_PATTERN.pattern, *static_patterns]))
+        self.invite_lock = threading.Lock()
+        self.invite_attempts = deque()
+        self.invite_counts = Counter()
         super().__init__(address, Handler)
         self.service = service
         with service.db.transaction() as conn:
@@ -251,6 +270,25 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.stop_reconciler = threading.Event()
         self.worker = threading.Thread(target=self._reconcile, daemon=True, name="lease-reconciler")
         self.worker.start()
+
+    def has_dynamic_tokens(self):
+        # Once a token has been issued, revoking the last one must not reopen anonymous access.
+        with self.service.db.transaction(write=False) as conn:
+            return conn.execute("SELECT 1 FROM member_tokens LIMIT 1").fetchone() is not None
+
+    def allow_invite_attempt(self, ip):
+        with self.invite_lock:
+            now = time.monotonic()
+            while self.invite_attempts and self.invite_attempts[0][0] <= now - 60:
+                _, expired_ip = self.invite_attempts.popleft()
+                self.invite_counts[expired_ip] -= 1
+                if not self.invite_counts[expired_ip]:
+                    del self.invite_counts[expired_ip]
+            if self.invite_counts[ip] >= 20:
+                return False
+            self.invite_attempts.append((now, ip))
+            self.invite_counts[ip] += 1
+            return True
 
     def redact_public_metadata(self, value):
         if isinstance(value, str):

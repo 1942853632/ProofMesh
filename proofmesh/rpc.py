@@ -132,6 +132,7 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None):
             if not isinstance(agent, str) or (agent != member_id and not agent.startswith(member_id + ":")):
                 return error(rpc_id, -32003, "agent_id does not belong to authenticated member")
         try:
+            service.check_submission_credentials(args)
             agent = args.get("agent_id")
             member = member_id or (canonical_member(agent) if isinstance(agent, str) else None)
             if member:

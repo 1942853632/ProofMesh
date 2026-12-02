@@ -19,6 +19,19 @@ FAILURE_CLASSES = (
 )
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS invite_codes (
+    invite_id TEXT PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, code_hint TEXT NOT NULL,
+    role TEXT NOT NULL, roles TEXT NOT NULL DEFAULT '[]', max_uses INTEGER NOT NULL DEFAULT 1,
+    uses_count INTEGER NOT NULL DEFAULT 0, expires_at REAL, created_by TEXT, created_at REAL NOT NULL,
+    revoked_at REAL, note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS member_tokens (
+    token_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, token_hint TEXT NOT NULL,
+    member_id TEXT NOT NULL, role TEXT NOT NULL, roles TEXT NOT NULL DEFAULT '[]',
+    invite_id TEXT REFERENCES invite_codes(invite_id), created_by TEXT, created_at REAL NOT NULL,
+    revoked_at REAL, last_used_at REAL
+);
+CREATE INDEX IF NOT EXISTS member_tokens_member ON member_tokens(member_id, revoked_at);
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY, module_name TEXT NOT NULL, frozen_statement TEXT NOT NULL,
     imports TEXT NOT NULL, backend TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE',

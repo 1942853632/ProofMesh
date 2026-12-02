@@ -33,6 +33,20 @@ proofmesh live --db team.sqlite3 --json       # 离线快照
 
 集成监控可读取 `GET /api/cluster/live`。URL 使用 Host 基址，MCP 客户端另加 `/mcp`。
 
+## 自助邀请与令牌吊销
+
+管理员或单令牌房主登录 `/live#invite`，选择角色、次数和有效期，复制群发链接 `/live#invite?code=…`。成员打开链接，填写成员 ID，将仅显示一次的个人令牌保存到本机 `PROOFMESH_TOKEN`，即可使用页面生成的接入命令。请在 HTTPS 团队 Host 上分发链接。
+
+```sh
+proofmesh invite create --url "$PROOFMESH_URL" --role prover --also-verifier --max-uses 20
+proofmesh invite list --url "$PROOFMESH_URL"
+proofmesh invite revoke "$INVITE_ID" --url "$PROOFMESH_URL"
+proofmesh tokens list --url "$PROOFMESH_URL"
+proofmesh tokens revoke "$TOKEN_ID" --url "$PROOFMESH_URL"
+```
+
+命令从环境变量读取管理员令牌，也支持 `--db team.sqlite3` 直接操作本地数据库。作废邀请码会关闭后续兑换。吊销个人令牌后，下一次 HTTP 或 MCP 请求即失效。两项操作均无需重启 Host。
+
 ## Codex CLI 快速接入
 
 从团队取得 MCP 地址 `PROOFMESH_URL`、成员令牌 `PROOFMESH_TOKEN` 和成员 ID；定向参与时再取得任务 ID。私有服务可任选一种连接方式。在启动 Codex 的 shell 中设置环境变量。

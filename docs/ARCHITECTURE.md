@@ -78,7 +78,7 @@ Host 先回收过期租约，再在同一写事务里选题并认领。候选节
 
 ## 接口和权限
 
-`POST /mcp` 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list` 和 `tools/call`，使用无状态 JSON 响应。通知返回 HTTP 202 空正文。配置 `PROOFMESH_TOKEN` 或 `--token` 后，所有 API 和 MCP 数据请求都需要 Bearer 凭据。外部反向代理可用 `PROOFMESH_ORIGIN=https://团队域名` 声明允许的浏览器来源。单令牌模式授予 planner 权限，多成员模式见下文。
+`POST /mcp` 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list` 和 `tools/call`，使用无状态 JSON 响应。通知返回 HTTP 202 空正文。配置 `PROOFMESH_TOKEN` 或 `--token` 后，私有 API 和 MCP 请求需要 Bearer 凭据。外部反向代理可用 `PROOFMESH_ORIGIN=https://团队域名` 声明允许的浏览器来源。单令牌模式授予 planner 权限，多成员模式见下文。
 
 - `GET /api/health` 返回后端和健康状态。`GET /api/tasks` 返回任务摘要。
 - `POST /api/tasks` 接受 `module_name, frozen_statement`，可选 `task_id, root_node_id, imports, shared_prelude` 及成对出现的 `child_specs, glue_proof`。
@@ -150,3 +150,12 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 `GET /api/cluster/live` 先回收过期租约，再在同一 SQLite 读事务内汇总任务、贡献会话、核验记录与 Worker 心跳。`member_presence` 持久记录成员最近一次调用，默认在线窗口为 300 秒。有效租约的持有者也计入在线 Prover。总节点按成员去重后加上在线 Worker，同一成员贡献的独立 Worker 单独计数，离线 Worker 的槽位不计入容量。Host uptime 从当前进程启动计时，累计活跃分钟取各会话认领至最后活动的时间，核验耗时按运行记录求和，自报 Token 独立统计。
 
 `--public-dashboard`（或 `PROOFMESH_PUBLIC_DASHBOARD=1`）仅开放匿名观测快照。投影包括成员和 Worker 标识、模型、任务元数据和统计，排除命题、源码、草稿、失败详情与作业载荷。私有工作台和 MCP 要求有效凭据。命令行 `proofmesh live --db PATH --json` 使用相同的聚合逻辑，离线查询的 uptime 为零。
+
+
+### 自助邀请与动态身份
+
+`proofmesh invite create/list/revoke` 和 `proofmesh tokens list/revoke` 支持 `--db` 或 `--url`。HTTP 管理入口位于 `/api/admin/invites`、`/api/admin/tokens`，接受已认证的 Admin 和无成员名的兼容单令牌 Planner。没有管理凭据的本地开发 Host 可通过 CLI 的 `--db` 创建首枚邀请。HTTP 令牌列表包含 Host 加载的静态身份；直读数据库时只列动态身份。控制台通过片段 `/live#invite?code=…` 预填邀请码，随后从地址栏移除该片段参数。
+
+`POST /api/invites/redeem` 接受同源浏览器 JSON 请求，也允许无 Origin 的客户端。每个来源 IP 每 60 秒最多尝试 20 次。SQLite 在同一写事务内检查邀请有效期、次数和成员名占用，扣减额度并签发个人令牌。数据库保存 SHA-256 摘要和掩码提示。明文邀请码只随创建响应返回，个人令牌只随兑换响应返回。
+
+每次请求先核对静态凭据，再查未吊销的动态令牌。作废邀请保留已签发身份，吊销个人令牌在下一次请求生效。首次签发动态令牌后，吊销最后一枚也会保留鉴权要求。房主可用本地数据库重新签发邀请。

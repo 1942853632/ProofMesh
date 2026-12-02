@@ -82,15 +82,35 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 <div id="leaderboard" class="table-wrap"></div><details><summary>计分公式</summary><pre id="formula"></pre></details></section>
 </div></div>
 <div id="invite" hidden>
+<section><h2>成员自助领取个人令牌</h2><p class="note">无需登录。填写团队邀请码，并选择自己的成员 ID。</p>
+<form id="redeem-form" autocomplete="off"><div class="invite-fields">
+<label>邀请码<input required id="redeem-code" type="password" autocomplete="off"></label>
+<label>成员 ID<input required id="redeem-member" maxlength="80"></label></div><button id="redeem-submit">领取个人令牌</button></form>
+<output id="redeem-error" aria-live="polite"></output>
+<article id="redeem-result" class="verified" hidden><strong>此令牌仅展示一次，请立即保存到本机环境变量 PROOFMESH_TOKEN，切勿发到群里。</strong>
+<pre id="redeem-token"></pre><button data-copy="redeem-token">复制个人令牌</button>
+<pre id="redeem-shell"></pre><button data-copy="redeem-shell">复制 shell 环境变量</button>
+<pre id="redeem-powershell"></pre><button data-copy="redeem-powershell">复制 PowerShell 环境变量</button></article></section>
+<section id="admin-invites-panel" hidden><h2>管理员邀请码与成员令牌管理</h2>
+<form id="create-invite"><div class="invite-fields"><label>邀请角色<select id="create-role">
+<option>prover</option><option>planner</option><option>verifier</option><option>prover+verifier</option><option>planner+verifier</option></select></label>
+<label>可用次数<input id="create-uses" type="number" min="1" max="1000" value="20" required></label>
+<label>有效期（小时）<input id="create-hours" type="number" min="0.01" max="720" step="any" value="48" required></label>
+<label>备注<input id="create-note" maxlength="240"></label></div><button>生成邀请码（免重启生效）</button></form>
+<output id="create-error" aria-live="polite"></output>
+<article id="created-result" hidden><strong>邀请码仅展示一次</strong><pre id="created-code"></pre><button data-copy="created-code">复制邀请码</button>
+<pre id="created-url"></pre><button data-copy="created-url">复制群发自助链接</button></article>
+<h3>已发邀请码</h3><div class="table-wrap" id="admin-invites"></div>
+<h3>成员令牌列表</h3><div class="table-wrap" id="admin-tokens"></div></section>
 <section><h2>快速接入</h2><div class="invite-fields" id="invite-fields">
 <label>Host 基址<input id="invite-url" type="url" required></label>
-<label>角色<select id="invite-role"><option value="prover">Prover（自动领题）</option><option value="planner">Planner（数学拆题）</option><option value="verifier">Verifier（贡献 Lean 算力）</option><option value="planner+verifier">Planner + Verifier（本机优先验证）</option><option value="prover+verifier">Prover + Verifier（本机优先验证）</option></select></label>
+<label>角色<select id="invite-role"><option value="prover">Prover（自动领题）</option><option value="planner">Planner（数学拆题）</option><option value="verifier">Verifier（贡献 Lean 算力）</option><option value="planner+verifier">Planner + Verifier（本机优先验证）</option><option value="prover+verifier">Prover + Verifier（本机优先验证）</option><option value="admin">Admin</option><option value="admin+verifier">Admin + Verifier</option></select></label>
 <label id="client-field">客户端<select id="invite-client"><option value="codex">Codex CLI（推荐）</option><option value="claude-code">Claude Code</option><option value="cursor">Cursor</option></select></label>
 <label>成员 ID<input id="invite-member" placeholder="bob" maxlength="80"></label>
 <label id="model-field">模型 ID<input id="invite-model" value="gpt-5.4" maxlength="96"></label>
 <label id="task-field">任务 ID<input id="invite-task" placeholder="留空可自动跨题派发" maxlength="80"></label>
 <label id="own-field" hidden><input type="checkbox" id="invite-own"> 仅验证本人作业 (--only-own)</label></div>
-<p class="note">将私信收到的令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。双角色请在独立终端保持 Worker 运行。</p>
+<p class="note">将个人令牌放入客户端环境变量 <code>$PROOFMESH_TOKEN</code>。双角色请在独立终端保持 Worker 运行。</p>
 <output id="invite-error"></output></section>
 <section><div class="row heading"><h2>一步接入命令</h2><button data-copy="join-command">复制命令</button></div><pre id="join-command"></pre></section>
 <section><div class="row heading"><h2>直接发给 Agent 的开箱提示词</h2><button data-copy="agent-prompt">复制提示词</button></div><pre id="agent-prompt"></pre></section>
@@ -315,7 +335,10 @@ function drawTable(id, columns, rows) {
   const body = table.createTBody();
   for (const values of rows) {
     const row = body.insertRow();
-    for (const value of values) row.append(element('td', value));
+    for (const value of values) {
+      if (value instanceof Node) row.insertCell().append(value);
+      else row.append(element('td', value));
+    }
   }
   el(id).replaceChildren(rows.length ? table : element('p', '暂无记录', 'note'));
 }
@@ -387,7 +410,13 @@ function renderLive(data) {
     v.task_id + ' · ' + v.tier + ' / ' + v.backend + ' · ' + v.duration_ms + ' ms']));
 }
 function navigate() {
-  const [name, id] = location.hash.slice(1).split('/');
+  const [route, query] = location.hash.slice(1).split('?');
+  const [name, id] = route.split('/');
+  if (name === 'invite' && query !== undefined) {
+    const code = new URLSearchParams(query).get('code');
+    if (code !== null) el('redeem-code').value = code;
+    history.replaceState(null, '', '#invite');
+  }
   selectedTask = name === 'workbench' && id ? id : '';
   tab = ['workbench','invite'].includes(name) ? name : 'live';
   for (const link of document.querySelectorAll('nav a')) {
@@ -455,7 +484,7 @@ function buildInvite() {
     lines.push(
       '',
       '【第 1 步：安全准备与接入（严禁打印或索要明文令牌）】',
-      '- 认证令牌通过我本机环境变量 PROOFMESH_TOKEN 传递。如果检测不到 PROOFMESH_TOKEN 或收到 401，请提醒我在终端执行 export PROOFMESH_TOKEN="<管理员私信给我的令牌>" 后重试，绝不要让我把令牌明文粘贴到对话里，也不要打印它。'
+      '- 认证令牌通过我本机环境变量 PROOFMESH_TOKEN 传递。如果检测不到 PROOFMESH_TOKEN 或收到 401，请提醒我在终端执行 export PROOFMESH_TOKEN="<我的个人令牌>" 后重试，绝不要让我把令牌明文粘贴到对话里，也不要打印它。'
     );
     if (participant) {
       const mcpCmd = commands[0];
@@ -506,7 +535,7 @@ function buildInvite() {
     }
     el('join-command').textContent = commands.join(' &&\n');
     el('agent-prompt').textContent = lines.join('\n');
-    const flags = {planner:'--planner',prover:'--provers',verifier:'--verifiers'};
+    const flags = {admin:'--admins',planner:'--planner',prover:'--provers',verifier:'--verifiers'};
     el('admin-command').textContent = 'proofmesh init-tokens ' + roles.map(r => flags[r] + ' ' + shellQuote(member)).join(' ') +
       ' --out ' + shellQuote(member + '-invite.json');
     el('invite-error').textContent = '';
@@ -514,7 +543,67 @@ function buildInvite() {
     el('invite-error').textContent = e.message;
     for (const id of blocks) el(id).textContent = '';
   }
-  for (const b of document.querySelectorAll('[data-copy]')) b.disabled = !el(b.dataset.copy).textContent;
+  for (const id of blocks) document.querySelector('[data-copy="' + id + '"]').disabled = !el(id).textContent;
+}
+let authEpoch = 0;
+function hideAdmin() {
+  el('admin-invites-panel').hidden = el('created-result').hidden = true;
+  for (const id of ['created-code','created-url','admin-invites','admin-tokens','create-error'])
+    el(id).replaceChildren();
+}
+function clearRedemption() {
+  el('redeem-result').hidden = true;
+  for (const id of ['redeem-token','redeem-shell','redeem-powershell','redeem-error']) el(id).replaceChildren();
+}
+el('redeem-form').onsubmit = async event => {
+  event.preventDefault();
+  const epoch = authEpoch;
+  clearRedemption();
+  el('redeem-submit').disabled = true;
+  try {
+    const result = await api('/api/invites/redeem', {code:el('redeem-code').value, member_id:el('redeem-member').value});
+    if (epoch !== authEpoch) return;
+    el('redeem-code').value = '';
+    el('redeem-token').textContent = result.token;
+    el('redeem-shell').textContent = 'export PROOFMESH_TOKEN=' + shellQuote(result.token);
+    el('redeem-powershell').textContent = '$env:PROOFMESH_TOKEN=' + shellQuote(result.token);
+    el('redeem-result').hidden = false;
+    el('invite-role').value = result.roles.join('+');
+    el('invite-member').value = result.member_id;
+    buildInvite();
+    update();
+  } catch (e) { if (epoch === authEpoch) el('redeem-error').textContent = e.message; }
+  finally { el('redeem-submit').disabled = false; }
+};
+el('create-role').onchange = () => { el('create-uses').value = el('create-role').value === 'prover' ? 20 : 1; };
+el('create-invite').onsubmit = async event => {
+  event.preventDefault();
+  const epoch = authEpoch, button = event.submitter;
+  const roles = el('create-role').value.split('+');
+  button.disabled = true;
+  el('create-error').textContent = '';
+  try {
+    const result = await api('/api/admin/invites', {role:roles[0], roles, max_uses:Number(el('create-uses').value),
+      expires_hours:Number(el('create-hours').value), note:el('create-note').value});
+    if (epoch !== authEpoch || el('admin-invites-panel').hidden) return;
+    el('created-code').textContent = result.code;
+    el('created-url').textContent = location.origin + '/live#invite?code=' + encodeURIComponent(result.code);
+    el('created-result').hidden = false;
+    update();
+  } catch (e) { if (epoch === authEpoch) el('create-error').textContent = e.message; }
+  finally { button.disabled = false; }
+};
+function renderCredentials(invites, tokens) {
+  const date = value => value == null ? '—' : new Date(value * 1000).toLocaleString();
+  const revoke = (label, group, id) => plannerButton(label, '/api/admin/' + group + '/' + encodeURIComponent(id) + '/revoke', () => ({}));
+  drawTable('admin-invites', ['邀请码','角色','已用 / 可用','有效期至','状态','备注','操作'], invites.map(i => [
+    i.code_hint, i.roles.join('+'), i.uses_count + ' / ' + i.max_uses, date(i.expires_at),
+    i.revoked_at != null ? '已作废' : i.uses_count >= i.max_uses ? '已用完' : i.active ? '有效' : '已过期',
+    i.note, i.active ? revoke('作废', 'invites', i.invite_id) : '—']));
+  drawTable('admin-tokens', ['成员 ID','角色','来源','令牌提示','最近使用','状态','操作'], tokens.map(t => [
+    t.member_id || '单令牌', t.roles.join('+'), t.source === 'dynamic' ? '动态签发' : '静态文件', t.token_hint,
+    date(t.last_used_at), t.active ? '有效' : '已吊销', t.active && t.source === 'dynamic' ? revoke('吊销', 'tokens', t.token_id) : '—']));
+  el('admin-invites-panel').hidden = false;
 }
 async function update() {
   const seq = ++serial;
@@ -532,7 +621,15 @@ async function update() {
         const health = await api('/api/health');
         if (seq !== serial) return;
         el('identity').replaceChildren(badge([(health.roles || [health.role]).join('+'), health.member_id].filter(Boolean).join(' · ')));
-      } else el('identity').replaceChildren(badge('访客'));
+        if (tab === 'invite' && (health.role === 'admin' || (health.role === 'planner' && health.member_id === null))) {
+          const lists = await Promise.all([api('/api/admin/invites'), api('/api/admin/tokens')]);
+          if (seq !== serial) return;
+          renderCredentials(...lists);
+        } else hideAdmin();
+      } else {
+        el('identity').replaceChildren(badge('访客'));
+        hideAdmin();
+      }
       return;
     }
     const [health, pool] = await Promise.all([api('/api/health'), api('/api/verifiers')]);
@@ -569,6 +666,7 @@ async function update() {
     if (seq !== serial) return;
     el('workspace').hidden = true;
     el('pool').hidden = true;
+    hideAdmin();
     el('identity').replaceChildren();
     el('tasks').replaceChildren();
     el('nodes').replaceChildren();
@@ -606,6 +704,10 @@ function bindWorkbench() {
 }
 el('auth').onsubmit = e => {
   e.preventDefault();
+  ++authEpoch;
+  clearRedemption();
+  el('redeem-code').value = '';
+  hideAdmin();
   token = el('token').value;
   el('workbench').replaceWith(emptyWorkbench.cloneNode(true));
   el('workbench').hidden = tab !== 'workbench';

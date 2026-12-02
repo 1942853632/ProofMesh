@@ -162,20 +162,73 @@ def init_tokens(args):
             print("+".join(identity.get("roles", [identity["role"]])), identity["member_id"])
 
 
+def request_json(args, path, data=None):
+    if urlsplit(args.url).scheme not in {"http", "https"}:
+        raise ValueError("expected an HTTP(S) server URL")
+    headers = {"Authorization": "Bearer " + args.token} if args.token else {}
+    body = None
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(data).encode("utf-8")
+    request = Request(args.url.rstrip("/") + path, data=body, headers=headers)
+    with build_opener(import_gap.NoRedirect).open(request, timeout=30) as response:
+        return json.load(response)
+
+
+def manage_credentials(args):
+    invites = args.command == "invite"
+    resource = "invites" if invites else "tokens"
+    data = None
+    if args.action == "create":
+        roles = [args.role]
+        if args.also_verifier and args.role != "verifier":
+            roles.append("verifier")
+        data = dict(role=args.role, roles=roles, max_uses=args.max_uses, expires_hours=args.expires_hours, note=args.note)
+    if args.url:
+        path = "/api/admin/" + resource
+        if args.action == "revoke":
+            path += "/" + quote(args.identifier, safe="") + "/revoke"
+            data = {}
+        result = request_json(args, path, data)
+        if args.action == "create":
+            result["url"] = args.url.rstrip("/") + "/live#invite?code=" + quote(result["code"], safe="")
+    else:
+        with closing(ProofMeshDB(args.db)) as db:
+            service = ProofMeshService(db)
+            if args.action == "create":
+                result = service.create_invite(**data)
+            elif args.action == "list":
+                result = service.list_invites() if invites else service.list_member_tokens()
+            elif invites:
+                result = service.revoke_invite(args.identifier)
+            else:
+                result = service.revoke_member_token(args.identifier)
+    if args.json:
+        print_json(result)
+    elif args.action == "create":
+        print(result["invite_id"], result["code"])
+        if args.url:
+            print(result["url"])
+    else:
+        for item in result if isinstance(result, list) else [result]:
+            if invites:
+                print(item["invite_id"], item["code_hint"], "+".join(item["roles"]),
+                      f"{item['uses_count']}/{item['max_uses']}", "active" if item["active"] else "inactive")
+            else:
+                print(item["token_id"] or "static", item["member_id"] or "—", "+".join(item["roles"]),
+                      item["token_hint"], "active" if item["active"] else "revoked")
+
+
 def read_payload(args, resource=""):
     task = getattr(args, "task_id", None)
     if args.url:
-        if urlsplit(args.url).scheme not in {"http", "https"}:
-            raise ValueError("expected an HTTP(S) server URL")
         paths = {"live": "/api/cluster/live", "verifiers": "/api/verifiers", "leaderboard": "/api/leaderboard", "dispatch-queue": "/api/dispatch/queue"}
-        url = args.url.rstrip("/") + paths.get(resource, "/api/tasks")
+        path = paths.get(resource, "/api/tasks")
         if task is not None:
-            url += "/" + quote(task, safe="")
+            path += "/" + quote(task, safe="")
         if resource and task is not None:
-            url += "/" + resource
-        headers = {"Authorization": "Bearer " + args.token} if args.token else {}
-        with build_opener(import_gap.NoRedirect).open(Request(url, headers=headers), timeout=30) as response:
-            return json.load(response)
+            path += "/" + resource
+        return request_json(args, path)
     if not args.db.is_file():
         raise ValueError(f"database does not exist: {args.db}")
     with closing(ProofMeshDB(args.db)) as db:
@@ -369,6 +422,24 @@ def main(argv=None):
     p.add_argument("--force", action="store_true")
     p.add_argument("--print-secrets", action="store_true")
     p.set_defaults(run=init_tokens)
+    for group, actions in (("invite", ("create", "list", "revoke")), ("tokens", ("list", "revoke"))):
+        operations = commands.add_parser(group).add_subparsers(dest="action", required=True)
+        for action in actions:
+            p = operations.add_parser(action)
+            source = p.add_mutually_exclusive_group(required=True)
+            source.add_argument("--db", type=Path)
+            source.add_argument("--url")
+            p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+            p.add_argument("--json", action="store_true")
+            if action == "create":
+                p.add_argument("--role", choices=("prover", "planner", "verifier", "admin"), default="prover")
+                p.add_argument("--also-verifier", action="store_true")
+                p.add_argument("--max-uses", type=int, default=1)
+                p.add_argument("--expires-hours", type=float, default=48)
+                p.add_argument("--note", default="")
+            elif action == "revoke":
+                p.add_argument("identifier", metavar="invite_id" if group == "invite" else "token_id")
+            p.set_defaults(run=manage_credentials)
     for command, handler in (("status", status), ("export-merged", export_merged),
                              ("credits", credits), ("leaderboard", leaderboard), ("verifiers", verifiers),
                              ("dispatch-queue", dispatch_queue), ("live", live)):

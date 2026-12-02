@@ -1,0 +1,182 @@
+"""Durable invite issuance, redemption and bearer identities."""
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import time
+import unicodedata
+
+
+def clean_peer_text(value):
+    return "".join(c for c in value if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf"))
+
+
+def string(value, name, limit=160, *, empty=False):
+    if not isinstance(value, str) or (not empty and not value.strip()) or len(value.encode()) > limit:
+        raise ValueError(f"invalid {name} (maximum {limit} bytes)")
+    return value
+
+
+def member_identifier(value):
+    string(value, "member_id", 80)
+    if ":" in value:
+        raise ValueError("member_id cannot contain a colon")
+    return value
+
+
+def member_roles(identity):
+    roles = identity.get("roles", [identity.get("role")])
+    if (not isinstance(roles, list) or not roles
+            or any(role not in ("prover", "planner", "admin", "verifier") for role in roles)):
+        raise ValueError("invalid member roles")
+    roles = frozenset(roles)
+    primary = roles - {"verifier"}
+    if len(primary) > 1:
+        raise ValueError("conflicting primary roles")
+    role = next(iter(primary), "verifier")
+    if "role" in identity and identity["role"] != role:
+        raise ValueError("role must match the primary role")
+    return role, roles
+
+
+# Public snapshots can contain user-supplied labels. Both formats have fixed lengths.
+SECRET_PATTERN = re.compile(r"pmi_[A-Za-z0-9_-]{24}|pm_[A-Za-z0-9_-]{43}")
+INVITE_FIELDS = ("invite_id, code_hint, role, roles, max_uses, uses_count, expires_at, "
+                 "created_by, created_at, revoked_at, note")
+TOKEN_FIELDS = ("token_id, token_hint, member_id, role, roles, invite_id, "
+                "created_at, revoked_at, last_used_at")
+
+
+def digest(secret):
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def hint(secret):
+    return secret[:6] + "…" + secret[-4:]
+
+
+def metadata(row, now):
+    item = dict(row)
+    item["roles"] = json.loads(item["roles"])
+    item["active"] = item["revoked_at"] is None
+    if "max_uses" in item:
+        item["active"] &= (item["uses_count"] < item["max_uses"]
+                           and (item["expires_at"] is None or item["expires_at"] > now))
+    else:
+        item["source"] = "dynamic"
+    return item
+
+
+class InviteService:
+    def check_submission_credentials(self, payload):
+        """Keep credentials accidentally pasted into proof text or worker metadata out of the blackboard."""
+        text = json.dumps(payload, ensure_ascii=False)
+        if not SECRET_PATTERN.search(text):
+            return
+        with self.db.transaction(write=False) as conn:
+            for match in SECRET_PATTERN.finditer(text):
+                hashed = digest(match.group())
+                if conn.execute("""SELECT 1 FROM invite_codes WHERE code_hash=?
+                                   UNION ALL SELECT 1 FROM member_tokens WHERE token_hash=? LIMIT 1""",
+                                (hashed, hashed)).fetchone():
+                    raise ValueError("submitted data contains a ProofMesh credential")
+
+    def create_invite(self, *, role="prover", roles=None, max_uses=1, expires_hours=48, note="", created_by=None):
+        identity = {"role": role}
+        if roles is not None:
+            identity["roles"] = roles
+        role, roles = member_roles(identity)
+        if type(max_uses) is not int or not 1 <= max_uses <= 1000:
+            raise ValueError("max_uses must be an integer from 1 to 1000")
+        if expires_hours is not None and (type(expires_hours) not in (int, float) or not 0.01 <= expires_hours <= 720):
+            raise ValueError("expires_hours must be between 0.01 and 720")
+        note = clean_peer_text(string(note, "note", 240, empty=True))
+        if SECRET_PATTERN.search(note) or (created_by and SECRET_PATTERN.search(created_by)):
+            raise ValueError("invite metadata cannot contain credentials")
+        code = "pmi_" + secrets.token_urlsafe(18)
+        invite_id = "inv_" + secrets.token_hex(6)
+        now = time.time()
+        expiry = None if expires_hours is None else now + expires_hours * 3600
+        with self.db.transaction() as conn:
+            conn.execute("""INSERT INTO invite_codes
+                (invite_id,code_hash,code_hint,role,roles,max_uses,expires_at,created_by,created_at,note)
+                VALUES(?,?,?,?,?,?,?,?,?,?)""", (invite_id, digest(code), hint(code), role, json.dumps(sorted(roles)),
+                                                 max_uses, expiry, created_by, now, note))
+            row = conn.execute(f"SELECT {INVITE_FIELDS} FROM invite_codes WHERE invite_id=?", (invite_id,)).fetchone()
+            return dict(metadata(row, now), code=code)
+
+    def list_invites(self):
+        with self.db.transaction(write=False) as conn:
+            now = time.time()
+            return [metadata(row, now) for row in conn.execute(
+                f"SELECT {INVITE_FIELDS} FROM invite_codes ORDER BY created_at DESC, invite_id")]
+
+    def _revoke(self, table, fields, id_column, identifier):
+        with self.db.transaction() as conn:
+            now = time.time()
+            conn.execute(f"UPDATE {table} SET revoked_at=COALESCE(revoked_at,?) WHERE {id_column}=?", (now, identifier))
+            row = conn.execute(f"SELECT {fields} FROM {table} WHERE {id_column}=?", (identifier,)).fetchone()
+            if row is None:
+                raise KeyError(identifier)
+            return metadata(row, now)
+
+    def revoke_invite(self, invite_id):
+        return self._revoke("invite_codes", INVITE_FIELDS, "invite_id", invite_id)
+
+    def redeem_invite(self, code, member_id, *, reserved_members=()):
+        if not isinstance(code, str) or not code.strip():
+            raise ValueError("a non-empty invite code is required")
+        member_id = member_identifier(member_id).strip()
+        if SECRET_PATTERN.search(member_id):
+            raise ValueError("member_id cannot contain credentials")
+        with self.db.transaction() as conn:
+            now = time.time()
+            row = conn.execute("""SELECT invite_id,role,roles,created_by FROM invite_codes WHERE code_hash=?
+                AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND uses_count<max_uses""",
+                               (digest(code.strip()), now)).fetchone()
+            if row is None:
+                raise PermissionError("invalid, expired, or exhausted invite code")
+            if member_id in reserved_members or conn.execute(
+                    "SELECT 1 FROM member_tokens WHERE member_id=? AND revoked_at IS NULL", (member_id,)).fetchone():
+                raise FileExistsError("member_id is already registered")
+            conn.execute("UPDATE invite_codes SET uses_count=uses_count+1 WHERE invite_id=? AND uses_count<max_uses",
+                         (row["invite_id"],))
+            token_id = "tok_" + secrets.token_hex(6)
+            token = "pm_" + secrets.token_urlsafe(32)
+            token_hint = hint(token)
+            conn.execute("""INSERT INTO member_tokens
+                (token_id,token_hash,token_hint,member_id,role,roles,invite_id,created_by,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?)""", (token_id, digest(token), token_hint, member_id, row["role"], row["roles"],
+                                              row["invite_id"], row["created_by"], now))
+            return dict(ok=True, token=token, token_id=token_id, token_hint=token_hint, member_id=member_id,
+                        role=row["role"], roles=json.loads(row["roles"]), invite_id=row["invite_id"],
+                        notice="This token is shown only once. Save it in PROOFMESH_TOKEN.")
+
+    def authenticate_dynamic_token(self, secret):
+        hashed = digest(secret)
+        with self.db.transaction(write=False) as conn:
+            row = conn.execute("""SELECT token_hash,member_id,role,roles,last_used_at FROM member_tokens
+                               WHERE token_hash=? AND revoked_at IS NULL""", (hashed,)).fetchone()
+        if row is None or not hmac.compare_digest(row["token_hash"], hashed):
+            return None
+        now = time.time()
+        if row["last_used_at"] is None or now - row["last_used_at"] >= 30:
+            with self.db.transaction() as conn:
+                conn.execute("""UPDATE member_tokens SET last_used_at=? WHERE token_hash=? AND revoked_at IS NULL
+                                AND (last_used_at IS NULL OR last_used_at<=?)""", (now, hashed, now - 30))
+        return row["role"], frozenset(json.loads(row["roles"])), row["member_id"]
+
+    def list_member_tokens(self, *, static_identities=()):
+        with self.db.transaction(write=False) as conn:
+            now = time.time()
+            items = [metadata(row, now) for row in conn.execute(
+                f"SELECT {TOKEN_FIELDS} FROM member_tokens ORDER BY created_at DESC, token_id")]
+        for role, roles, member in static_identities:
+            items.append(dict(source="static", member_id=member, role=role, roles=sorted(roles),
+                              active=True, token_id=None, token_hint="static"))
+        return items
+
+    def revoke_member_token(self, token_id):
+        return self._revoke("member_tokens", TOKEN_FIELDS, "token_id", token_id)

@@ -27,7 +27,7 @@ codex mcp add proofmesh --url http://127.0.0.1:8765/mcp
 用 create_task 建题。演练可取 module_name=Conjectures.Demo.Solo，frozen_statement="2 + 2 ≤ 6"，子题 lowerStep 为 "2 + 2 ≤ 4"，upperStep 为 "4 ≤ 6"，glue_proof 为 "by exact Nat.le_trans lowerStep upperStep"。给子题用全新 ID，并同步修改胶水。把同一 task_id 给各窗口，通过 set_node_guidance 写下思路。每个窗口 claim_node 一个开放子题并 submit_proof；这两个例子的证明项都可用 "by decide"。主窗口也可以随时用 replan_node 直接证明或重拆节点，最后用 get_merged_proof 和 get_task_credits 取结果。
 ```
 
-邀请朋友时，保留同一数据库路径和任务 ID，等在途编译结束后，用 `--tokens-file` 重启同一个服务。给自己配置一个 planner 身份，给每位朋友分发各自的 prover 凭据。本地窗口改用自己的令牌，通过 Caddy HTTPS、Tailscale Serve 或私有 Tunnel 将同一服务提供给朋友。他们只需 MCP 地址、自己的令牌和任务 ID，就能认领同一棵树的开放节点。
+邀请朋友时，先用自己的数据库创建并兑换一枚 Admin 邀请，或使用现有管理员令牌。登录控制台生成成员邀请，再通过团队 HTTPS 地址分享。首次签发动态令牌后，本地窗口也需要令牌；请为自己的窗口配置对应成员身份。
 
 ## 角色 1：Prover（证明成员 · 5 分钟上手）
 
@@ -44,7 +44,7 @@ codex mcp add proofmesh --url http://127.0.0.1:8765/mcp
 - 任务范围：[留空表示由 Host 自动跨题派发；或填指定 task_id]
 
 【第 1 步：安全检查与注册 MCP（严禁打印明文令牌）】
-- 认证令牌由我的私有环境变量 PROOFMESH_TOKEN 提供。若未设置或收到 401，请提醒我在终端执行 export PROOFMESH_TOKEN="<管理员私信给我的令牌>"，绝不要让我把令牌明文发到聊天里，也不要打印它。
+- 认证令牌由我的私有环境变量 PROOFMESH_TOKEN 提供。若未设置或收到 401，请提醒我在终端执行 export PROOFMESH_TOKEN="<我的个人令牌>"，绝不要让我把令牌明文发到聊天里，也不要打印它。
 - 先检查当前会话是否已有 proofmesh MCP 工具；若尚未注册，执行：
   codex mcp add proofmesh --url "$PROOFMESH_URL" --bearer-token-env-var PROOFMESH_TOKEN
   注册后提醒我重开会话加载工具。
@@ -71,7 +71,7 @@ codex mcp add proofmesh --url http://127.0.0.1:8765/mcp
 - 原命题、导入与数学思路：[在这里粘贴 Lean 闭合命题、imports 和拆题方向]
 
 【第 1 步：安全检查与注册 MCP（严禁打印明文令牌）】
-- 我的 planner 令牌通过私有环境变量 PROOFMESH_TOKEN 提供。若未设置或收到 401，请提醒我在终端执行 export PROOFMESH_TOKEN="<管理员私信给我的令牌>"，绝不要让我把令牌明文发到聊天里。
+- 我的 planner 令牌通过私有环境变量 PROOFMESH_TOKEN 提供。若未设置或收到 401，请提醒我在终端执行 export PROOFMESH_TOKEN="<我的个人令牌>"，绝不要让我把令牌明文发到聊天里。
 - 若当前会话尚未加载 proofmesh MCP 工具，请执行：
   codex mcp add proofmesh --url "$PROOFMESH_URL" --bearer-token-env-var PROOFMESH_TOKEN
   并提醒我重开会话生效。
@@ -164,4 +164,4 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
 
 打开 Host 的 `/live#invite`，选择角色与客户端，填写成员 ID、实际模型 ID，以及可选的任务 ID。复制接入命令和 Agent 提示词。留空任务 ID 时，Prover 使用 `claim_next_node` 跨题领取。兼任 Verifier 的成员可在独立终端启动 Worker，勾选「仅验证本人作业」可生成 `--only-own` 参数。Cursor 的命令在项目目录配置 stdio 代理，需要先安装 ProofMesh。
 
-房主在私有终端执行生成的 `init-tokens` 命令，将新条目合入 Host 使用的令牌文件并重启服务，再私信分发。成员将令牌设为本机的 `PROOFMESH_TOKEN` 环境变量。房主可用 `proofmesh serve --tokens-file members.json --public-dashboard` 让访客直接看 `/live`。终端运行 `proofmesh live --url "$PROOFMESH_URL"` 查看在线人数、编译槽位与告警，追加 `--json` 可读取 `GET /api/cluster/live` 的完整快照。
+管理员登录「快速拉人加入」可创建邀请码，或在私有终端用 `proofmesh invite create --role prover --max-uses 20 --url "$PROOFMESH_URL"`。将返回的 `/live#invite?code=…` 链接发给团队。成员无需登录即可自选未注册的成员 ID，兑换后把仅展示一次的令牌设为本机 `PROOFMESH_TOKEN`。管理员在同页可作废邀请或吊销动态令牌，也可用 `proofmesh invite revoke` 和 `proofmesh tokens revoke`，均免重启。旧的静态名单接入命令仍在页面下方。房主可用 `proofmesh serve --tokens-file members.json --public-dashboard` 让访客直接看 `/live`。终端运行 `proofmesh live --url "$PROOFMESH_URL"` 查看在线人数、编译槽位与告警，追加 `--json` 可读取 `GET /api/cluster/live` 的完整快照。
