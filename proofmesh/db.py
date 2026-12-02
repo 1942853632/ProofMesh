@@ -134,7 +134,7 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 3, created_at REAL NOT NULL, started_at REAL,
     trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE')),
-    completed_at REAL, result_json TEXT, preferred_member_id TEXT, affinity_until REAL
+    completed_at REAL, result_json TEXT, preferred_member_id TEXT, affinity_until REAL, expires_at REAL
 );
 CREATE INDEX IF NOT EXISTS vjobs_status_backend ON verification_jobs(status,backend,created_at);
 CREATE INDEX IF NOT EXISTS vjobs_lease ON verification_jobs(lease_expires_at) WHERE status='CLAIMED';
@@ -204,6 +204,8 @@ class ProofMeshDB:
                 conn.execute("ALTER TABLE verification_jobs ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE'))")
                 conn.execute("UPDATE verification_jobs SET trust_tier='DRAFT' WHERE kind='L1' AND allow_sorry=1")
                 conn.execute("UPDATE verification_jobs SET preferred_member_id=NULL,affinity_until=NULL WHERE trust_tier='AUTHORITATIVE'")
+            if "expires_at" not in job_columns:
+                conn.execute("ALTER TABLE verification_jobs ADD COLUMN expires_at REAL")
             if "source" in job_columns:
                 conn.execute("""UPDATE verification_jobs SET source='' WHERE status IN ('DONE','FAILED','EXPIRED')
                                 AND source!=''""")
@@ -287,11 +289,12 @@ class ProofMeshDB:
             retried = conn.execute("""UPDATE verification_jobs SET status='QUEUED', worker_id=NULL,
                 worker_member_id=NULL, lease_expires_at=NULL, affinity_until=NULL WHERE status='CLAIMED' AND lease_expires_at<=?
                 AND attempts<max_attempts""", (now,)).rowcount
-            exhausted = conn.execute("""SELECT job_id,kind,backend FROM verification_jobs WHERE status='CLAIMED'
-                AND lease_expires_at<=? AND attempts>=max_attempts""", (now,)).fetchall()
+            exhausted = conn.execute("""SELECT job_id,kind,backend FROM verification_jobs
+                WHERE (status='CLAIMED' AND lease_expires_at<=? AND attempts>=max_attempts)
+                   OR (status='QUEUED' AND expires_at IS NOT NULL AND expires_at<=?)""", (now, now)).fetchall()
             for job in exhausted:
                 backend = "docker" if job["kind"] == "L2" else job["backend"]
-                result = VerifyResult.failure(backend, "verification job lease expired after max attempts")
+                result = VerifyResult.failure(backend, "verification job expired before completion")
                 conn.execute("""UPDATE verification_jobs SET status='EXPIRED', source='', completed_at=?, result_json=?
                     WHERE job_id=?""", (now, json.dumps(asdict(result)), job["job_id"]))
             if retried or exhausted:

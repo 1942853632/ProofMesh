@@ -175,8 +175,8 @@ def test_legacy_workers_cannot_claim_lean_l1():
 
     with closing(ProofMeshDB(":memory:")) as db:
         pool = RemoteVerifier(db)
-        pool.record_heartbeat("legacy", trusted=True, backend="lean", worker_version="2.7.0")
-        with pytest.raises(ValueError, match="v2.8.0"):
+        pool.record_heartbeat("legacy", trusted=True, backend="lean", worker_version="2.9.0")
+        with pytest.raises(ValueError, match="v2.10.0"):
             pool.claim_job("legacy", trusted=True, backend="lean", kinds=["L1", "AXIOMS"])
 
 

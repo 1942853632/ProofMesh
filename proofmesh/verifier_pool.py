@@ -154,11 +154,13 @@ class RemoteVerifier(VerificationChecks):
                     kinds = (json.loads(row["capabilities"]).get("kinds") for row in workers)
                     if any(isinstance(supported, list) and kind in supported for supported in kinds):
                         affinity_until = now + self.affinity_grace_seconds
+                expires_at = now + (self.l2_timeout if l2 else self.l1_timeout) + 60
                 conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
-                    allow_sorry,target_module,allowed_imports,audit_target,created_at,preferred_member_id,affinity_until,trust_tier)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    allow_sorry,target_module,allowed_imports,audit_target,created_at,preferred_member_id,affinity_until,trust_tier,expires_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (job_id, kind, self.backend, source, signature, allow_sorry, target_module,
-                     json.dumps(allowed_imports), audit_target, now, requester, affinity_until, "DRAFT" if draft else "AUTHORITATIVE"))
+                     json.dumps(allowed_imports), audit_target, now, requester, affinity_until,
+                     "DRAFT" if draft else "AUTHORITATIVE", expires_at))
             self._cond.notify_all()
             while True:
                 with self.db.transaction() as conn:
@@ -231,11 +233,11 @@ class RemoteVerifier(VerificationChecks):
                 worker = touched.fetchone()
                 if worker is None:
                     raise ValueError("worker_id registered to another member")
-            # Earlier workers ignore L1 audit targets and run directly on the host.
-            if backend == "lean" and (parse_semver(worker["worker_version"]) or ()) < (2, 8, 0):
+            # Earlier workers lack v2.10.0 minimal bwrap rootfs isolation and kernel cgroup enforcement.
+            if backend == "lean" and (parse_semver(worker["worker_version"]) or ()) < (2, 10, 0):
                 kinds = [kind for kind in kinds if kind == "L2"]
                 if not kinds:
-                    raise ValueError("Lean L1 requires a heartbeat from a v2.8.0 or newer worker")
+                    raise ValueError("Lean L1 requires a heartbeat from a v2.10.0 or newer worker")
             slots = ",".join("?" for _ in kinds)
             while not self._closed:
                 self.db.reclaim_expired_verification_jobs()
