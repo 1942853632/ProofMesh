@@ -10,7 +10,7 @@ from suite_helpers import case_context
 
 from proofmesh import cli, server
 from proofmesh.db import ProofMeshDB
-from proofmesh.model_tiers import classify_model, load_tier_overrides, tier_distance
+from proofmesh.model_tiers import classify_model, load_tier_overrides, tier_distance, validate_tier_overrides
 from proofmesh.service import ProofMeshService, authenticated_as
 from proofmesh.verifier import Verifier
 from test_v02_ops import team_server
@@ -43,6 +43,35 @@ def test_catalog_and_fallbacks():
             assert result["benchmark_sources"] == ["FrontierMath v2 (Epoch AI)", "MathArena (ETH Zurich)"]
     assert classify_model("Google/Gemini_Neon-medium")["canonical_model"] == "gemini-4-neon"
     assert classify_model("tencent-hunyuan-hy")["canonical_model"] == "hy4-preview"
+
+
+def test_unknown_variants_cannot_inherit_a_stronger_tier():
+    for model in ["gpt-6.2-astra-mini", "gpt-6.2-astra-preview", "gemini-4-neon-lite", "claude-opus-5-5-turbo",
+                  "claude-opus-4-8-mini", "gpt-6.1-sol-turbo", "deepseek-v4-pro-max-mini", "kimi-k3-mini",
+                  "gpt-6.1-terra-x"]:
+        assert classify_model(model)["tier"] == "U", model
+    for model, tier in [("deepseek-flash-preview", "C"), ("deepseek-v4.2-flash", "C"), ("kimi-k3.1-pro-preview", "B"),
+                        ("gemini-3-pro-preview", "B"), ("gpt-5.6", "B"), ("claude-opus-5-preview", "B"),
+                        ("claude-opus-5-1", "B"), ("kimi-k3.2-turbo-pro", "B"), ("gemini-3-pro-exp", "B"),
+                        ("claude-sonnet-5-1", "C")]:
+        assert classify_model(model)["tier"] == tier, model
+    for model, tier in [("claude-opus-5-5", "S"), ("claude-opus-5", "B"), ("deepseek-v4-pro-max", "A"),
+                        ("deepseek-v4-pro", "B"), ("claude-opus-4-8", "A")]:
+        assert classify_model(model)["tier"] == tier, model
+
+
+def test_override_keys_keep_their_variant_scope():
+    overrides = validate_tier_overrides({"deepseek-*-max": "S", "claude-*-max": "A"})
+    assert overrides == {"deepseek-*-max": "S", "claude-*-max": "A"}
+    assert classify_model("deepseek-v4-pro-max", overrides)["tier"] == "S"
+    assert classify_model("deepseek-v4-pro", overrides)["tier"] == "B"
+    assert classify_model("claude-opus-4-8", overrides)["tier"] == "A"
+    assert classify_model("claude-opus-5", overrides)["tier"] == "B"
+    # An exact key carrying an effort suffix is unreachable, because model_id canonicalization strips
+    # it, so it is rejected instead of silently doing nothing while the catalog lists it as S.
+    with pytest.raises(ValueError, match="canonical model name"):
+        validate_tier_overrides({"gpt-6.2-astra-high": "C"})
+    assert classify_model("gpt-6.2-astra")["tier"] == "S"
 
 
 def test_host_overrides_cli_and_unknown_distance(tmp_path, monkeypatch, capsys):

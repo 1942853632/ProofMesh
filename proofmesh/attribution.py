@@ -43,6 +43,10 @@ def normalize_model_id(value):
 
 def infer_model_family(model_id, explicit_family="unknown"):
     if explicit_family != "unknown":
+        # A self-reported family reaches the blackboard, credits and leaderboards,
+        # so it gets the same character set and length check as a model_id.
+        if not isinstance(explicit_family, str) or not MODEL_ID.fullmatch(explicit_family):
+            raise ValueError("invalid model_family")
         return explicit_family
     name = model_id.lower().rsplit("/", 1)[-1]
     if re.match(r"o[134](?:$|[-. ])", name):
