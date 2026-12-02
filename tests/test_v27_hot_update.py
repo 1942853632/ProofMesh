@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -66,13 +67,17 @@ def test_upgrade_subprocesses(pip_status, check_status, version, ok):
 
     def runner(cmd, **options):
         calls.append(cmd)
-        assert options["capture_output"] and options["text"] and not options["check"]
+        assert not options.get("capture_output") and not options["check"]
+        assert options["stdout"] not in (None, subprocess.PIPE) and options["stderr"] not in (None, subprocess.PIPE)
         assert not options.get("shell")
         if len(calls) == 1:
-            return subprocess.CompletedProcess(cmd, pip_status, "", "pip unavailable")
+            options["stderr"].write(b"pip unavailable")
+            return subprocess.CompletedProcess(cmd, pip_status)
         assert Path(options["cwd"]).is_dir() and not list(Path(options["cwd"]).iterdir())
         assert "PYTHONPATH" not in options["env"]
-        return subprocess.CompletedProcess(cmd, check_status, version + "\n", "import failed")
+        options["stdout"].write((version + "\n").encode("utf-8"))
+        options["stderr"].write(b"import failed")
+        return subprocess.CompletedProcess(cmd, check_status)
 
     result = updater.perform_upgrade("v2.7.0", python_executable="py", runner=runner)
     assert result["ok"] is ok and result["previous_version"] == __version__ and result["target_version"] == "2.7.0"
@@ -281,3 +286,122 @@ def test_restart_preserves_worker_arguments(monkeypatch, platform, tmp_path):
     (command, child_env), = calls
     assert command == [sys.executable, "-m", "proofmesh.cli", "verifier-worker", *argv]
     assert "PYTHONPATH" not in child_env and child_env["PYTHONSAFEPATH"] == "1"
+
+
+@pytest.mark.parametrize("blocked_stage", ["install", "version"])
+def test_upgrade_bounds_subprocess_wait(monkeypatch, blocked_stage):
+    monkeypatch.setattr(updater, "INSTALL_TIMEOUT", .05)
+    monkeypatch.setattr(updater, "VERSION_CHECK_TIMEOUT", .05)
+    calls = []
+
+    def runner(command, **options):
+        stage = "install" if not calls else "version"
+        calls.append(stage)
+        if stage == blocked_stage:
+            # Forward the production output-capture options to a real sleeping child.
+            return subprocess.run([sys.executable, "-c", "import time; time.sleep(.3)"], **options)
+        return subprocess.CompletedProcess(command, 0, "2.7.0\n", "")
+
+    result = updater.perform_upgrade("2.7.0", runner=runner)
+    assert not result["ok"] and "timed out" in result["error"]
+    assert calls == (["install"] if blocked_stage == "install" else ["install", "version"])
+    instance = worker.VerifierWorker("http://localhost", backend="mock", auto_update=True,
+                                    upgrader=lambda *args, **kwargs: result)
+    instance._pending_update = "9.0.0"
+    instance._drain_and_upgrade()
+    assert instance._pending_update is None and not instance.stop_event.is_set()
+    assert instance._update_cooldown_until > time.monotonic()
+    requests = []
+
+    def post(path, *args, **kwargs):
+        requests.append(path)
+        return {"job": None}
+
+    monkeypatch.setattr(instance, "_post", post)
+    assert instance.run_once() is False
+    assert requests == ["jobs/claim"]
+
+
+@pytest.mark.parametrize("blocked_stage", ["install", "version"])
+def test_upgrade_timeout_does_not_wait_for_descendant_handles(monkeypatch, tmp_path, blocked_stage):
+    """A descendant holding inherited stdout/stderr handles must not block timeout recovery."""
+    monkeypatch.setattr(updater, "INSTALL_TIMEOUT", 1.0)
+    monkeypatch.setattr(updater, "VERSION_CHECK_TIMEOUT", 1.0)
+    ready_file = tmp_path / f"{blocked_stage}.ready"
+    done_file = tmp_path / f"{blocked_stage}.done"
+    descendant_script = (
+        "import os, pathlib, sys, time; "
+        "sys.stdout.write('descendant-out\\n'); sys.stdout.flush(); "
+        "sys.stderr.write('descendant-err\\n'); sys.stderr.flush(); "
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8'); "
+        "time.sleep(5.0); "
+        "pathlib.Path(sys.argv[2]).write_text('done', encoding='utf-8')"
+    )
+    child_script = (
+        "import subprocess, sys, time; "
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2], sys.argv[3]]); "
+        "time.sleep(5.0)"
+    )
+    calls = []
+
+    def runner(command, **options):
+        stage = "install" if not calls else "version"
+        calls.append(stage)
+        if stage == blocked_stage:
+            # Preserve the exact production output-capture kwargs from perform_upgrade.
+            return subprocess.run(
+                [sys.executable, "-c", child_script, descendant_script, str(ready_file), str(done_file)],
+                **options,
+            )
+        return subprocess.CompletedProcess(command, 0, "2.7.0\n", "")
+
+    outcome = {}
+    requests = []
+
+    def run_flow():
+        try:
+            result = updater.perform_upgrade("2.7.0", runner=runner)
+            outcome["result"] = result
+            instance = worker.VerifierWorker("http://localhost", backend="mock", auto_update=True,
+                                            upgrader=lambda *args, **kwargs: result)
+            instance._pending_update = "9.0.0"
+            instance._drain_and_upgrade()
+
+            def post(path, *args, **kwargs):
+                requests.append(path)
+                return {"job": None}
+
+            instance._post = post
+            outcome["run_once"] = instance.run_once()
+            outcome["pending"] = instance._pending_update
+            outcome["stopped"] = instance.stop_event.is_set()
+            outcome["cooldown_until"] = instance._update_cooldown_until
+            outcome["descendant_done_at_resume"] = done_file.exists()
+        except BaseException as exc:
+            outcome["exc"] = exc
+
+    started = time.monotonic()
+    thread = threading.Thread(target=run_flow, daemon=True)
+    thread.start()
+    try:
+        # Outer cap shorter than the descendant's 5s sleep; fails fast if timeout blocks on pipe EOF.
+        thread.join(timeout=3.0)
+        elapsed = time.monotonic() - started
+        assert not thread.is_alive(), f"upgrade timeout hung past outer 3.0s cap ({blocked_stage})"
+        assert "exc" not in outcome, repr(outcome.get("exc"))
+        assert ready_file.exists(), "descendant process did not start before timeout"
+        assert not outcome["descendant_done_at_resume"], "worker resumed only after descendant exited"
+        assert elapsed < 4.5
+        result = outcome["result"]
+        assert not result["ok"] and "timed out" in result["error"]
+        assert calls == (["install"] if blocked_stage == "install" else ["install", "version"])
+        assert outcome["pending"] is None and not outcome["stopped"]
+        assert outcome["cooldown_until"] > time.monotonic()
+        assert outcome["run_once"] is False and requests == ["jobs/claim"]
+    finally:
+        if ready_file.exists():
+            try:
+                pid = int(ready_file.read_text(encoding="utf-8").strip())
+                os.kill(pid, signal.SIGTERM)
+            except (OSError, ValueError):
+                pass

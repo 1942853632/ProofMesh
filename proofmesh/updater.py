@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 from . import __version__
 
 DEFAULT_UPGRADE_REPO = "https://github.com/zhu-chen/ProofMesh.git"
+INSTALL_TIMEOUT = 600
+VERSION_CHECK_TIMEOUT = 30
 SEMVER = re.compile(r"v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", re.ASCII)
 
 
@@ -60,6 +62,29 @@ def build_upgrade_spec(target_version, source=None):
     return f"git+{repo}@v{ver}"
 
 
+def _read_temp_output(stream):
+    stream.seek(0)
+    return stream.read().decode("utf-8", errors="replace")
+
+
+def _run_bounded(run, cmd, *, timeout, cwd=None, env=None):
+    """Run a command with file-backed output capture so timeouts never wait on descendant pipes."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        options = dict(stdout=out, stderr=err, timeout=timeout, check=False)
+        if cwd is not None:
+            options["cwd"] = cwd
+        if env is not None:
+            options["env"] = env
+        completed = run(cmd, **options)
+        stdout = completed.stdout if completed.stdout is not None else _read_temp_output(out)
+        stderr = completed.stderr if completed.stderr is not None else _read_temp_output(err)
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", errors="replace")
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", errors="replace")
+        return subprocess.CompletedProcess(cmd, completed.returncode, stdout, stderr)
+
+
 def perform_upgrade(target_version, *, source=None, python_executable=None, runner=None):
     run = runner or subprocess.run
     py = python_executable or sys.executable
@@ -69,17 +94,17 @@ def perform_upgrade(target_version, *, source=None, python_executable=None, runn
         target = None if target_version is None else normalize_version(target_version)
         result["target_version"] = target
         spec = result["spec"] = build_upgrade_spec(target, source)
-        options = dict(capture_output=True, text=True, check=False)
-        installed = run([py, "-m", "pip", "install", "--quiet", "--upgrade", spec], **options)
+        installed = _run_bounded(run, [py, "-m", "pip", "install", "--quiet", "--upgrade", spec],
+                                 timeout=INSTALL_TIMEOUT)
         if installed.returncode:
             result["error"] = installed.stderr.strip() or f"pip exited with {installed.returncode}"
             return result
         # Import the installed distribution even when invoked from a source checkout.
         env = os.environ.copy()
         env.pop("PYTHONPATH", None)
-        with tempfile.TemporaryDirectory() as cwd:
-            checked = run([py, "-c", "import proofmesh; print(proofmesh.__version__)"],
-                          cwd=cwd, env=env, **options)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as cwd:
+            checked = _run_bounded(run, [py, "-c", "import proofmesh; print(proofmesh.__version__)"],
+                                   cwd=cwd, env=env, timeout=VERSION_CHECK_TIMEOUT)
         if checked.returncode:
             result["error"] = checked.stderr.strip() or "installed version check failed"
             return result
