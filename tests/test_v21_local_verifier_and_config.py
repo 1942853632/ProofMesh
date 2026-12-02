@@ -275,7 +275,7 @@ def test_config_resolution_and_validation(layout, tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         local_config.load_verifier_config()
     assert local_config.load_verifier_config(first)["worker_id"] == "first"
-    secret = secrets.token_urlsafe()
+    secret = "pm_" + secrets.token_urlsafe()
     first.write_text(json.dumps({"token": secret}))
     first.chmod(0o644)
     with pytest.raises(ValueError, match="private"):
