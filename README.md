@@ -130,9 +130,23 @@ proofmesh serve --db team.sqlite3 --tokens-file team-tokens.json --verifier-back
 
 ### 按模型能力派发
 
-ProofMesh 2.5 的 Host 以 MathArena（ETH Zurich）、FrontierMath（Epoch AI）和 Goldbach.tech Lean 4 为分级参考。随版本发布的 S/A/B/C 目录分别代表前沿攻坚、强证明、常规证明和机械工作，未收录且无法匹配的模型归 U。运行 `proofmesh tiers` 查看完整目录，或用 `proofmesh tiers gpt-6.2-astra deepseek-flash --json` 分类。查询运行中的 Host 可加 `--url "$BASE"`。
+ProofMesh 2.6 的 Host 以 FrontierMath v2（Epoch AI）和 MathArena（ETH Zurich）为分级参考。随版本发布的 S/A/B/C 目录分别代表前沿攻坚、强证明、常规证明和机械工作，C 档以 deepseek-flash 为下限。低于下限及未分类模型归 U，设置 `min_tier="C"` 即可限制领取资格。运行 `proofmesh tiers` 查看完整目录，或用 `proofmesh tiers gpt-6.2-astra deepseek-flash --json` 分类。查询运行中的 Host 可加 `--url "$BASE"`。
 
 Planner 可在 `child_specs` 中用 `{"difficulty":"hard","min_tier":"A"}` 标记瓶颈，或在工作台点击「调整分级」。常规展开可设为 `chore`。Prover 认领时传实际的 `model_id`。Host 优先派发难度匹配的节点，最低档位允许时也会跨档派发。
+
+### 处理卡住的节点
+
+同一版本的失败报告会影响路由。常规节点连续积累两条不同失败记录后，较低档模型再次报告策略受阻、超时或内存耗尽，可触发升档。需要修改证明树时，Host 把节点标为 `NEEDS_REPLAN`，并在任务公告中写入触发原因。
+
+Prover 可用 `propose_replan` 提交新胶水、保留的直属子节点和建议新增的子命题。Lean L1 验证通过后，Planner 可在工作台查看理由并点击「采纳重拆」或「拒绝」。已保留子树的证明与署名继续计入贡献榜。每个节点最多重拆五次。
+
+```sh
+proofmesh planner-watch --url "$BASE" --once --json
+proofmesh proposals list --url "$BASE" --task-id "$TASK_ID" --status PENDING --json
+proofmesh proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID"
+```
+
+`planner-watch` 默认每 15 秒检查一次。用 `--on-event-cmd` 指定本地程序，它从环境变量 `PROOFMESH_WATCH_EVENT_JSON` 读取待处理节点和提案 ID。上述命令也可用 `--db team.sqlite3` 操作本地黑板。
 
 用 `proofmesh status --db team.sqlite3` 查看任务 ID。任务合并后可用 `proofmesh export-merged "$TASK_ID" --db team.sqlite3 --check-axioms --out Proof.lean` 导出经 Lean 公理检查的源码。远程操作可把 `--db team.sqlite3` 换成 `--url "$BASE"`，并通过环境变量 `PROOFMESH_TOKEN` 提供令牌。控制台显示最近验证耗时和峰值内存，Planner 可直接设置指导或释放租约。
 

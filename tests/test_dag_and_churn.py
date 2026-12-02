@@ -91,12 +91,22 @@ def test_recursive_refinement_atomicity_and_handoff(service):
     assert source.index("namespace ProofMesh.Node_aa") < source.index("theorem " + MODULE)
 
 
+def seed_legacy_failures(service, count):
+    with service.db.transaction() as conn:
+        conn.executemany("""INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,
+            tried_approach,lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest)
+            VALUES('root',1,'LOCAL_STUCK',?,?,?,'agent thinks False','','unknown','','')""",
+            ((str(i), "a" * 240, "E" * 300) for i in range(count)))
+
+
 def test_top_k_dedup_size_and_provenance(service):
-    for i in range(8):
-        service.claim_node("root", "a")
-        service.report_failure("root", "a", "LOCAL_STUCK", "attempt" * 100, str(min(i, 5)),
-                               lean_error_digest="E" * 1200, verifiable_fact="agent thinks False")
-    cache = service.claim_node("root", "b")["negative_cache"]
+    # A migrated v2.5 cache can already exceed the new three-failure circuit breaker.
+    seed_legacy_failures(service, 6)
+    service.claim_node("root", "a")
+    result = service.report_failure("root", "a", "LOCAL_STUCK", "attempt" * 100, "5",
+                                    lean_error_digest="E" * 1200, verifiable_fact="agent thinks False")
+    assert result["replan_triggered"]
+    cache = service.get_task_overview("toy")["nodes"][0]["negative_cache"]
     assert [r["strategy_fingerprint"] for r in cache] == ["5", "4", "3", "2"]
     for r in cache:
         assert not any(r["[COMPILER-VERIFIED]"].values())
@@ -120,7 +130,7 @@ def test_trusted_evidence_is_from_own_attempt(service, monkeypatch):
     assert entry["[COMPILER-VERIFIED]"]["lean_error_digest"] == "actual diagnostic"
     assert entry["[AGENT-HYPOTHESIS]"]["lean_error_digest"] == "my guess"
     service.report_failure("root", "b", "LOCAL_STUCK", "second")
-    assert not any(service.claim_node("root", "a")["negative_cache"][0]["[COMPILER-VERIFIED]"].values())
+    assert not any(service.claim_node("root", "a", model_id="gpt-6")["negative_cache"][0]["[COMPILER-VERIFIED]"].values())
 
 
 def test_circuit_breaker_counts_families_not_reports(service):
@@ -157,12 +167,11 @@ def test_votes_stay_on_their_node_version(service):
 def test_failure_storage_cap_preserves_breaker_vote(service):
     service.claim_node("root", "first", "alpha")
     service.report_failure("root", "first", "STATEMENT_FALSE", "first vote")
-    for i in range(33):
-        service.claim_node("root", "visitor")
-        service.report_failure("root", "visitor", "LOCAL_STUCK", f"attempt {i}")
-    assert service.db.conn.execute("SELECT COUNT(*) FROM negative_cache").fetchone()[0] == 32
+    seed_legacy_failures(service, 33)
     service.claim_node("root", "second", "beta")
-    assert service.report_failure("root", "second", "STATEMENT_FALSE", "second vote")["status"] == "NEEDS_REPLAN"
+    result = service.report_failure("root", "second", "STATEMENT_FALSE", "second vote")
+    assert result["status"] == "NEEDS_REPLAN" and "STATEMENT_FALSE" in result["replan_reason"]
+    assert service.db.conn.execute("SELECT COUNT(*) FROM negative_cache").fetchone()[0] == 32
 
 
 def test_slow_compiler_renews_one_second_lease(service, monkeypatch):

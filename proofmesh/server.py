@@ -133,6 +133,12 @@ class Handler(BaseHTTPRequestHandler):
                     model_family=query.get("model_family", ["unknown"])[0], required_tags=query.get("required_tags"),
                     limit=int(query.get("limit", ["50"])[0]), model_id=query.get("model_id", ["unknown"])[0]))
             if parts[:2] == ["api", "tasks"]:
+                if len(parts) == 4 and parts[3] == "proposals":
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if query.keys() - {"status"} or len(query.get("status", [])) > 1:
+                        raise ValueError("invalid proposals query")
+                    with authenticated_as(self.role, self.member_id, self.roles):
+                        return self.reply(200, service.list_replan_proposals(parts[2], query.get("status", [None])[0]))
                 if len(parts) == 4 and parts[3] == "notes":
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                     if query.keys() - {"limit", "since_id", "kind", "node_id"} or any(len(v) != 1 for v in query.values()):
@@ -164,18 +170,20 @@ class Handler(BaseHTTPRequestHandler):
         create_invite = path == "/api/admin/invites"
         node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release|routing)", path)
         policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
+        proposals = re.fullmatch(r"/api/tasks/([^/]+)/proposals", path)
+        review = re.fullmatch(r"/api/tasks/([^/]+)/proposals/([^/]+)/review", path)
         notes_route = re.fullmatch(r"/api/tasks/([^/]+)/notes", path)
         job_route = re.fullmatch(r"/api/verifiers/jobs/([^/]+)/(heartbeat|complete)", path)
         worker_route = path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim") or job_route
         if (path not in ("/mcp", "/api/tasks") and not
-                (node_route or policy_route or notes_route or worker_route or redeem or create_invite or revoke)):
+                (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or create_invite or revoke)):
             return self.reply(404, {"error": "not found"})
         if worker_route:
             if self.roles.isdisjoint({"verifier", "admin"}) and (self.role, self.member_id) != ("planner", None):
                 return self.reply(403, {"error": "verifier role required"})
             if getattr(self.server.service.verifier, "mode", "local") != "remote":
                 return self.reply(400, {"error": "remote verifier mode required"})
-        elif not redeem and not notes_route and path != "/mcp" and self.role not in ("planner", "admin"):
+        elif not redeem and not notes_route and not proposals and path != "/mcp" and self.role not in ("planner", "admin"):
             return self.reply(403, {"error": "planner role required"})
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "expected application/json"})
@@ -203,6 +211,22 @@ class Handler(BaseHTTPRequestHandler):
                 method = service.revoke_invite if revoke[1] == "invites" else service.revoke_member_token
                 return self.reply(200, method(revoke[2]))
             service.check_submission_credentials(data)
+            if proposals or review:
+                if not isinstance(data, dict):
+                    raise ValueError("expected proposal arguments")
+                with authenticated_as(self.role, self.member_id, self.roles):
+                    with service.db.transaction(write=False) as conn:
+                        if review:
+                            scoped = conn.execute("SELECT 1 FROM replan_proposals WHERE task_id=? AND proposal_id=?",
+                                                  review.groups()).fetchone()
+                        else:
+                            scoped = conn.execute("SELECT 1 FROM nodes WHERE task_id=? AND node_id=?",
+                                                  (proposals[1], data["target_node_id"])).fetchone()
+                        if not scoped:
+                            raise KeyError("unknown target")
+                    if review:
+                        return self.reply(200, service.review_replan_proposal(review[2], **data))
+                    return self.reply(201, service.propose_replan(**data))
             if notes_route:
                 if not isinstance(data, dict) or data.keys() - {"content", "kind", "node_id", "agent_id"}:
                     raise ValueError("invalid note arguments")

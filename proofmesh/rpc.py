@@ -11,6 +11,8 @@ from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
 from .service import ProofMeshService, authenticated_as
 
 PROVER_TOOLS = {
+    "propose_replan": "Submit checked replacement glue with 1–8 retained and new children for planner review.",
+    "list_replan_proposals": "List a task's replan proposals, optionally filtered by review status.",
     "get_model_tiers": "Read the Host math-capability catalog and optionally classify a model_id.",
     "post_note": "Share a task-wide mathematical hint, blocker or question. Planners and admins can broadcast guidance.",
     "list_notes": "Read chronological task notes, optionally filtered by kind, node and exclusive note ID cursor.",
@@ -25,13 +27,14 @@ PROVER_TOOLS = {
     "renew_lease": "Renew your rolling inactivity lease without spending a draft verification attempt.",
 }
 PLANNER_TOOLS = {
+    "review_replan_proposal": "Approve and apply a pending proposal, or reject it with a review note.",
     "set_node_routing": "Set difficulty, minimum and preferred model tier. Omitted fields are preserved.",
     "get_cluster_verifiers": "Inspect verifier workers, capacity and verification jobs.",
     "get_dispatch_queue": "Inspect the host dispatch ranking for a model family and tags.",
     "update_task_policy": "Update task ownership, collaboration and dispatch settings.",
     "get_task_overview": "Inspect the proof DAG, leases, authoritative guidance and current failure history.",
     "create_task": "Create a frozen theorem, optionally with 1–8 children and checked glue.",
-    "replan_node": "Replace a subtree with an open node, 1–8 children and glue, or a strictly checked proof.",
+    "replan_node": "Retain active direct children with keep_children, or replace a subtree with an open node, 1–8 children and glue, or a strictly checked proof.",
     "force_release_node": "Release a leased node immediately, preserving its checkpoint.",
     "set_node_guidance": "Set or clear authoritative mathematical guidance on a node (4096 UTF-8 bytes).",
     "get_merged_proof": "Fetch the assembled proof, merge status and diagnostics.",
@@ -61,8 +64,14 @@ def tool_definition(name):
             continue
         schema = {"type": "string"}
         if key == "child_specs":
-            bounds = (2, 4) if name == "submit_refinement" else (1, 8)
+            bounds = (2, 4) if name == "submit_refinement" else (0 if name in ("propose_replan", "replan_node") else 1, 8)
             schema = {"type": "array", "items": CHILD_SCHEMA, "minItems": bounds[0], "maxItems": bounds[1]}
+        elif key == "keep_children":
+            schema = {"type": "array", "items": {"type": "string"}, "maxItems": 8, "uniqueItems": True}
+        elif key == "decision":
+            schema["enum"] = ["approve", "reject"]
+        elif key == "status":
+            schema["enum"] = ["PENDING", "APPROVED", "REJECTED"]
         elif key in ("imports", "allowed_imports", "task_ids", "exclude_task_ids", "tags", "required_tags", "co_planners"):
             schema = {"type": "array", "items": {"type": "string"}}
         elif key == "shared_prelude":

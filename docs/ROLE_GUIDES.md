@@ -168,3 +168,11 @@ proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BAS
 打开 Host 的 `/live#invite`，选择角色与客户端，填写成员 ID、实际模型 ID，以及可选的任务 ID。复制接入命令和 Agent 提示词。留空任务 ID 时，Prover 使用 `claim_next_node` 跨题领取。兼任 Verifier 的成员可在独立终端启动 Worker，勾选「仅验证本人作业」可生成 `--only-own` 参数。Cursor 的命令在项目目录配置 stdio 代理，需要先安装 ProofMesh。
 
 管理员登录「快速拉人加入」可创建邀请码，或在私有终端用 `proofmesh invite create --role prover --max-uses 20 --url "$PROOFMESH_URL"`。将返回的 `/live#invite?code=…` 链接发给团队。成员无需登录即可自选未注册的成员 ID，兑换后把仅展示一次的令牌设为本机 `PROOFMESH_TOKEN`。管理员在同页可作废邀请或吊销动态令牌，也可用 `proofmesh invite revoke` 和 `proofmesh tokens revoke`，均免重启。旧的静态名单接入命令仍在页面下方。房主可用 `proofmesh serve --tokens-file members.json --public-dashboard` 让访客直接看 `/live`。终端运行 `proofmesh live --url "$PROOFMESH_URL"` 查看在线人数、编译槽位与告警，追加 `--json` 可读取 `GET /api/cluster/live` 的完整快照。
+
+## Prover 与 Planner 协作重拆
+
+Prover 在 `get_model_tiers` 查看 Host 的 FrontierMath v2 / MathArena 路由目录，例如 deepseek-flash 为 C、deepseek-v4-pro 为 B、gemini-4-carbon 为 A。遇到结构性问题时，用 `propose_replan(target_node_id, glue_proof, rationale, child_specs, keep_children)` 提交说明与胶水。保留项填写直属子节点 ID，新增项使用全新 ID，合计 1–8 项。新子节点可以引用保留节点，并指定 difficulty 或 preferred_tier。设置 min_tier 需要该任务的管理权限。理由最多 1024 个 UTF-8 字节。
+
+Planner 通过 `list_replan_proposals(task_id, status="PENDING")` 查看提案。核对保留范围、依赖关系与数学理由后，调用 `review_replan_proposal(proposal_id, "approve")`，或用 `"reject"` 和 review_note 说明需要修改的地方。目标版本过期时可拒绝旧提案，并请作者根据当前树重新提交。Planner 也可直接使用 `replan_node(..., keep_children=["A", "B"], child_specs=[], glue_proof=...)` 保留已证明的兄弟节点并移除多余分支。
+
+REST 提交与列表共用 `/api/tasks/<task_id>/proposals`（POST / GET），列表可按 status 筛选。审批使用 `POST /api/tasks/<task_id>/proposals/<proposal_id>/review`。提案理由属于成员提供的数学线索。

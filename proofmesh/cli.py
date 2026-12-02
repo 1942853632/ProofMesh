@@ -6,6 +6,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -199,6 +200,74 @@ def notes(args):
         for note in [result["note"]] if post else result["notes"]:
             print(note["note_id"], note["kind"], note["authority"], note["author_member"],
                   note["node_id"] or "—", note["content"], sep="  ")
+
+
+def proposals(args):
+    listing = args.action == "list"
+    path = "/api/tasks/" + quote(args.task_id, safe="") + "/proposals"
+    data = None
+    if listing:
+        if args.status:
+            path += "?" + urlencode({"status": args.status})
+    else:
+        pid = args.proposal_id or args.identifier
+        if not pid or (args.proposal_id and args.identifier):
+            raise ValueError("specify one proposal ID")
+        path += "/" + quote(pid, safe="") + "/review"
+        data = dict(decision=args.action, review_note=args.review_note)
+    if args.url:
+        result = request_json(args, path, data)
+    else:
+        if not args.db.is_file():
+            raise ValueError(f"database does not exist: {args.db}")
+        with closing(ProofMeshDB(args.db)) as db:
+            with db.transaction(write=False) as conn:
+                task = conn.execute("SELECT backend FROM tasks WHERE task_id=?", (args.task_id,)).fetchone()
+                if not task:
+                    raise ValueError("unknown task")
+                if not listing and not conn.execute("SELECT 1 FROM replan_proposals WHERE task_id=? AND proposal_id=?",
+                                                    (args.task_id, pid)).fetchone():
+                    raise ValueError("unknown proposal for task")
+            service = ProofMeshService(db, Verifier(task["backend"]))
+            result = (service.list_replan_proposals(args.task_id, args.status) if listing
+                      else service.review_replan_proposal(pid, **data))
+    if args.json:
+        print_json(result)
+    else:
+        for row in result["proposals"] if listing else [result["proposal"]]:
+            print(row["proposal_id"], row["status"], row["target_node_id"], row["proposer_member"], row["rationale"])
+
+
+def planner_watch(args):
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        raise ValueError("interval must be positive")
+    command = args.on_event_cmd
+    if command and os.name != "nt":
+        command = shlex.split(command)
+    while True:
+        event = {"needs_replan_nodes": [], "pending_replan_proposals": []}
+        tasks = read_payload(args) if not args.task_id else [{"task_id": args.task_id}]
+        for task in tasks:
+            if not task.get("needs_replan_nodes", 1) and not task.get("pending_replan_proposals", 1):
+                continue
+            scoped = argparse.Namespace(**{**vars(args), "task_id": task["task_id"]})
+            overview = read_payload(scoped)
+            event["needs_replan_nodes"].extend(dict(task_id=task["task_id"], node_id=n["node_id"])
+                for n in overview["nodes"] if n["status"] == "NEEDS_REPLAN")
+            event["pending_replan_proposals"].extend(
+                {k: p[k] for k in ("task_id", "target_node_id", "proposal_id")} for p in overview["pending_proposals"])
+        has_events = any(event.values())
+        if has_events or args.once:
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+        if command and has_events:
+            env = {**os.environ, "PROOFMESH_WATCH_EVENT_JSON": json.dumps(event, ensure_ascii=False)}
+            subprocess.run(command, env=env, check=False)
+        if args.once:
+            return 0
+        try:
+            time.sleep(args.interval)
+        except KeyboardInterrupt:
+            return 0
 
 
 def manage_credentials(args):
@@ -482,7 +551,7 @@ def main(argv=None):
     p.add_argument("--print-secrets", action="store_true")
     p.set_defaults(run=init_tokens)
     for group, actions in (("invite", ("create", "list", "revoke")), ("tokens", ("list", "revoke")),
-                           ("notes", ("list", "post"))):
+                           ("notes", ("list", "post")), ("proposals", ("list", "approve", "reject"))):
         operations = commands.add_parser(group).add_subparsers(dest="action", required=True)
         for action in actions:
             p = operations.add_parser(action)
@@ -491,6 +560,16 @@ def main(argv=None):
             source.add_argument("--url")
             p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
             p.add_argument("--json", action="store_true")
+            if group == "proposals":
+                p.add_argument("--task-id", required=True)
+                if action == "list":
+                    p.add_argument("--status", choices=("PENDING", "APPROVED", "REJECTED"))
+                else:
+                    p.add_argument("identifier", nargs="?")
+                    p.add_argument("--proposal-id")
+                    p.add_argument("--review-note", default="")
+                p.set_defaults(run=proposals)
+                continue
             if group == "notes":
                 p.add_argument("--task-id", required=True)
                 p.add_argument("--kind", choices=NOTE_KINDS)
@@ -513,9 +592,14 @@ def main(argv=None):
             p.set_defaults(run=manage_credentials)
     for command, handler in (("status", status), ("export-merged", export_merged),
                              ("credits", credits), ("leaderboard", leaderboard), ("verifiers", verifiers),
-                             ("dispatch-queue", dispatch_queue), ("live", live)):
+                             ("dispatch-queue", dispatch_queue), ("live", live), ("planner-watch", planner_watch)):
         p = commands.add_parser(command)
-        if command not in ("leaderboard", "dispatch-queue", "verifiers", "live"):
+        if command == "planner-watch":
+            p.add_argument("--task-id")
+            p.add_argument("--interval", type=float, default=15)
+            p.add_argument("--once", action="store_true")
+            p.add_argument("--on-event-cmd", help="executable and arguments; event JSON is passed in the environment")
+        elif command not in ("leaderboard", "dispatch-queue", "verifiers", "live"):
             p.add_argument("task_id", nargs="?" if command == "status" else None)
         source = p.add_mutually_exclusive_group(required=True)
         source.add_argument("--db", type=Path)

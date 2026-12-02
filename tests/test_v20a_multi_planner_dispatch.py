@@ -100,7 +100,7 @@ def test_isolation_and_delegation(service, transport):
             invoke("peer", "update_task_policy", task_id="legacy", priority=1)
         assert json.loads(http(base, "/api/health", token=keys["local"])[1]) == {
             "ok": True, "backend": "mock", "verifier_mode": "local", "role": "planner", "roles": ["planner"], "member_id": None}
-        for member, expected in (("peer", 12), ("alice", 24), ("lead", 24)):
+        for member, expected in (("peer", 14), ("alice", 27), ("lead", 27)):
             assert len(json.loads(http(base, "/mcp", rpc("tools/list"), keys[member])[1])["result"]["tools"]) == expected
 
 
@@ -192,10 +192,9 @@ def test_expired_dispatch_reopens_and_retains_first_false_evidence(service, monk
     service.create_task(**task("a", 2))
     service.claim_node("a1", "first", model_id="gpt-5")
     service.report_failure("a1", "first", "STATEMENT_FALSE", "counterexample")
-    # Evict the first report from the bounded cache while retaining first_false_family.
-    for i in range(32):
-        service.claim_node("a1", "other", model_family="other")
-        service.report_failure("a1", "other", "LOCAL_STUCK", str(i))
+    # Reproduce a migrated cache after eviction of the original false vote.
+    with service.db.transaction() as conn:
+        conn.execute("DELETE FROM negative_cache WHERE node_id='a1'")
     assert service.get_dispatch_queue("GPT")["queue"][-1]["diversity_rank"] == 0
     claim = service.claim_next_node("fresh", model_family="fresh")
     assert claim["node_id"] == "a1"

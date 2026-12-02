@@ -10,36 +10,38 @@ MODEL_TIERS = ("S", "A", "B", "C")
 ALL_TIERS = (*MODEL_TIERS, "U")
 TIER_RANKS = {"S": 4, "A": 3, "B": 2, "C": 1, "U": 0}
 DIFFICULTY_TARGET_RANK = {"hard": 4, "normal": 2, "chore": 1}
-SOURCES = ("MathArena (ETH Zurich)", "FrontierMath (Epoch AI)", "Goldbach.tech Lean 4")
+SOURCES = ("FrontierMath v2 (Epoch AI)", "MathArena (ETH Zurich)")
 LABELS = dict(zip(ALL_TIERS, ("frontier", "strong", "standard", "workhorse", "unknown")))
 RUBRIC = {
-    "S": "Frontier research, olympiad mathematics and formal-proof leaders",
-    "A": "Strong theorem-proving workhorses",
-    "B": "Standard provers for intermediate lemmas",
-    "C": "Routine chores, mechanical expansions, decide, omega and cleanup",
-    "U": "Unknown or unclassified model",
+    "S": "FrontierMath v2 ≥ 91% or MathArena ≥ 85% — apex research & olympiad math leaders",
+    "A": "FrontierMath v2 85–91% or MathArena 70–85% — high-tier theorem provers",
+    "B": "FrontierMath v2 70–85% or MathArena 50–70% — mid-tier provers",
+    "C": "Baseline floor (deepseek-flash class: FrontierMath v2 ~60–70% / MathArena ~40–50%) for routine chores",
+    "U": "Unknown or below the deepseek-flash math floor",
 }
 
 _GROUPS = {
-    "S": """gpt-6.2-astra gpt-6-astra-pro gpt-6.1-astra gpt-6.2-sol gpt-6.1-sol gpt-6
-            gemini-4-neon claude-fable-5-2 claude-mythos-5-2""",
-    "A": """gemini-4-carbon gemini-4 claude-opus-5-5 claude-opus-4-6 claude-opus-4-5 claude-opus-4-1
-            gpt-6.2 gpt-6.1-terra gpt-5.6-sol gpt-5.4 gpt-5.2-pro o3 o3-pro gemini-3.1-pro
-            gemini-3.1-pro-preview gemini-3-pro gemini-2.5-pro kimi-k3.1-pro""",
-    "B": """minimax-m78 gemini-4-hydrogen claude-sonnet-5 claude-sonnet-4-6 claude-sonnet-4-5 o4-mini
-            deepseek-v4-pro deepseek-r1 deepseek-reasoner qwen3-max glm-5 grok-4""",
-    "C": """deepseek-flash deepseek-v4.1-flash deepseek-v3 deepseek-chat minimax-m3.1-flash gemini-2.5-flash
-            gemini-2.0-flash claude-haiku-4-5 claude-haiku-3-5 gpt-5-mini gpt-4o-mini doubao-agent
-            hy4-flash-free clawsgo-1.5-silicon""",
+    "S": """gpt-6.2-astra gpt-6-astra-pro gpt-6-astra gpt-6.1-astra gpt-6.2-sol gpt-6.1-sol
+            gemini-4-neon claude-fable-5-2 claude-mythos-5-2 claude-opus-5-5""",
+    "A": """gemini-4-carbon gpt-6.1-terra claude-fable-5-1 gpt-6-sol gpt-6 gemini-4 gemini-4-hydrogen
+            gemini-4-argon deepseek-v4-pro-max claude-opus-4-8""",
+    "B": """kimi-k3.1-pro deepseek-v4-pro deepseek-v4-flash-max claude-opus-5 gpt-6.2 gpt-5.6-sol
+            gpt-5.5 gemini-3.1-pro gemini-3.1-pro-preview gemini-3-pro hy4-preview""",
+    "C": """deepseek-flash deepseek-v4.1-flash deepseek-v4.1-flash-free deepseek-v4-flash glm-5.4 glm-5.3
+            qwen4-max qwen3.8-max kimi-k3 minimax-m78 claude-sonnet-5""",
 }
 _CATALOG = {name: tier for tier, names in _GROUPS.items() for name in names.split()}
 _ALIASES = {"gemini-neon": "gemini-4-neon", "big-fat-fish-v4.1-flash": "deepseek-v4.1-flash",
-            "k3.1-pro": "kimi-k3.1-pro"}
+            "k3.1-pro": "kimi-k3.1-pro", "tencent-hunyuan-hy": "hy4std"}
 _RULES = (
-    ("S", re.compile(r"^(?:gpt-6.*(?:astra|sol)|gemini-4-neon|claude-(?:fable|mythos)-5)")),
-    ("A", re.compile(r"^(?:claude-opus|gemini-4-carbon|gemini-3.*pro|gpt-5\.[2-9]|kimi-k3.*pro)")),
-    ("B", re.compile(r"^(?:claude-sonnet|deepseek-(?:r1|reasoner|v4-pro)|minimax-m78|gemini-4-hydrogen|o4-mini)")),
-    ("C", re.compile(r"(?:^|-)(?:flash|mini|haiku)(?:-|$)|^(?:deepseek-(?:chat|v3)|doubao)")),
+    ("S", re.compile(r"^(?:gpt-6\.[12]-astra|gpt-6-astra|gpt-6\.[12]-sol|gemini-4-neon|"
+                     r"claude-(?:fable-5-2|mythos-5-2)|claude-opus-5-5)")),
+    ("A", re.compile(r"^(?:gemini-4-(?:carbon|hydrogen|argon)|gpt-6(?:\.1-terra|-sol)?$|"
+                     r"claude-fable-5-1|claude-opus-4-8|deepseek-v4-pro-max)")),
+    ("B", re.compile(r"^(?:kimi-k3\.[1-9].*pro|deepseek-v4-(?:pro|flash-max)|claude-opus-5(?:-|$)|"
+                     r"gemini-3.*pro|gpt-5\.[5-9]|hy4-preview)")),
+    ("C", re.compile(r"^(?:deepseek-(?:v4(?:\.\d+)?-flash|flash)|glm-5\.[3-9]|qwen(?:4|3\.[89])-max|"
+                     r"kimi-k3(?:-|$)|minimax-m78|claude-sonnet-5)")),
 )
 
 
@@ -48,8 +50,9 @@ def canonical_model_name(value):
         raise ValueError("expected a model name")
     name = re.sub(r"[\s_]+", "-", value.strip().lower())
     name = re.sub(r"^(?:(?:openai|codex|anthropic|google|deepseek|moonshot|minimax)/)+", "", name)
+    name = re.sub(r"^(claude-[a-z]+-\d+)\.(\d+)", r"\1-\2", name)
     # Preserve catalog names such as qwen3-max when removing effort suffixes.
-    while name not in _CATALOG and name.endswith(("-low", "-medium", "-high", "-xhigh", "-max")):
+    while name not in _CATALOG and name != "qwen3-max" and name.endswith(("-low", "-medium", "-high", "-xhigh", "-max")):
         name = name.rsplit("-", 1)[0]
     return _ALIASES.get(name, name)
 

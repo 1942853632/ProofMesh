@@ -15,7 +15,7 @@ from .verifier import VerifyResult
 
 
 FAILURE_CLASSES = (
-    "STATEMENT_FALSE", "HYPOTHESIS_WEAK", "MISSING_MATHLIB_LEMMA",
+    "STATEMENT_FALSE", "HYPOTHESIS_WEAK", "MISSING_HYPOTHESIS", "MISSING_MATHLIB_LEMMA",
     "TACTIC_TIMEOUT", "OOM_BLOWUP", "LOCAL_STUCK",
 )
 
@@ -58,6 +58,7 @@ CREATE INDEX IF NOT EXISTS task_notes_task ON task_notes(task_id, note_id DESC);
 CREATE TABLE IF NOT EXISTS nodes (
     node_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks, parent_node_id TEXT REFERENCES nodes,
     statement TEXT NOT NULL, imports TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+    replan_count INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN
         ('OPEN','LEASED','DECOMPOSED','VERIFIED','NEEDS_REPLAN','PRUNED')),
     difficulty TEXT NOT NULL DEFAULT 'normal' CHECK(difficulty IN ('hard','normal','chore')),
@@ -72,6 +73,17 @@ CREATE TABLE IF NOT EXISTS nodes (
     token_budget INTEGER, planner_guidance TEXT NOT NULL DEFAULT '', depends_on TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS task_nodes ON nodes(task_id, parent_node_id);
+CREATE TABLE IF NOT EXISTS replan_proposals (
+    proposal_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    target_node_id TEXT NOT NULL REFERENCES nodes(node_id), proposer_member TEXT NOT NULL,
+    proposer_model_id TEXT NOT NULL DEFAULT 'unknown', proposer_model_family TEXT NOT NULL DEFAULT 'unknown',
+    proposer_harness TEXT NOT NULL DEFAULT 'unknown', proposer_tier TEXT NOT NULL DEFAULT 'U',
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING','APPROVED','REJECTED')),
+    keep_children TEXT NOT NULL DEFAULT '[]', child_specs TEXT NOT NULL, glue_proof TEXT NOT NULL,
+    glue_helpers TEXT NOT NULL DEFAULT '', rationale TEXT NOT NULL, target_version INTEGER NOT NULL,
+    reviewed_by TEXT, review_note TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, reviewed_at REAL
+);
+CREATE INDEX IF NOT EXISTS replan_proposals_task ON replan_proposals(task_id,status,created_at DESC);
 CREATE TABLE IF NOT EXISTS negative_cache (
     id INTEGER PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes, version INTEGER NOT NULL,
     failure_class TEXT NOT NULL, strategy_fingerprint TEXT NOT NULL, tried_approach TEXT NOT NULL,
@@ -193,6 +205,7 @@ class ProofMeshDB:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
             columns = {r["name"] for r in conn.execute("PRAGMA table_info(nodes)")}
             for name, definition in (
+                ("replan_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("difficulty", "TEXT NOT NULL DEFAULT 'normal' CHECK(difficulty IN ('hard','normal','chore'))"),
                 ("min_tier", "TEXT CHECK(min_tier IN ('S','A','B','C'))"),
                 ("preferred_tier", "TEXT CHECK(preferred_tier IN ('S','A','B','C'))"),

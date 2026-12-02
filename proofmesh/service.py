@@ -4,6 +4,7 @@ import heapq
 import json
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -18,7 +19,7 @@ from .db import FAILURE_CLASSES, NOTE_KINDS, ProofMeshDB, sqlite_count, start_se
 from .guard import MAX_PROOF_BYTES, check_lean_source, normalize_sublemma_hygiene, visible_source
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, static_token_map, string
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
-from .model_tiers import (LABELS, MODEL_TIERS, NODE_DIFFICULTIES, SOURCES, TIER_RANKS, canonical_model_name, classify_model,
+from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SOURCES, TIER_RANKS, canonical_model_name, classify_model,
                           load_tier_overrides, tier_catalog_payload, tier_distance, validate_tier_overrides)
 from .verifier_pool import pool_snapshot, pool_status, verification_requester
 from .verifier import Verifier
@@ -126,6 +127,8 @@ def task_summaries(conn):
         SELECT t.task_id,t.module_name,t.status,t.backend,t.owner_planner,t.co_planners,t.priority,
                t.tags,t.dispatch_enabled,COUNT(*) FILTER (WHERE n.status='OPEN') AS open_nodes,
                COUNT(*) FILTER (WHERE n.status='NEEDS_REPLAN') AS needs_replan_nodes,
+               (SELECT count(*) FROM replan_proposals rp WHERE rp.task_id=t.task_id AND rp.status='PENDING')
+                   AS pending_replan_proposals,
                COUNT(*) FILTER (WHERE n.status='LEASED') AS leased_nodes,
                COUNT(*) FILTER (WHERE n.status='VERIFIED' AND p.parent_node_id IS NULL) AS verified_leaves,
                COUNT(n.node_id) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves
@@ -246,7 +249,7 @@ def child_nodes(specs, imports, target, allowed_imports=None, *, min_children=1,
 def active_graph(conn, task_id):
     return [{**row, "imports": json.loads(row["imports"]), "depends_on": json.loads(row["depends_on"])}
             for row in conn.execute("""SELECT node_id,parent_node_id,imports,depends_on FROM nodes
-                                       WHERE task_id=? AND status!='PRUNED'""", (task_id,))]
+                                       WHERE task_id=? AND status!='PRUNED' ORDER BY rowid""", (task_id,))]
 
 
 def prepare_children(active, parent, children):
@@ -272,23 +275,73 @@ def prepare_children(active, parent, children):
     return prepared
 
 
-def prune_descendants(conn, node, now):
-    descendants = """WITH RECURSIVE descendants(id) AS (
-        SELECT node_id FROM nodes WHERE parent_node_id=? AND status!='PRUNED' UNION ALL
-        SELECT n.node_id FROM nodes n JOIN descendants d ON n.parent_node_id=d.id WHERE n.status!='PRUNED'
-    ) """
-    referenced = conn.execute(descendants + """
-        SELECT DISTINCT dep.value FROM nodes n, json_each(n.depends_on) dep
-        WHERE n.task_id=? AND n.status!='PRUNED' AND n.node_id NOT IN descendants
-        AND dep.value IN descendants ORDER BY dep.value""", (node["node_id"], node["task_id"]))
-    blocked = [row[0] for row in referenced]
+def replan_children(conn, node, keep_children, specs, imports):
+    keep = [] if keep_children is None else keep_children
+    active = active_graph(conn, node["task_id"])
+    direct = {n["node_id"]: n for n in active if n["parent_node_id"] == node["node_id"]}
+    keep_ids = unique_list(keep, "keep_children", identifier, 8)
+    if len(keep_ids) != len(keep) or not direct.keys() >= set(keep_ids):
+        raise ValueError("keep_children must contain unique active direct children")
+    # Use database child order, matching the assembled theorem's hypothesis order.
+    kept = [{**row, "imports": json.loads(row["imports"]), "depends_on": json.loads(row["depends_on"])}
+            for row in conn.execute("""SELECT * FROM nodes WHERE parent_node_id=? AND status!='PRUNED'
+                                       AND node_id IN (SELECT value FROM json_each(?)) ORDER BY rowid""",
+                                    (node["node_id"], json.dumps(keep_ids)))]
+    descendants = defaultdict(list)
+    for child in active:
+        descendants[child["parent_node_id"]].append(child["node_id"])
+    pending = list(direct.keys() - set(keep_ids))
+    pruned = set()
+    while pending:
+        key = pending.pop()
+        pruned.add(key)
+        pending.extend(descendants[key])
+    remaining = [child for child in active if child["node_id"] not in pruned]
+    blocked = {dep for child in remaining for dep in child["depends_on"] if dep in pruned}
     if blocked:
-        raise ValueError("cannot prune node(s) referenced by active depends_on: " + ", ".join(blocked))
-    conn.execute(descendants + """UPDATE contribution_sessions SET outcome='PRUNED_REPLANNED', ended_at=?,
+        raise ValueError("cannot prune node(s) referenced by active depends_on: " + ", ".join(sorted(blocked)))
+    children = [] if specs is None else child_nodes(
+        specs, imports, node["module_name"], node["allowed_imports"],
+        min_children=0 if kept else 1, max_children=8 - len(kept))
+    for child in children:
+        if conn.execute("SELECT 1 FROM nodes WHERE node_id=?", (child["node_id"],)).fetchone():
+            error = sqlite3.IntegrityError if keep_children is None else ValueError
+            raise error("duplicate node identifier: " + child["node_id"])
+    if keep_children is not None and children:
+        # A replacement may introduce mutually ordered prerequisites in any input order.
+        proposed = {c["node_id"]: dict(c, parent_node_id=node["node_id"]) for c in children}
+        order = proof_order(remaining + list(proposed.values()))
+        children = [proposed[key] for key in order if key in proposed]
+    return kept, prepare_children(remaining, node["node_id"], children), pruned
+
+
+def prune_replanned(conn, node_id, pruned, now):
+    ids = json.dumps(sorted(pruned))
+    conn.execute("""UPDATE contribution_sessions SET outcome='PRUNED_REPLANNED', ended_at=?,
         active_seconds=MAX(0.0,last_activity_at-started_at)
-        WHERE outcome='ACTIVE' AND (node_id=? OR node_id IN descendants)""", (node["node_id"], now, node["node_id"]))
-    conn.execute(descendants + """UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL
-                                  WHERE node_id IN descendants""", (node["node_id"],))
+        WHERE outcome='ACTIVE' AND (node_id=? OR node_id IN (SELECT value FROM json_each(?)))""",
+        (now, node_id, ids))
+    conn.execute("""UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL
+                    WHERE node_id IN (SELECT value FROM json_each(?))""", (ids,))
+
+
+def blocker_note(conn, task_id, node_id, content):
+    conn.execute("""INSERT INTO task_notes(task_id,node_id,author_member,author_role,authority,kind,content,created_at)
+        SELECT ?,?,'host','admin','authoritative','blocker',?,?
+        WHERE (SELECT count(*) FROM task_notes WHERE task_id=?) < 500""",
+        (task_id, node_id, content, time.time(), task_id))
+
+
+def proposal_payload(row):
+    return {**row, "keep_children": json.loads(row["keep_children"]), "child_specs": json.loads(row["child_specs"])}
+
+
+def pending_proposal(conn, proposal_id):
+    row = required(conn, "SELECT * FROM replan_proposals WHERE proposal_id=?", proposal_id)
+    assert_can_manage_task(conn, row["task_id"])
+    if row["status"] != "PENDING":
+        raise ValueError("proposal is no longer pending")
+    return proposal_payload(row)
 
 
 def add_children(conn, task_id, parent, children):
@@ -483,11 +536,18 @@ class ProofMeshService(InviteService):
         self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE")) if tier_overrides is None
                                else validate_tier_overrides(tier_overrides))
         catalog = tier_catalog_payload(self.tier_overrides)
-        self.model_tiers_summary = dict(sources=list(SOURCES), labels=dict(LABELS),
+        self.model_tiers_summary = dict(sources=list(SOURCES), labels=dict(LABELS), descriptions=dict(RUBRIC),
                                         examples={key: tier["models"][:3] for key, tier in catalog["tiers"].items()})
         self.db = db
         self.verifier = verifier or Verifier()
         self.host_credential_pattern = None
+
+    def _credential_pattern(self):
+        pattern = self.host_credential_pattern
+        if pattern is None:
+            tokens = static_token_map(os.getenv("PROOFMESH_TOKENS_FILE")) or {}
+            pattern = credential_pattern([*tokens, os.getenv("PROOFMESH_TOKEN")])
+        return pattern
 
     def post_note(self, task_id, content, kind="mathlib_tip", node_id=None, agent_id=None):
         role, member, roles = _identity.get()
@@ -504,12 +564,9 @@ class ProofMeshService(InviteService):
         if not member and agent_id is not None:
             member = member_identifier(canonical_member(string(agent_id, "agent_id")))
         author = member or "planner"
-        pattern = self.host_credential_pattern
-        if pattern is None:
-            tokens = static_token_map(os.getenv("PROOFMESH_TOKENS_FILE")) or {}
-            pattern = credential_pattern([*tokens, os.getenv("PROOFMESH_TOKEN")])
         authority = "authoritative" if role in ("planner", "admin") else "untrusted_peer"
         fields = (content, author, role, kind, authority, task_id, node_id)
+        pattern = self._credential_pattern()
         if any(isinstance(value, str) and pattern.search(value) for value in fields):
             raise ValueError("submitted note contains a ProofMesh credential")
         with self.db.transaction() as conn:
@@ -613,12 +670,26 @@ class ProofMeshService(InviteService):
     def replan_node(self, node_id, *, new_statement=None, child_specs=None, glue_proof=None,
                     glue_helpers="", proof_body=None, proof_helpers="", imports=None, contributor="planner",
                     model_id="unknown", model_family="unknown", harness="unknown", harness_version="unknown",
-                    tokens_used=None, input_tokens=None, output_tokens=None):
+                    tokens_used=None, input_tokens=None, output_tokens=None, keep_children=None):
+        return self._replan(node_id, new_statement=new_statement, child_specs=child_specs, glue_proof=glue_proof,
+                            glue_helpers=glue_helpers, proof_body=proof_body, proof_helpers=proof_helpers, imports=imports,
+                            contributor=contributor, model_id=model_id, model_family=model_family, harness=harness,
+                            harness_version=harness_version, tokens_used=tokens_used, input_tokens=input_tokens,
+                            output_tokens=output_tokens, keep_children=keep_children)
+
+    def _replan(self, node_id, *, new_statement=None, child_specs=None, glue_proof=None,
+                    glue_helpers="", proof_body=None, proof_helpers="", imports=None, contributor="planner",
+                    model_id="unknown", model_family="unknown", harness="unknown", harness_version="unknown",
+                    tokens_used=None, input_tokens=None, output_tokens=None, keep_children=None, proposal=None, review=None):
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
-            assert_can_manage_task(conn, node["task_id"])
-            active = active_graph(conn, node["task_id"]) if child_specs is not None else []
+            if proposal is None:
+                assert_can_manage_task(conn, node["task_id"])
+            if review and (node["version"] != review["target_version"] or node["status"] == "PRUNED"):
+                raise ValueError("target node changed since proposal was created")
+            if node["replan_count"] >= 5:
+                raise ValueError("node replan limit reached")
             parent_id = node["parent_node_id"]
             statement = node["statement"]
             if new_statement is not None:
@@ -628,8 +699,15 @@ class ProofMeshService(InviteService):
                         raise ValueError("cannot change frozen root statement")
                     if self._node(conn, parent_id)["glue_proof"]:
                         raise ValueError("cannot change statement of a node bound by parent glue; replan the parent instead")
+        if proposal:
+            self._check_proposal_fields([node["task_id"]])
         if node["status"] == "PRUNED" or node["backend"] != self.verifier.backend:
             raise ValueError("replan requires an active node with a matching backend")
+        if keep_children is not None:
+            if glue_proof is None or proof_body is not None:
+                raise ValueError("surgical replan requires glue_proof and no proof_body")
+            if child_specs is None:
+                child_specs = []
         if proof_body is not None and child_specs is not None:
             raise ValueError("supply either proof_body or child_specs")
         if (child_specs is None) != (glue_proof is None):
@@ -641,8 +719,11 @@ class ProofMeshService(InviteService):
             imports = sorted(set(imports).union(node["task_imports"]))
         imports = self._imports(imports, node["deps"])
         helpers = normalize_sublemma_hygiene(string(glue_helpers, "glue_helpers", MAX_PROOF_BYTES, empty=True))
-        children = [] if child_specs is None else child_nodes(child_specs, imports, target, permitted)
-        children = prepare_children(active, node_id, children)
+        with self.db.transaction(write=False) as conn:
+            kept, new_children, pruned = replan_children(conn, node, keep_children, child_specs, imports)
+            if proposal and any(c["min_tier"] for c in new_children):
+                assert_can_manage_task(conn, node["task_id"])
+        children = kept + new_children
         if helpers.strip() and not children:
             raise ValueError("glue_helpers require a glue proof")
         proof_helpers = normalize_sublemma_hygiene(string(proof_helpers, "proof_helpers", MAX_PROOF_BYTES, empty=True))
@@ -666,42 +747,130 @@ class ProofMeshService(InviteService):
         elif children:
             glue_proof = normalize_sublemma_hygiene(string(glue_proof, "glue_proof", MAX_PROOF_BYTES))
             status = "DECOMPOSED"
+        if review:
+            contributor = review["proposer_member"]
+            model_id, model_family, harness = (review[key] for key in
+                ("proposer_model_id", "proposer_model_family", "proposer_harness"))
+            credit = (contributor, model_family, harness, model_id, harness_version)
         started_at = time.time()
         if status != "OPEN":
             source, sig = obligation(self._name(node), statement, self._imports(imports, children),
                                      glue_proof if children else proof_body, children,
                                      helpers if children else proof_helpers, node_id=node_id if parent_id else None,
                                      deps=node["deps"], shared_prelude=node["shared_prelude"])
-            result = self.verifier.verify(source, sig, target_module=target, allowed_imports=permitted)
+            requester = _identity.get()[1] or (contributor if proposal else None)
+            with verification_requester(requester):
+                result = self.verifier.verify(source, sig, target_module=target, allowed_imports=permitted)
             if not result.ok:
                 raise ValueError("; ".join(result.errors))
+            if keep_children is not None and (result.backend != "lean" or not result.compiler_checked):
+                raise ValueError("surgical replanning requires a Lean L1 compiler check")
         with self.db.transaction() as conn:
             current = self._node(conn, node_id)
-            assert_can_manage_task(conn, current["task_id"])
-            if current["status"] == "PRUNED" or current["version"] != node["version"]:
-                raise ValueError("node changed during replan")
+            if proposal is None or any(c["min_tier"] for c in new_children):
+                assert_can_manage_task(conn, current["task_id"])
+            if review:
+                pending_proposal(conn, review["proposal_id"])
+            if any(current[k] != node[k] for k in ("status", "version", "lease_epoch", "deps")):
+                raise ValueError("target node changed since proposal was created" if review else "node changed during replan")
+            if replan_children(conn, current, keep_children, child_specs, imports) != (kept, new_children, pruned):
+                raise ValueError("children changed during replan")
             now = time.time()
-            prune_descendants(conn, current, now)
-            conn.execute("""UPDATE nodes SET version=version+1,status=?,statement=?,imports=?,glue_proof=?,
+            if proposal:
+                proposal_id = "prop_" + secrets.token_hex(6)
+                row = conn.execute("""INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,target_version,
+                    keep_children,child_specs,glue_proof,glue_helpers,rationale,proposer_member,proposer_model_id,
+                    proposer_model_family,proposer_harness,proposer_tier,created_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+                    (proposal_id, node["task_id"], node_id, node["version"], json.dumps(keep_children), json.dumps(child_specs),
+                     glue_proof, helpers, proposal["rationale"], contributor, model_id, model_family, harness,
+                     classify_model(model_id, self.tier_overrides)["tier"], now)).fetchone()
+                blocker_note(conn, node["task_id"], node_id, "Replan proposal pending review: " + proposal_id)
+                return {"ok": True, "proposal": proposal_payload(row)}
+            prune_replanned(conn, node_id, pruned, now)
+            conn.execute("""UPDATE nodes SET version=version+1,replan_count=replan_count+1,status=?,statement=?,imports=?,glue_proof=?,
                             glue_helpers=?,verified_helpers=?,verified_body=?,first_false_family=NULL,
                             first_false_version=NULL,draft_checkpoint=NULL,claimed_by=NULL,lease_expires_at=NULL,
                             contributor=?,model_family=?,harness=?,model_id=?,harness_version=? WHERE node_id=?""",
                          (status, statement, json.dumps(imports), glue_proof, helpers, proof_helpers, proof_body,
                           *credit, node_id))
-            add_children(conn, node["task_id"], node_id, children)
+            add_children(conn, node["task_id"], node_id, new_children)
             if result is not None:
                 record(conn, node_id, current["lease_epoch"], result)
-            if track_planner:
+            if track_planner or review:
+                outcome = status if proof_body is not None or review else "PLANNER_REPLAN"
                 start_session(conn, {**current, "version": current["version"] + 1}, current["lease_epoch"],
                               contributor, model_id, model_family, harness, harness_version, started_at)
-                record_activity(conn, current, now, tokens=tokens, result=result,
-                                outcome="VERIFIED" if proof_body is not None else "PLANNER_REPLAN")
+                record_activity(conn, current, now, tokens=tokens, result=result, outcome=outcome)
+            if review:
+                reviewed = self._finish_review(conn, review["proposal_id"], "APPROVED", review["review_note"])
             conn.execute("UPDATE tasks SET status='ACTIVE',merged_source=NULL,merge_error=NULL WHERE task_id=?",
                          (node["task_id"],))
-            merged = self._merge_if_ready(conn, node) if proof_body else None
-        if merged and self.verifier.l2_image:
+            merged = self._merge_if_ready(conn, node) if proof_body or keep_children is not None else None
+        if merged and (keep_children is not None or self.verifier.l2_image):
             self.run_preflight(node["task_id"])
-        return self.get_task_overview(node["task_id"])
+        overview = self.get_task_overview(node["task_id"])
+        return {"ok": True, "proposal": reviewed, "task": overview} if review else overview
+
+    def _check_proposal_fields(self, fields):
+        self.check_submission_credentials(fields)
+        pattern = self._credential_pattern()
+
+        def contains_secret(value):
+            if isinstance(value, dict):
+                return any(contains_secret(k) or contains_secret(v) for k, v in value.items())
+            if isinstance(value, (list, tuple)):
+                return any(map(contains_secret, value))
+            return isinstance(value, str) and pattern.search(value)
+        if contains_secret(fields):
+            raise ValueError("submitted data contains a ProofMesh credential")
+
+    def propose_replan(self, target_node_id, glue_proof, rationale, child_specs=None, keep_children=None,
+                       glue_helpers="", agent_id=None, model_id="unknown", model_family="unknown", harness="unknown"):
+        role, member, _ = _identity.get()
+        if role == "verifier":
+            raise PermissionError("participant role required")
+        rationale = string(clean_peer_text(string(rationale, "rationale", 1024)).strip(), "rationale", 1024)
+        author = member or (member_identifier(canonical_member(string(agent_id, "agent_id"))) if agent_id else role)
+        model_id = normalize_model_id(model_id)
+        family = infer_model_family(canonical_model_name(model_id), string(model_family, "model_family"))
+        harness = normalize_harness(harness)
+        self._check_proposal_fields([target_node_id, glue_proof, rationale, child_specs, keep_children,
+                                     glue_helpers, author, model_id, family, harness])
+        return self._replan(target_node_id, child_specs=child_specs, keep_children=[] if keep_children is None else keep_children,
+                            glue_proof=glue_proof, glue_helpers=glue_helpers, contributor=author, model_id=model_id,
+                            model_family=family, harness=harness, proposal={"rationale": rationale})
+
+    def list_replan_proposals(self, task_id, status=None):
+        if _identity.get()[0] == "verifier":
+            raise PermissionError("participant role required")
+        if status is not None and status not in ("PENDING", "APPROVED", "REJECTED"):
+            raise ValueError("invalid proposal status")
+        with self.db.transaction(write=False) as conn:
+            validate_note_scope(conn, task_id, None)
+            rows = conn.execute("""SELECT * FROM replan_proposals WHERE task_id=? AND (? IS NULL OR status=?)
+                                   ORDER BY created_at DESC, rowid DESC""", (task_id, status, status))
+            return {"task_id": task_id, "proposals": [proposal_payload(row) for row in rows]}
+
+    @staticmethod
+    def _finish_review(conn, proposal_id, status, note):
+        row = conn.execute("""UPDATE replan_proposals SET status=?,reviewed_by=?,review_note=?,reviewed_at=?
+                              WHERE proposal_id=? AND status='PENDING' RETURNING *""",
+                           (status, _identity.get()[1] or "planner", note, time.time(), proposal_id)).fetchone()
+        return proposal_payload(row)
+
+    def review_replan_proposal(self, proposal_id, decision, review_note=""):
+        if decision not in ("approve", "reject"):
+            raise ValueError("decision must be approve or reject")
+        review_note = clean_peer_text(string(review_note, "review_note", 1024, empty=True)).strip()
+        self._check_proposal_fields([review_note, _identity.get()[1]])
+        with self.db.transaction(write=decision == "reject") as conn:
+            proposal = pending_proposal(conn, proposal_id)
+            if decision == "reject":
+                return {"ok": True, "proposal": self._finish_review(conn, proposal_id, "REJECTED", review_note)}
+        return self._replan(proposal["target_node_id"], child_specs=proposal["child_specs"],
+                            keep_children=proposal["keep_children"], glue_proof=proposal["glue_proof"],
+                            glue_helpers=proposal["glue_helpers"], review={**proposal, "review_note": review_note})
 
     def get_model_tiers(self, model_id=None):
         catalog = tier_catalog_payload(self.tier_overrides)
@@ -794,6 +963,7 @@ class ProofMeshService(InviteService):
                             "dispatch_enabled", "open_nodes", "leased_nodes", "verified_leaves", "total_leaves",
                             "needs_replan_nodes")
             tasks = [{key: task[key] for key in summary_keys} for task in task_summaries(conn)]
+            pending = conn.execute("SELECT count(*) FROM replan_proposals WHERE status='PENDING'").fetchone()[0]
             merged = conn.execute("SELECT COUNT(merged_source) FROM tasks").fetchone()[0]
             runs, passed, duration = conn.execute("""SELECT count(*),coalesce(sum(ok),0),
                 coalesce(sum(duration_ms),0) FROM verifications""").fetchone()
@@ -858,12 +1028,14 @@ class ProofMeshService(InviteService):
         outcomes = {k: totals[k] for k in ("verified_leaves", "accepted_decompositions", "verified_lines",
                                             "assisted_handoffs", "useful_replan_triggers")}
         statuses = Counter(t["status"] for t in tasks)
-        outcomes.update(tasks_total=len(tasks), tasks_active=statuses["ACTIVE"], tasks_merged=merged,
+        outcomes.update(pending_replan_proposals=pending, tasks_total=len(tasks), tasks_active=statuses["ACTIVE"], tasks_merged=merged,
                         tasks_preflight_passed=statuses["PREFLIGHT_PASSED"],
                         tasks_failed=sum(n for s, n in statuses.items() if s.endswith("FAILED")))
         for key in ("open_nodes", "leased_nodes", "needs_replan_nodes"):
             outcomes[key] = sum(t[key] for t in tasks)
         alerts = []
+        if pending:
+            alerts.append(dict(severity="warn", code="PENDING_REPLAN_PROPOSALS", message=f"{pending} 项重拆提案待审批"))
         if outcomes["needs_replan_nodes"]:
             alerts.append(dict(severity="warn", code="NEEDS_REPLAN",
                                message=f'请 Planner 复查 {outcomes["needs_replan_nodes"]} 个 NEEDS_REPLAN 节点'))
@@ -898,7 +1070,7 @@ class ProofMeshService(InviteService):
             task = required(conn, """SELECT task_id,module_name,frozen_statement,shared_prelude,status,backend,merge_error,
                                             owner_planner,co_planners,priority,tags,dispatch_enabled
                                      FROM tasks WHERE task_id=?""", task_id)
-            nodes = [dict(r) for r in conn.execute("""SELECT node_id,parent_node_id,status,statement,version,depends_on,
+            nodes = [dict(r) for r in conn.execute("""SELECT node_id,parent_node_id,status,statement,version,replan_count,depends_on,
                      difficulty,min_tier,preferred_tier,claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version,planner_guidance
                      FROM nodes WHERE task_id=? ORDER BY rowid""",
                                                    (task_id,))]
@@ -906,7 +1078,10 @@ class ProofMeshService(InviteService):
                 n["depends_on"] = json.loads(n["depends_on"])
                 n["negative_cache"] = cache_entries(conn, n["node_id"], n["version"])
                 n["peer_data_policy"] = PEER_POLICY
-            return {**task_metadata(task), "nodes": nodes, "recent_notes": task_notes(conn, task_id, 20)}
+            pending = conn.execute("""SELECT * FROM replan_proposals WHERE task_id=? AND status='PENDING'
+                                      ORDER BY created_at DESC,rowid DESC""", (task_id,))
+            return {**task_metadata(task), "nodes": nodes, "pending_proposals": [proposal_payload(p) for p in pending],
+                    "recent_notes": task_notes(conn, task_id, 20)}
 
     def get_task_credits(self, task_id):
         self.db.reclaim_expired_leases()
@@ -1374,11 +1549,38 @@ class ProofMeshService(InviteService):
             record_activity(conn, node, time.time(), tokens=tokens,
                             outcome="FAILED_FALSE" if failure_class == "STATEMENT_FALSE" else "FAILED")
             first = node["first_false_family"] if node["first_false_version"] == ver else None
-            status = "OPEN"
+            stats = conn.execute("""SELECT count(*),count(DISTINCT nullif(model_family,'unknown')),
+                count(DISTINCT nullif(model_family,'unknown')) FILTER (WHERE failure_class='MISSING_HYPOTHESIS')
+                FROM negative_cache WHERE node_id=? AND version=?""", (node_id, ver)).fetchone()
+            failures, families, missing = stats
+            compile_ms = conn.execute("""SELECT coalesce(sum(duration_ms),0) FROM verifications
+                                         WHERE node_id=? AND ok=0""", (node_id,)).fetchone()[0]
+            tier = classify_model(node["model_id"], self.tier_overrides)["tier"]
+            stuck = failure_class in ("LOCAL_STUCK", "TACTIC_TIMEOUT", "OOM_BLOWUP")
+            reason = None
             if failure_class == "STATEMENT_FALSE" and family != "unknown":
                 if first and first != family:
-                    status = "NEEDS_REPLAN"
+                    reason = "Two model families reported STATEMENT_FALSE"
                 first = first or family
-            conn.execute("""UPDATE nodes SET status=?,claimed_by=NULL,lease_expires_at=NULL,
-                            first_false_family=?,first_false_version=? WHERE node_id=?""", (status, first, ver, node_id))
-        return {"status": status}
+            if not reason:
+                if missing >= 2:
+                    reason = "Two model families reported MISSING_HYPOTHESIS"
+                elif tier in ("S", "A") and families >= 2 and (stuck or failure_class == "MISSING_HYPOTHESIS"):
+                    reason = f"Tier {tier} reported {failure_class} after failures across {families} families"
+                elif failures >= 3:
+                    reason = f"{failures} distinct failures on version {ver}"
+                elif failures >= 2 and compile_ms >= 900_000:
+                    reason = f"{failures} failures and {compile_ms} ms of failed compilation"
+            status = "NEEDS_REPLAN" if reason else "OPEN"
+            escalated = (not reason and stuck and failures >= 2 and tier in ("C", "B", "U")
+                         and node["difficulty"] in ("chore", "normal"))
+            difficulty, minimum = node["difficulty"], node["min_tier"]
+            if escalated:
+                difficulty, minimum = "hard", minimum or "A"
+            if reason and not any(self._credential_pattern().search(value) for value in (node["task_id"], node_id, reason)):
+                blocker_note(conn, node["task_id"], node_id, reason)
+            conn.execute("""UPDATE nodes SET status=?,claimed_by=NULL,lease_expires_at=NULL,difficulty=?,min_tier=?,
+                            first_false_family=?,first_false_version=? WHERE node_id=?""",
+                         (status, difficulty, minimum, first, ver, node_id))
+        return dict(status=status, escalated=escalated, difficulty=difficulty, min_tier=minimum,
+                    replan_triggered=bool(reason), replan_reason=reason)

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .guard import check_lean_source, normalize_sublemma_hygiene, signature_present
-from .local_config import build_lean_env
+from .local_config import build_lean_env, find_lake_in_dir
 
 LEAN_OPTIONS = ["-DmaxHeartbeats=400000", "-DautoImplicit=false"]
 
@@ -140,7 +140,7 @@ class Verifier(VerificationChecks):
         self.lean_bin = lean_bin or os.getenv("PROOFMESH_LEAN_BIN")
         self.goldbach_repo = goldbach_repo
         self.toolkit_dir = toolkit_dir
-        if self.lean_bin and backend != "mock" and not os.access(Path(self.lean_bin, "lake"), os.X_OK):
+        if self.lean_bin and backend != "mock" and not find_lake_in_dir(self.lean_bin):
             raise ValueError("lean_bin must contain an executable lake")
         self.backend = backend or ("lean" if self.lean_bin or shutil.which("lake") else "mock")
         if self.backend not in {"lean", "mock"}:

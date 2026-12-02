@@ -24,20 +24,21 @@ def service():
 
 
 @pytest.mark.parametrize("tier,models", [
-    ("S", ["gpt-6.2-astra", "gemini-4-neon", "claude-fable-5-2", "openai/gpt-6.2-astra",
-           "gemini-neon", "CODEX/GPT_6.1_SOL-xhigh", "claude-mythos-5-preview"]),
-    ("A", ["claude-opus-5-5", "gpt-5.4", "kimi-k3.1-pro", "moonshot/k3.1-pro", "google/gemini-3.2-pro"]),
-    ("B", ["minimax-m78", "deepseek-r1", "qwen3-max", "qwen3-max-high", "o4-mini", "claude-sonnet-preview"]),
-    ("C", ["deepseek-flash", "deepseek-v4.1-flash", "minimax-m3.1-flash", "big fat fish v4.1-flash",
-           "anthropic/claude-haiku-preview", "future-mini"]),
-    ("U", ["unknown", "unlisted-model"]),
+    ("S", ["gpt-6.2-astra", "gemini-4-neon", "claude-fable-5-2", "openai/gpt-6.2-astra", "gemini-neon",
+           "CODEX/GPT_6.1_SOL-xhigh", "claude-opus-5-5", "claude-fable-5.2", "claude-opus-5.5"]),
+    ("A", ["gemini-4-carbon", "gpt-6.1-terra", "gemini-4-hydrogen", "deepseek-v4-pro-max-high"]),
+    ("B", ["kimi-k3.1-pro", "moonshot/k3.1-pro", "deepseek-v4-pro", "claude-opus-5", "deepseek-v4-flash-max"]),
+    ("C", ["deepseek-flash", "deepseek-v4.1-flash", "big fat fish v4.1-flash", "glm-5.3", "qwen4-max",
+           "deepseek-v4.1-flash-free", "deepseek-flash-preview", "qwen3.8-max-high"]),
+    ("U", ["gpt-5.4", "o3", "deepseek-r1", "gpt-4o-mini", "unknown", "unlisted-model", "claude-haiku-4-5",
+           "gemini-2.5-flash", "qwen3-max-high", "claude-opus-4.6", "tencent-hunyuan-hy"]),
 ])
 def test_catalog_and_fallbacks(tier, models):
     for model in models:
         result = classify_model(model)
         assert result["model_id"] == model and result["tier"] == tier
         assert result["rank"] == "UCBAS".index(tier)
-        assert result["benchmark_sources"] == ["MathArena (ETH Zurich)", "FrontierMath (Epoch AI)", "Goldbach.tech Lean 4"]
+        assert result["benchmark_sources"] == ["FrontierMath v2 (Epoch AI)", "MathArena (ETH Zurich)"]
     assert classify_model("Google/Gemini_Neon-medium")["canonical_model"] == "gemini-4-neon"
 
 
@@ -77,6 +78,9 @@ def test_dispatch_order_and_eligibility(service):
                 dict(node_id="hardStep", statement="True", difficulty="hard", min_tier="A"),
                 dict(node_id="choreStep", statement="True", difficulty="chore")]
     service.create_task(**task("tree"), child_specs=children, glue_proof="by exact normalStep")
+    service.set_node_routing("choreStep", min_tier="C")
+    with pytest.raises(PermissionError, match="node requires model tier >= C"):
+        service.claim_node("choreStep", "old", model_id="gpt-5.4")
     frontier = "gpt-6.2-astra"
     flash = "deepseek-flash"
     queue = service.get_dispatch_queue(model_id=flash)
@@ -106,7 +110,7 @@ def test_replan_refinement_and_routing(service):
     service.replan_node("treeRoot", child_specs=[child], glue_proof="by exact split")
     [row] = service.list_open_nodes("tree")
     assert (row["difficulty"], row["preferred_tier"], row["min_tier"]) == ("normal", "B", "C")
-    service.claim_node("split", "p", model_id="gpt-5.4")
+    service.claim_node("split", "p", model_id="qwen4-max")
     kids = [dict(node_id="leftSide", statement="True", difficulty="chore", min_tier="S"),
             dict(node_id="rightSide", statement="True", preferred_tier="C")]
     with authenticated_as("prover", "p"):
@@ -141,7 +145,7 @@ def test_transport_roles_public_tiers_and_live(service, monkeypatch, capsys):
         assert request(base, "/api/dispatch/queue?model_id=deepseek-flash", token=keys["bob"])[1]["blocked_by_min_tier"] == 1
         assert call(base, keys["bob"], "claim_node", node_id="treeRoot", agent_id="bob", model_id="deepseek-flash")[
             "error"]["code"] == -32003
-        assert success(base, keys["bob"], "get_model_tiers", model_id="o3")["classification"]["tier"] == "A"
+        assert success(base, keys["bob"], "get_model_tiers", model_id="o3")["classification"]["tier"] == "U"
         status, result = request(base, route, {"min_tier": "", "preferred_tier": None}, keys["ops"])
         assert status == 200 and result["min_tier"] is result["preferred_tier"] is None
         success(base, keys["bob"], "claim_node", node_id="treeRoot", agent_id="bob", model_id="deepseek-flash")
@@ -149,7 +153,7 @@ def test_transport_roles_public_tiers_and_live(service, monkeypatch, capsys):
     with team_server(service, tokens) as base:
         assert request(base, tiers)[1]["classification"]["tier"] == "C"
         assert cli.main(["tiers", "o3", "deepseek-flash", "--url", base, "--json"]) == 0
-        assert [r["tier"] for r in json.loads(capsys.readouterr().out)] == ["A", "C"]
+        assert [r["tier"] for r in json.loads(capsys.readouterr().out)] == ["U", "C"]
         _, live = request(base, "/api/cluster/live")
         assert live["online"]["provers"]["members"][0]["model_tier"] == "C"
         assert live["leaderboards"]["models"][0]["model_tier"] == "C"

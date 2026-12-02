@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 import pytest
 
 from proofmesh import cli
+from proofmesh.local_config import discover_local_verifier_env
 from proofmesh.db import ProofMeshDB, SCHEMA, touch_presence
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
@@ -79,7 +80,7 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
     assert data["outcomes"] == dict(tasks_total=3, tasks_active=2, tasks_merged=1, tasks_preflight_passed=0,
                                     tasks_failed=0, verified_leaves=1, verified_lines=1, accepted_decompositions=0,
                                     assisted_handoffs=1, useful_replan_triggers=0, open_nodes=1,
-                                    leased_nodes=1, needs_replan_nodes=0)
+                                    leased_nodes=1, needs_replan_nodes=0, pending_replan_proposals=0)
     board = data["leaderboards"]
     assert all(m["online"] for m in board["members"])
     assert [w["worker_id"] for w in board["verifiers"]] == ["shared", "personal", "stale"]
@@ -237,6 +238,9 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
     if not (node and binary) or subprocess.run(
             [node, "-e", "require.resolve('playwright')"], capture_output=True).returncode:
         pytest.skip("optional browser check requires local Chromium, Node and Playwright")
+    lean_bin = discover_local_verifier_env()["lean_bin"]
+    if lean_bin:
+        svc.verifier = Verifier("lean", lean_bin=lean_bin)
     keys, tokens = roster(ops="admin")
     member = '<b id="browser-injection">peer</b>'
     svc.create_task(**task("first"))
@@ -245,5 +249,5 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
     monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
     with team_server(svc, tokens) as base:
         subprocess.run([node, str(Path(__file__).with_name("browser_observatory.cjs"))],
-                       input=json.dumps(dict(base=base, credential=keys["ops"], member=member, binary=str(binary))),
+                       input=json.dumps(dict(base=base, credential=keys["ops"], member=member, binary=str(binary), lean=bool(lean_bin))),
                        text=True, check=True, timeout=60)

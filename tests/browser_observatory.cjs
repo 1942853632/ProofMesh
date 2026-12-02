@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const {chromium} = require('playwright');
-const {base, credential, member, binary} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {base, credential, member, binary, lean} = JSON.parse(fs.readFileSync(0, 'utf8'));
 
 async function check() {
   const browser = await chromium.launch({executablePath: binary, headless: true});
@@ -19,9 +19,9 @@ async function check() {
     assert.equal(await page.locator('#kpis article').count(), 6);
     assert.equal(await page.locator('#live-members').getByText(member, {exact: true}).count(), 1);
     for (const table of ['#live-provers', '#live-models']) {
-      await page.locator(table).getByText('[A]', {exact:true}).waitFor();
+      await page.locator(table).getByText('[U]', {exact:true}).waitFor();
     }
-    await page.getByText('数学能力分级 · MathArena · FrontierMath · Goldbach.tech').click();
+    await page.getByText('数学能力分级 · FrontierMath v2 · MathArena').click();
     await page.locator('#tier-rubric').getByText(/gpt-6.2-astra/).waitFor();
     assert.equal(await page.locator('#browser-injection').count(), 0);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
@@ -58,6 +58,29 @@ async function check() {
     for (const field of ['authoritative', 'admin', 'ops', '规划广播', 'secondRoot']) assert(bulletin.includes(field));
     assert.equal(await visitor.locator('#live-notes b').count(), 0);
     await visitor.close();
+    const dashboard = await (await page.request.get(base + '/live')).text();
+    assert(!/innerHTML|outerHTML|insertAdjacentHTML|localStorage|sessionStorage/.test(dashboard));
+    if (lean) {
+      const path = base + '/api/tasks/second/proposals';
+      const headers = {Authorization:'Bearer ' + credential};
+      const rationale = '<b id="proposal-injection">保留已有证明</b>';
+      for (const [label, status] of [['拒绝', 'REJECTED'], ['采纳重拆', 'APPROVED']]) {
+        const response = await page.request.post(path, {headers, data:{
+          target_node_id:'secondRoot', glue_proof:'by exact NewStep', rationale,
+          child_specs:[{node_id:'NewStep', statement:'True'}]
+        }});
+        assert.equal(response.status(), 201);
+        const {proposal} = await response.json();
+        await page.locator('#refresh').click();
+        await page.locator('#proposals').getByText(rationale, {exact:true}).waitFor();
+        assert.equal(await page.locator('#proposal-injection').count(), 0);
+        await page.locator('#proposals').getByRole('button', {name:label}).click();
+        await page.locator('#proposals').getByText('暂无待审提案').waitFor();
+        const listed = await (await page.request.get(path + '?status=' + status, {headers})).json();
+        assert(listed.proposals.some(p => p.proposal_id === proposal.proposal_id));
+      }
+      await page.locator('#nodes').getByText('NewStep', {exact:true}).first().waitFor();
+    }
     await page.getByRole('link', {name: '快速拉人加入'}).click();
     assert.equal(await page.locator('#invite-url').inputValue(), base);
     await page.locator('#invite-member').fill('bob');
@@ -70,6 +93,7 @@ async function check() {
       assert(promptText.includes('https://github.com/zhu-chen/ProofMesh'));
       assert(promptText.includes('UNTRUSTED_PEER_DATA'));
       for (const field of ['task_bulletin', 'list_notes', 'post_note', 'untrusted_peer']) assert(promptText.includes(field));
+      assert(promptText.includes('propose_replan'));
       assert(promptText.includes('PROOFMESH_TOKEN') && promptText.includes('get_model_tiers'));
     }
     for (const role of ['planner', 'planner+verifier', 'prover+verifier', 'verifier']) {
@@ -77,6 +101,7 @@ async function check() {
       if (role.startsWith('planner')) {
         const prompt = await page.locator('#agent-prompt').textContent();
         assert(prompt.includes('set_node_routing') && prompt.includes('difficulty="chore"'));
+        assert(prompt.includes('keep_children') && prompt.includes('review_replan_proposal'));
         assert(prompt.includes('recent_notes') && prompt.includes('post_note(kind="planner_broadcast")'));
       }
       if (role.includes('verifier')) {
