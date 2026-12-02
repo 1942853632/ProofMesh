@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS task_notes (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS task_notes_task ON task_notes(task_id, note_id DESC);
+CREATE INDEX IF NOT EXISTS task_notes_author_time ON task_notes(author_member,created_at);
 CREATE TABLE IF NOT EXISTS nodes (
     node_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks, parent_node_id TEXT REFERENCES nodes,
     statement TEXT NOT NULL, imports TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
@@ -73,6 +74,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     token_budget INTEGER, planner_guidance TEXT NOT NULL DEFAULT '', depends_on TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS task_nodes ON nodes(task_id, parent_node_id);
+CREATE TABLE IF NOT EXISTS proposal_attempts (member_key TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS proposal_attempts_time ON proposal_attempts(created_at);
 CREATE TABLE IF NOT EXISTS replan_proposals (
     proposal_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(task_id),
     target_node_id TEXT NOT NULL REFERENCES nodes(node_id), proposer_member TEXT NOT NULL,
@@ -88,7 +91,7 @@ CREATE TABLE IF NOT EXISTS negative_cache (
     id INTEGER PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes, version INTEGER NOT NULL,
     failure_class TEXT NOT NULL, strategy_fingerprint TEXT NOT NULL, tried_approach TEXT NOT NULL,
     lean_error_digest TEXT NOT NULL, verifiable_fact TEXT NOT NULL, recommended_action TEXT NOT NULL,
-    model_family TEXT NOT NULL, compiler_fact TEXT NOT NULL, compiler_digest TEXT NOT NULL
+    member_key TEXT NOT NULL DEFAULT '', model_family TEXT NOT NULL, compiler_fact TEXT NOT NULL, compiler_digest TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS cache_lookup ON negative_cache(node_id, version, id DESC);
 CREATE TABLE IF NOT EXISTS verifications (
@@ -117,7 +120,7 @@ CREATE TABLE IF NOT EXISTS member_presence (
     last_seen_at REAL NOT NULL, last_action TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS verifier_workers (
-    worker_id TEXT PRIMARY KEY, member_id TEXT, backend TEXT NOT NULL, worker_version TEXT NOT NULL DEFAULT 'unknown',
+    worker_id TEXT PRIMARY KEY, trusted INTEGER NOT NULL DEFAULT 0, member_id TEXT, backend TEXT NOT NULL, worker_version TEXT NOT NULL DEFAULT 'unknown',
     max_concurrency INTEGER NOT NULL DEFAULT 1, active_jobs INTEGER NOT NULL DEFAULT 0,
     capabilities TEXT NOT NULL DEFAULT '{}', last_heartbeat_at REAL NOT NULL,
     jobs_completed INTEGER NOT NULL DEFAULT 0, jobs_failed INTEGER NOT NULL DEFAULT 0,
@@ -130,6 +133,7 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     allowed_imports TEXT NOT NULL DEFAULT '[]', audit_target TEXT, worker_id TEXT, worker_member_id TEXT,
     lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 3, created_at REAL NOT NULL, started_at REAL,
+    trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE')),
     completed_at REAL, result_json TEXT, preferred_member_id TEXT, affinity_until REAL
 );
 CREATE INDEX IF NOT EXISTS vjobs_status_backend ON verification_jobs(status,backend,created_at);
@@ -188,10 +192,18 @@ class ProofMeshDB:
             worker_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verifier_workers)")}
             if "worker_version" not in worker_columns:
                 conn.execute("ALTER TABLE verifier_workers ADD COLUMN worker_version TEXT NOT NULL DEFAULT 'unknown'")
+            if "trusted" not in worker_columns:
+                conn.execute("ALTER TABLE verifier_workers ADD COLUMN trusted INTEGER NOT NULL DEFAULT 0")
+            if "member_key" not in {r["name"] for r in conn.execute("PRAGMA table_info(negative_cache)")}:
+                conn.execute("ALTER TABLE negative_cache ADD COLUMN member_key TEXT NOT NULL DEFAULT ''")
             job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(verification_jobs)")}
             for name, definition in (("preferred_member_id", "TEXT"), ("affinity_until", "REAL")):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")
+            if "trust_tier" not in job_columns:
+                conn.execute("ALTER TABLE verification_jobs ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'AUTHORITATIVE' CHECK(trust_tier IN ('DRAFT','AUTHORITATIVE'))")
+                conn.execute("UPDATE verification_jobs SET trust_tier='DRAFT' WHERE kind='L1' AND allow_sorry=1")
+                conn.execute("UPDATE verification_jobs SET preferred_member_id=NULL,affinity_until=NULL WHERE trust_tier='AUTHORITATIVE'")
             task_columns = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
             if "shared_prelude" not in task_columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN shared_prelude TEXT NOT NULL DEFAULT ''")

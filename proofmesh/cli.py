@@ -26,6 +26,7 @@ from .model_tiers import classify_model, load_tier_overrides, tier_catalog_paylo
 from .db import NOTE_KINDS, ProofMeshDB
 from .local_config import (REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, find_lake_in_dir,
                            is_lean_project, load_verifier_config, resolve_local_paths)
+from .invites import VERIFIER_ROLES
 from .service import ProofMeshService, member_identifier
 from .smoke import run_smoke
 from .verifier import Verifier
@@ -136,13 +137,14 @@ def atomic_write(path, content, *, replace=True):
 def init_tokens(args):
     members = {}
     for role, names in (("planner", args.planner), ("prover", args.provers), ("admin", args.admins),
-                        ("verifier", args.verifiers)):
+                        ("verifier", args.verifiers), ("trusted_verifier", args.trusted_verifiers),
+                        ("draft_verifier", args.draft_verifiers)):
         if names is None:
             continue
         for name in names.split(","):
             member = member_identifier(name.strip())
             roles = members.setdefault(member, [])
-            if roles and (role != "verifier" or role in roles):
+            if roles and (role not in VERIFIER_ROLES or not VERIFIER_ROLES.isdisjoint(roles)):
                 raise ValueError("member names must be unique")
             roles.append(role)
     if not members:
@@ -310,8 +312,6 @@ def manage_credentials(args):
     data = None
     if args.action == "create":
         roles = [args.role]
-        if args.also_verifier and args.role != "verifier":
-            roles.append("verifier")
         data = dict(role=args.role, roles=roles, max_uses=args.max_uses, expires_hours=args.expires_hours, note=args.note)
     if args.url:
         path = "/api/admin/" + resource
@@ -527,7 +527,7 @@ def verifiers(args):
     print("  ".join(f"{name}={count}" for name, count in data["jobs"].items()))
     for w in data["workers"]:
         print(w["worker_id"], w["status"], w["backend"], f"{w['active_jobs']}/{w['max_concurrency']} slots",
-              f"completed={w['jobs_completed']}", f"failed={w['jobs_failed']}", sep="  ")
+              "trusted" if w["trusted"] else "draft-only", f"completed={w['jobs_completed']}", f"failed={w['jobs_failed']}", sep="  ")
 
 
 def smoke_test(args):
@@ -587,7 +587,9 @@ def main(argv=None):
     p.add_argument("--planner")
     p.add_argument("--provers")
     p.add_argument("--admins")
-    p.add_argument("--verifiers")
+    p.add_argument("--verifiers", help="legacy static trusted verifiers")
+    p.add_argument("--trusted-verifiers", help="static shared-pool verifiers")
+    p.add_argument("--draft-verifiers", help="static own-draft verifiers")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--force", action="store_true")
     p.add_argument("--print-secrets", action="store_true")
@@ -624,8 +626,7 @@ def main(argv=None):
                 p.set_defaults(run=notes)
                 continue
             if action == "create":
-                p.add_argument("--role", choices=("prover", "planner", "verifier", "admin"), default="prover")
-                p.add_argument("--also-verifier", action="store_true")
+                p.add_argument("--role", choices=("prover", "planner"), default="prover")
                 p.add_argument("--max-uses", type=int, default=1)
                 p.add_argument("--expires-hours", type=float, default=48)
                 p.add_argument("--note", default="")

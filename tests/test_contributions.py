@@ -156,12 +156,13 @@ def test_handoff_dedup_and_version(svc, finisher, expected):
     assert members(svc)["alice"]["assisted_handoffs"] == 0
 
 
-def test_replan_reports_and_pruning(svc, monkeypatch):
+def test_replan_reports_and_pruning(svc, monkeypatch, checked_failure):
     now = 1000
     monkeypatch.setattr("time.time", lambda: now)
     svc.create_task(**TASK, child_specs=children("problem", "busy"), glue_proof="by exact problem")
     for name, family in (("alice", "gpt"), ("alice", "gpt"), ("bob", "claude")):
         svc.claim_node("problem", name, family)
+        checked_failure(svc, "problem")
         response = svc.report_failure("problem", name, "STATEMENT_FALSE", "counterexample", tokens_used=12)
     assert response["status"] == "NEEDS_REPLAN"
     assert members(svc)["alice"]["useful_replan_triggers"] == 0

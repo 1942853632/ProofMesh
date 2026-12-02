@@ -78,7 +78,7 @@ def test_mock_cluster(db):
 
 def test_worker_capacity_is_enforced_by_job_leases(db):
     pool = RemoteVerifier(db, "mock")
-    pool.record_heartbeat("limited", backend="mock", max_concurrency=2)
+    pool.record_heartbeat("limited", trusted=True, backend="mock", max_concurrency=2)
     with db.transaction() as conn:
         conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
                             VALUES(?,'L1','mock',?,?)""",
@@ -86,22 +86,22 @@ def test_worker_capacity_is_enforced_by_job_leases(db):
 
     # Two simultaneous clients using one worker identity share its capacity.
     with ThreadPoolExecutor(4) as clients:
-        claims = list(clients.map(lambda _: pool.claim_job("limited", backend="mock")["job"], range(4)))
+        claims = list(clients.map(lambda _: pool.claim_job("limited", trusted=True, backend="mock")["job"], range(4)))
     claimed = [job for job in claims if job is not None]
     assert len(claimed) == 2
 
     # A delayed heartbeat must not free slots still held by job leases.
-    pool.record_heartbeat("limited", backend="mock", max_concurrency=2, active_jobs=0)
-    assert pool.claim_job("limited", backend="mock")["job"] is None
+    pool.record_heartbeat("limited", trusted=True, backend="mock", max_concurrency=2, active_jobs=0)
+    assert pool.claim_job("limited", trusted=True, backend="mock")["job"] is None
     first = claimed[0]
     result = asdict(Verifier("mock").verify(SOURCE, SIG))
-    pool.complete_job(first["job_id"], "limited", first["lease_epoch"], result)
-    assert pool.claim_job("limited", backend="mock")["job"] is not None
-    assert pool.claim_job("limited", backend="mock")["job"] is None
+    pool.complete_job(first["job_id"], "limited", first["lease_epoch"], result, trusted=True)
+    assert pool.claim_job("limited", trusted=True, backend="mock")["job"] is not None
+    assert pool.claim_job("limited", trusted=True, backend="mock")["job"] is None
 
     # Expired leases become available to the same worker again.
     assert db.reclaim_expired_verification_jobs(time.time() + pool.job_lease_ttl + 1) == 2
-    assert pool.claim_job("limited", backend="mock")["job"] is not None
+    assert pool.claim_job("limited", trusted=True, backend="mock")["job"] is not None
 
 
 def test_worker_capacity_long_poll_wakes_on_completion(db):
@@ -110,13 +110,13 @@ def test_worker_capacity_long_poll_wakes_on_completion(db):
         conn.executemany("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at)
                             VALUES(?,'L1','mock',?,?)""",
                          ((str(i), SOURCE, time.time()) for i in range(2)))
-    first = pool.claim_job("single", backend="mock")["job"]
+    first = pool.claim_job("single", trusted=True, backend="mock")["job"]
     with ThreadPoolExecutor(1) as clients:
-        waiting = clients.submit(pool.claim_job, "single", backend="mock", wait_seconds=3)
+        waiting = clients.submit(pool.claim_job, "single", trusted=True, backend="mock", wait_seconds=3)
         with pytest.raises(TimeoutError):
             waiting.result(timeout=.1)
         pool.complete_job(first["job_id"], "single", first["lease_epoch"],
-                          asdict(Verifier("mock").verify(SOURCE, SIG)))
+                          asdict(Verifier("mock").verify(SOURCE, SIG)), trusted=True)
         assert waiting.result(timeout=2)["job"]["job_id"] != first["job_id"]
 
 
@@ -187,13 +187,13 @@ def test_exhausted_leases_and_close(db):
     with ThreadPoolExecutor(2) as clients:
         waiting = clients.submit(pool.verify, SOURCE, SIG)
         for epoch in (1, 2, 3):
-            job = pool.claim_job("worker", backend="mock", wait_seconds=1)["job"]
+            job = pool.claim_job("worker", trusted=True, backend="mock", wait_seconds=1)["job"]
             assert job["lease_epoch"] == job["attempts"] == epoch
             db.reclaim_expired_leases(now=job["lease_expires_at"])
         assert "max attempts" in waiting.result(timeout=1).errors[0]
         check = clients.submit(pool.verify, SOURCE, SIG)
-        pool.claim_job("worker", backend="mock", wait_seconds=1)
-        poll = clients.submit(pool.claim_job, "worker", backend="mock", wait_seconds=30)
+        pool.claim_job("worker", trusted=True, backend="mock", wait_seconds=1)
+        poll = clients.submit(pool.claim_job, "worker", trusted=True, backend="mock", wait_seconds=30)
         pool.close()
         assert "closed" in check.result(timeout=1).errors[0]
         assert poll.result(timeout=1) == {"job": None}
@@ -293,10 +293,10 @@ def test_failed_check_is_counted_once(db):
     pool = RemoteVerifier(db, "mock", l1_timeout=5)
     with ThreadPoolExecutor(1) as clients:
         wait = clients.submit(pool.verify, SOURCE, SIG)
-        job = pool.claim_job("w", backend="mock", wait_seconds=1)["job"]
+        job = pool.claim_job("w", trusted=True, backend="mock", wait_seconds=1)["job"]
         report = asdict(Verifier("mock").verify(SOURCE, SIG))
         report.update(errors=["failed"], duration_ms=17)
-        pool.complete_job(job["job_id"], "w", job["lease_epoch"], report)
+        pool.complete_job(job["job_id"], "w", job["lease_epoch"], report, trusted=True)
         assert not wait.result(timeout=1).ok
     worker, = pool.pool_status()["workers"]
     assert (worker["jobs_completed"], worker["jobs_failed"], worker["total_compile_ms"]) == (0, 1, 17)

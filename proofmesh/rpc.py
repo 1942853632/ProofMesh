@@ -143,7 +143,7 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None, al
     rpc_id = message["id"]
     if type(rpc_id) not in (int, str):
         return error(None, -32600, "Invalid request id")
-    if role == "verifier":
+    if role in ("verifier", "trusted_verifier", "draft_verifier"):
         return error(rpc_id, -32003, "verifier role cannot access MCP")
     params = message.get("params", {})
     if not isinstance(params, dict):

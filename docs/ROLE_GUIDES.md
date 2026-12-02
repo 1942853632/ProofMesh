@@ -49,7 +49,7 @@ env -i HOME="$HOME" PATH="$PATH" TERM="$TERM" PROOFMESH_TOKEN="$PROOFMESH_TOKEN"
 claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch" --allowedTools "mcp__proofmesh__*"
 ```
 
-使用 stdio 时，请在自己的虚拟环境中手动运行 `python -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.8.0`，再在专用空目录配置 `proofmesh-mcp-stdio`。将 Cursor 的可用工具限制为 ProofMesh MCP。
+使用 stdio 时，请在自己的虚拟环境中手动运行 `python -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.9.0`，再在专用空目录配置 `proofmesh-mcp-stdio`。将 Cursor 的可用工具限制为 ProofMesh MCP。
 
 **默认不设时间和 Token 上限。** 从管理员取得 MCP 地址和成员令牌，即可直连开工。如需控制消耗，认领时按需填写 `available_minutes`、`max_verify_attempts`、`token_budget`。Token 数供 Agent 自行跟踪。需要本地时间和调用次数上限时，可选用带 `--max-minutes`、`--max-calls` 的 stdio 代理。无论声明多长时间，超过短租约仍无活动，服务端都会回收节点。
 
@@ -113,7 +113,7 @@ claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,
 ```text
 请部署团队 ProofMesh。域名=[已解析的域名]，Lean 项目=[含 lakefile 和 Mathlib 缓存的绝对路径]，成员=[planner 成员名和各 prover 成员名]。在本机完成以下操作，凭据仅写入受限文件，不在终端、日志或答复中打印。
 
-1. 由管理员手动检出 v2.8.0 并在 Python 3.11+ venv 安装。以服务账户执行 proofmesh doctor --lean-project "$PROOFMESH_LEAN_PROJECT" 和 proofmesh smoke-test --backend lean，检查工具链和协作流程。用含 import Mathlib 和 example : True := by trivial 的临时 Lean 文件跑一次 lake env lean，验证缓存可用。
+1. 由管理员手动检出 v2.9.0 并在 Python 3.11+ venv 安装。以服务账户执行 proofmesh doctor --lean-project "$PROOFMESH_LEAN_PROJECT" 和 proofmesh smoke-test --backend lean，检查工具链和协作流程。用含 import Mathlib 和 example : True := by trivial 的临时 Lean 文件跑一次 lake env lean，验证缓存可用。
 
 2. 创建服务账户 proofmesh 和私有状态目录。首装时按实际名单运行 proofmesh init-tokens --planner alice,bob --provers chen,lin --admins lead --out /etc/proofmesh/tokens.json，生成服务账户可读的 0600 凭据文件。已有凭据时复用。分别准备带成员名标签的私有凭据供管理员分发，群里只需要 MCP 地址与 task_id。
 
@@ -152,7 +152,7 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 - 只做只读工具链与 Mathlib 缓存复用，绝不读取或上传任何 Goldbach 官方租约、凭据或未核验私有证明。
 
 【执行步骤】
-1. 若尚未安装 proofmesh，由管理员在 Python 3.11+ venv 手动安装 git+https://github.com/zhu-chen/ProofMesh.git@v2.8.0（纯标准库，零第三方依赖）。
+1. 若尚未安装 proofmesh，由管理员在 Python 3.11+ venv 手动安装 git+https://github.com/zhu-chen/ProofMesh.git@v2.9.0（纯标准库，零第三方依赖）。
 2. 运行 proofmesh doctor --write-config "$HOME/.config/proofmesh/verifier.json"，自动复用本机已有的 Lean 4.36.0 工具链、Goldbach/Lake 项目和 Mathlib .olean 缓存，并写出 0600 权限无密钥配置文件。
 3. 参考仓库 deploy/proofmesh-verifier-worker.service.example（或先在独立终端试跑）启动 Worker：
    proofmesh verifier-worker --config "$HOME/.config/proofmesh/verifier.json" --url "[Host基址]" --worker-id "[节点名]" --backend lean --max-concurrency [并发槽位]
@@ -162,11 +162,11 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 升级期间，远程 Host 只向已通过心跳报告 v2.8.0 或以上版本的 Worker 派发 Lean L1 与公理审计作业。每台较高配 Linux 节点使用独立服务账户，部署相同版本的 Lean 4.36.0、Lake 项目和任务所需缓存。手动运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean`，用 `proofmesh verifiers --url "$BASE"` 检查 ONLINE、完成数与失败数。节点主动发出 HTTPS 请求，只需出站连通 Host。房主也可在 Host 通过 `proofmesh verifiers --db team.sqlite3` 查看。
 
-长期运行可使用 [Worker systemd 模板](../deploy/proofmesh-verifier-worker.service.example)。模板从仅管理员可读的 `/etc/proofmesh/verifier.env` 读取 `PROOFMESH_URL`（HTTPS 基址）、本节点 `PROOFMESH_TOKEN`、含固定版 Lake 的 `PATH` 和 `PROOFMESH_LEAN_PROJECT`，默认以机器名标识节点。需要 L2 时给有 Docker 运行权限的节点配置预装的 `PROOFMESH_L2_IMAGE`，并给 Host 加 `--remote-l2`。将 `--max-concurrency` 设为本机可以同时承载的编译数。
+长期运行可使用 [Worker systemd 模板](../deploy/proofmesh-verifier-worker.service.example)。模板从仅管理员可读的 `/etc/proofmesh/verifier.env` 读取 `PROOFMESH_URL`（HTTPS 基址）、本节点 `PROOFMESH_TOKEN`、含固定版 Lake 的 `PATH` 和 `PROOFMESH_LEAN_PROJECT`，默认使用随机 Worker ID。需要 L2 时给有 Docker 运行权限的节点配置预装的 `PROOFMESH_L2_IMAGE`，并给 Host 加 `--remote-l2`。将 `--max-concurrency` 设为本机可以同时承载的编译数。
 
 ### 兼任 Verifier 的成员
 
-房主可运行 `proofmesh init-tokens --planner alice --provers bob --verifiers alice,gpu1 --out members.json`。Alice 的单枚令牌同时具备 Planner 和 Verifier 权限，Bob 仅证明，gpu1 仅验证。Prover 或 Admin 也可同样兼任 Verifier。Host 按发起请求的成员 ID 优先派给本人的空闲 Worker。节点离线或已满时直接进入共享池，节点无响应时按 Host 的 `--affinity-grace` 超时回退。Worker 默认共享，加 `--only-own` 后只领自己的作业。
+房主可运行 `proofmesh init-tokens --planner alice --provers bob --verifiers alice,gpu1 --out members.json`。Alice 的单枚令牌同时具备 Planner 和 Verifier 权限，Bob 仅证明，gpu1 仅验证。Prover 或 Admin 也可同样兼任 Verifier。`--trusted-verifiers` 生成可信身份，`--draft-verifiers` 生成仅本人草稿身份。静态 verifier 兼容 trusted_verifier，可处理全池作业。draft_verifier 只可处理本人草稿。Host 仅为草稿按发起成员设置亲和性，正式提交直接进入可信共享池。节点离线或已满时直接进入共享池，节点无响应时按 Host 的 `--affinity-grace` 超时回退。Worker 默认共享，加 `--only-own` 后只领自己的作业。
 
 ### 复用已有环境
 
@@ -175,7 +175,7 @@ proofmesh doctor --write-config ~/.config/proofmesh/verifier.json
 proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BASE" --backend lean
 ```
 
-`doctor`、`verifier-worker` 与本地模式的 `serve` 共用配置。可用 `--config` 或 `PROOFMESH_VERIFIER_CONFIG` 指定文件。默认依次查找当前目录的 `proofmesh-verifier.json` 和 `~/.config/proofmesh/verifier.json`。路径设置依次取自命令行、配置文件、环境变量和自动发现；配置中的相对路径以该文件所在目录为基准。自动发现识别常见的 Goldbach 和 toolkit 检出、Lean 4.36.0 工具链与现成的 Mathlib 缓存。用 `--no-auto-discover` 关闭目录探测。
+`doctor`、`verifier-worker` 与本地模式的 `serve` 共用配置。可用 `--config` 或 `PROOFMESH_VERIFIER_CONFIG` 指定文件。默认只查找 `~/.config/proofmesh/verifier.json`。POSIX 系统上的配置文件及其父目录须禁止组和其他用户写入。路径设置依次取自命令行、配置文件、环境变量和自动发现；配置中的相对路径以该文件所在目录为基准。自动发现识别常见的 Goldbach 和 toolkit 检出、Lean 4.36.0 工具链与现成的 Mathlib 缓存。用 `--no-auto-discover` 关闭目录探测。
 
 `doctor --write-config` 新建权限为 0600 的文件，仅保存环境路径、已配置的 L2 镜像和 `"token_env": "PROOFMESH_TOKEN"`。可在文件里补充 `url`、`worker_id`、`backend`、`only_own`、`max_concurrency` 和超时设置。若已设置 Host 基址环境变量 `PROOFMESH_URL`，启动 Worker 时可以省略 `--url`。含明文 `token` 的配置必须只对文件所有者开放。
 

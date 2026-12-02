@@ -17,7 +17,7 @@ from dataclasses import asdict
 from . import __version__
 from .attribution import canonical_member, infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
 from .db import FAILURE_CLASSES, NOTE_KINDS, ProofMeshDB, sqlite_count, start_session, touch_presence
-from .guard import MAX_PROOF_BYTES, check_lean_source, normalize_sublemma_hygiene, visible_source
+from .guard import MAX_PROOF_BYTES, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene
 from .invites import InviteService, clean_peer_text, credential_pattern, member_identifier, static_token_map, string
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .model_tiers import (LABELS, RUBRIC, MODEL_TIERS, NODE_DIFFICULTIES, SOURCES, TIER_RANKS, canonical_model_name, classify_model,
@@ -181,6 +181,14 @@ def assert_can_manage_task(conn, task_id, *, change_members=False):
         if not change_members and (task["owner_planner"] is None or member in json.loads(task["co_planners"])):
             return
     raise PermissionError("task belongs to another planner")
+
+
+def scoped_fragment(value, name, *, empty=False, limit=MAX_PROOF_BYTES):
+    value = string(value, name, limit, empty=empty)
+    errors = check_scoped_fragment(value)
+    if errors:
+        raise ValueError(f"{name}: " + "; ".join(errors))
+    return normalize_sublemma_hygiene(value)
 
 
 def proposition(value, allowed_imports=None):
@@ -583,6 +591,12 @@ class ProofMeshService(InviteService):
             if count >= 500:
                 raise ValueError("task bulletin note limit reached")
             now = time.time()
+            if role not in ("planner", "admin"):
+                total, recent = conn.execute("""SELECT count(*) FILTER (WHERE task_id=?),
+                    count(*) FILTER (WHERE created_at>?) FROM task_notes WHERE author_member=?""",
+                    (task_id, now - 60, author)).fetchone()
+                if total >= 50 or recent >= 5:
+                    raise ValueError("member note quota reached")
             note = conn.execute(f"""INSERT INTO task_notes
                 (task_id,node_id,author_member,author_role,kind,authority,content,created_at)
                 VALUES (?,?,?,?,?,?,?,?) RETURNING {NOTE_FIELDS}""",
@@ -591,7 +605,7 @@ class ProofMeshService(InviteService):
             return {"ok": True, "note": dict(note)}
 
     def list_notes(self, task_id, limit=20, since_id=None, kind=None, node_id=None):
-        if _identity.get()[0] == "verifier":
+        if _identity.get()[0] not in ("prover", "planner", "admin"):
             raise PermissionError("participant role required")
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("limit must be an integer from 1 to 50")
@@ -612,7 +626,11 @@ class ProofMeshService(InviteService):
 
     def create_task(self, module_name, frozen_statement, imports=None, task_id=None, root_node_id=None,
                     child_specs=None, glue_proof=None, helpers="", allowed_imports=None, shared_prelude: str = "",
-                    owner_planner=None, co_planners=None, priority=10, tags=None, dispatch_enabled=True):
+                    owner_planner=None, co_planners=None, priority=10, tags=None, dispatch_enabled=True, glue_helpers=None):
+        if glue_helpers is not None:
+            if helpers:
+                raise ValueError("supply only one of helpers and glue_helpers")
+            helpers = glue_helpers
         role, member, _ = _identity.get()
         if role not in ("planner", "admin"):
             raise PermissionError("planner role required")
@@ -621,7 +639,7 @@ class ProofMeshService(InviteService):
                 raise PermissionError("task belongs to another planner")
             owner_planner = member
         if owner_planner is not None:
-            member_identifier(owner_planner)
+            owner_planner = member_identifier(owner_planner)
         co_planners = unique_list(co_planners, "co_planners", member_identifier, 32)
         tags = unique_list(tags, "tags", normalized_tag, 16)
         if priority is None:
@@ -638,17 +656,15 @@ class ProofMeshService(InviteService):
             permitted.update(module_names(allowed_imports))
         imports = modules(imports, module_name, permitted)
         statement = proposition(frozen_statement, permitted)
-        helpers = normalize_sublemma_hygiene(string(helpers, "helpers", MAX_PROOF_BYTES, empty=True))
+        helpers = scoped_fragment(helpers, "helpers", empty=True)
         children = [] if child_specs is None else child_nodes(child_specs, imports, module_name, permitted)
         children = prepare_children([dict(node_id=root, parent_node_id=None, imports=imports)], root, children)
         if helpers.strip() and not children:
             raise ValueError("initial helpers require a glue proof")
         if bool(children) != (glue_proof is not None):
             raise ValueError("initial children and glue_proof must be supplied together")
-        shared_prelude = normalize_sublemma_hygiene(string(shared_prelude, "shared_prelude", MAX_PROOF_BYTES, empty=True))
+        shared_prelude = scoped_fragment(shared_prelude, "shared_prelude", empty=True)
         if shared_prelude:
-            if visible_source(shared_prelude) is None:
-                raise ValueError("unbalanced comment in shared_prelude")
             guard = check_lean_source(shared_prelude, require_theorem=False, allow_sorry=False, forbid_global_simp=True)
             if not guard.ok:
                 raise ValueError("; ".join(guard.errors))
@@ -660,7 +676,7 @@ class ProofMeshService(InviteService):
         result = None
         if children:
             source, sig = obligation(module_name, statement, self._imports(imports, children),
-                                     string(glue_proof, "glue_proof", MAX_PROOF_BYTES), children, helpers,
+                                     scoped_fragment(glue_proof, "glue_proof"), children, helpers,
                                      shared_prelude=shared_prelude)
             result = self.verifier.verify(source, sig, target_module=module_name, allowed_imports=permitted)
             if not result.ok:
@@ -697,6 +713,8 @@ class ProofMeshService(InviteService):
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
+            if proposal:
+                self._check_pending_quota(conn, contributor, node_id, node["task_id"])
             if proposal is None:
                 assert_can_manage_task(conn, node["task_id"])
             if review and (node["version"] != review["target_version"] or node["status"] == "PRUNED"):
@@ -731,7 +749,7 @@ class ProofMeshService(InviteService):
         if node["shared_prelude"]:
             imports = sorted(set(imports).union(node["task_imports"]))
         imports = self._imports(imports, node["deps"])
-        helpers = normalize_sublemma_hygiene(string(glue_helpers, "glue_helpers", MAX_PROOF_BYTES, empty=True))
+        helpers = scoped_fragment(glue_helpers, "glue_helpers", empty=True)
         with self.db.transaction(write=False) as conn:
             kept, new_children, pruned = replan_children(conn, node, keep_children, child_specs, imports)
             if proposal and any(c["min_tier"] for c in new_children):
@@ -739,7 +757,7 @@ class ProofMeshService(InviteService):
         children = kept + new_children
         if helpers.strip() and not children:
             raise ValueError("glue_helpers require a glue proof")
-        proof_helpers = normalize_sublemma_hygiene(string(proof_helpers, "proof_helpers", MAX_PROOF_BYTES, empty=True))
+        proof_helpers = scoped_fragment(proof_helpers, "proof_helpers", empty=True)
         if proof_helpers.strip() and proof_body is None:
             raise ValueError("proof_helpers require a proof_body")
         result = None
@@ -754,11 +772,11 @@ class ProofMeshService(InviteService):
             harness = normalize_harness(harness)
             harness_version = normalize_harness_version(harness_version)
         if proof_body is not None:
-            proof_body = normalize_sublemma_hygiene(string(proof_body, "proof_body", MAX_PROOF_BYTES))
+            proof_body = scoped_fragment(proof_body, "proof_body")
             credit = (contributor, model_family, harness, model_id, harness_version)
             status = "VERIFIED"
         elif children:
-            glue_proof = normalize_sublemma_hygiene(string(glue_proof, "glue_proof", MAX_PROOF_BYTES))
+            glue_proof = scoped_fragment(glue_proof, "glue_proof")
             status = "DECOMPOSED"
         if review:
             contributor = review["proposer_member"]
@@ -791,6 +809,7 @@ class ProofMeshService(InviteService):
                 raise ValueError("children changed during replan")
             now = time.time()
             if proposal:
+                self._check_pending_quota(conn, contributor, node_id, node["task_id"])
                 proposal_id = "prop_" + secrets.token_hex(6)
                 row = conn.execute("""INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,target_version,
                     keep_children,child_specs,glue_proof,glue_helpers,rationale,proposer_member,proposer_model_id,
@@ -799,7 +818,6 @@ class ProofMeshService(InviteService):
                     (proposal_id, node["task_id"], node_id, node["version"], json.dumps(keep_children), json.dumps(child_specs),
                      glue_proof, helpers, proposal["rationale"], contributor, model_id, model_family, harness,
                      classify_model(model_id, self.tier_overrides)["tier"], now)).fetchone()
-                blocker_note(conn, node["task_id"], node_id, "Replan proposal pending review: " + proposal_id)
                 return {"ok": True, "proposal": proposal_payload(row)}
             prune_replanned(conn, node_id, pruned, now)
             conn.execute("""UPDATE nodes SET version=version+1,replan_count=replan_count+1,status=?,statement=?,imports=?,glue_proof=?,
@@ -839,10 +857,17 @@ class ProofMeshService(InviteService):
         if contains_secret(fields):
             raise ValueError("submitted data contains a ProofMesh credential")
 
+    @staticmethod
+    def _check_pending_quota(conn, author, target, task):
+        pending, duplicate = conn.execute("""SELECT count(*),count(*) FILTER (WHERE proposer_member=? AND target_node_id=?)
+            FROM replan_proposals WHERE task_id=? AND status='PENDING'""", (author, target, task)).fetchone()
+        if duplicate or pending >= 20:
+            raise ValueError("pending proposal quota reached")
+
     def propose_replan(self, target_node_id, glue_proof, rationale, child_specs=None, keep_children=None,
                        glue_helpers="", agent_id=None, model_id="unknown", model_family="unknown", harness="unknown"):
         role, member, _ = _identity.get()
-        if role == "verifier":
+        if role not in ("prover", "planner", "admin"):
             raise PermissionError("participant role required")
         rationale = string(clean_peer_text(string(rationale, "rationale", 1024)).strip(), "rationale", 1024)
         author = member or (member_identifier(canonical_member(string(agent_id, "agent_id"))) if agent_id else role)
@@ -851,12 +876,18 @@ class ProofMeshService(InviteService):
         harness = normalize_harness(harness)
         self._check_proposal_fields([target_node_id, glue_proof, rationale, child_specs, keep_children,
                                      glue_helpers, author, model_id, family, harness])
+        with self.db.transaction() as conn:
+            now = time.time()
+            conn.execute("DELETE FROM proposal_attempts WHERE created_at<=?", (now - 60,))
+            if conn.execute("SELECT count(*) FROM proposal_attempts WHERE member_key=?", (author,)).fetchone()[0] >= 2:
+                raise ValueError("member proposal rate limit reached")
+            conn.execute("INSERT INTO proposal_attempts(member_key,created_at) VALUES(?,?)", (author, now))
         return self._replan(target_node_id, child_specs=child_specs, keep_children=[] if keep_children is None else keep_children,
                             glue_proof=glue_proof, glue_helpers=glue_helpers, contributor=author, model_id=model_id,
                             model_family=family, harness=harness, proposal={"rationale": rationale})
 
     def list_replan_proposals(self, task_id, status=None):
-        if _identity.get()[0] == "verifier":
+        if _identity.get()[0] not in ("prover", "planner", "admin"):
             raise PermissionError("participant role required")
         if status is not None and status not in ("PENDING", "APPROVED", "REJECTED"):
             raise ValueError("invalid proposal status")
@@ -981,6 +1012,9 @@ class ProofMeshService(InviteService):
                             "dispatch_enabled", "open_nodes", "leased_nodes", "verified_leaves", "total_leaves",
                             "needs_replan_nodes")
             tasks = [{key: task[key] for key in summary_keys} for task in task_summaries(conn)]
+            if public:
+                for task in tasks:
+                    task["tags"] = []
             pending = conn.execute("SELECT count(*) FROM replan_proposals WHERE status='PENDING'").fetchone()[0]
             merged = conn.execute("SELECT COUNT(merged_source) FROM tasks").fetchone()[0]
             runs, passed, duration = conn.execute("""SELECT count(*),coalesce(sum(ok),0),
@@ -996,7 +1030,8 @@ class ProofMeshService(InviteService):
                 WHERE n.status='LEASED' AND n.lease_expires_at>? ORDER BY n.node_id""", (now,)))
             # Only these columns cross the public boundary. Worker capabilities and job payloads stay private.
             diagnostic_columns = "" if public else ",v.lean_error_digest,v.verifiable_fact"
-            recent_notes = [dict(row) for row in conn.execute(
+            recent_notes_count = conn.execute("SELECT count(*) FROM task_notes").fetchone()[0]
+            recent_notes = [] if public else [dict(row) for row in conn.execute(
                 f"SELECT {NOTE_FIELDS} FROM task_notes ORDER BY note_id DESC LIMIT 20")]
             recent_runs = [{**r, "ok": bool(r["ok"])} for r in conn.execute(f"""SELECT v.run_id,n.task_id,
                 v.node_id,v.tier,v.backend,v.ok,v.duration_ms,v.peak_rss_mb{diagnostic_columns}
@@ -1030,7 +1065,7 @@ class ProofMeshService(InviteService):
         for w in pool["workers"]:
             attempts = w["jobs_completed"] + w["jobs_failed"]
             worker = {key: w[key] for key in ("worker_id", "member_id", "status", "backend", "active_jobs",
-                                               "max_concurrency", "jobs_completed", "jobs_failed", "worker_version", "update_available")}
+                                               "max_concurrency", "jobs_completed", "jobs_failed", "worker_version", "update_available", "trusted")}
             workers.append(dict(**worker, only_own=bool(w["capabilities"].get("only_own")),
                                 avg_compile_ms=round(w["total_compile_ms"] / attempts, 1) if attempts else 0,
                                 total_compile_seconds=w["total_compile_ms"] / 1000))
@@ -1080,7 +1115,7 @@ class ProofMeshService(InviteService):
                                 self_reported_output=sum(m["self_reported_output_tokens"] for m in report["members"])),
                     outcomes=outcomes, alerts=alerts, tasks_summary=tasks, leaderboards=dict(**report, verifiers=workers),
                     recent_activity=dict(recent_verifications=recent_runs, recent_completions=completions,
-                                         recent_notes=recent_notes))
+                                         recent_notes=recent_notes, recent_notes_count=recent_notes_count))
 
     def list_tasks(self):
         with self.db.transaction(write=False) as conn:
@@ -1428,6 +1463,8 @@ class ProofMeshService(InviteService):
                             tokens=validate_token_usage(tokens_used, input_tokens, output_tokens))
 
     def _verify(self, node_id, agent_id, body, *, helpers="", draft=False, specs=None, tokens=(0, 0, 0)):
+        helpers = scoped_fragment(helpers, "helpers", empty=True)
+        body = scoped_fragment(body, "proof term")
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
             action = "verify_draft" if draft else "submit_proof" if specs is None else "submit_refinement"
@@ -1447,8 +1484,6 @@ class ProofMeshService(InviteService):
             conn.execute("""UPDATE nodes SET lease_expires_at=?, verify_attempts_used=verify_attempts_used+?
                             WHERE node_id=?""",
                          (lease_expiry(time.time(), self.db.lease_ttl, node["session_deadline_at"]), int(draft), node_id))
-        helpers = normalize_sublemma_hygiene(string(helpers, "helpers", MAX_PROOF_BYTES, empty=True))
-        body = normalize_sublemma_hygiene(string(body, "proof term", MAX_PROOF_BYTES))
         source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
                                  body, children, helpers, node_id=node_id if node["parent_node_id"] else None,
                                  deps=node["deps"], shared_prelude=node["shared_prelude"])
@@ -1460,7 +1495,8 @@ class ProofMeshService(InviteService):
         final_source = None
         with self.db.transaction() as conn:
             current = self._owned(conn, node_id, agent_id, node["lease_epoch"])
-            record(conn, node_id, node["lease_epoch"], result)
+            tier = "DRAFT" if draft and getattr(self.verifier, "mode", "local") == "remote" else "L1"
+            record(conn, node_id, node["lease_epoch"], result, tier=tier)
             now = time.time()
             if draft or not result.ok:
                 record_activity(conn, current, now, result=result)
@@ -1528,7 +1564,7 @@ class ProofMeshService(InviteService):
             raise ValueError("checkpoint note contains a code fence or tag")
         checkpoint = dict(note=note, agent_id=agent_id)
         for key, value in (("partial_code", partial_code), ("helpers", helpers)):
-            string(value, key, MAX_CHECKPOINT_BYTES, empty=True)
+            scoped_fragment(value, key, limit=MAX_CHECKPOINT_BYTES, empty=True)
             if value:
                 guard = check_lean_source(value, allow_sorry=True, require_theorem=False)
                 if not guard.ok:
@@ -1572,15 +1608,17 @@ class ProofMeshService(InviteService):
             check = conn.execute("""SELECT * FROM verifications WHERE node_id=? AND lease_epoch=?
                                     AND tier='L1' ORDER BY run_id DESC LIMIT 1""",
                                  (node_id, node["lease_epoch"])).fetchone()
-            trusted = check is not None and check["compiler_checked"] and not check["ok"]
+            trusted = check is not None and check["backend"] == "lean" and check["compiler_checked"] and not check["ok"]
+            member_key = _identity.get()[1] or canonical_member(agent_id)
             ver = node["version"]
             conn.execute("""DELETE FROM negative_cache WHERE node_id=? AND version=? AND failure_class=?
-                            AND strategy_fingerprint=? AND model_family=?""", (node_id, ver, failure_class, fingerprint, family))
+                            AND strategy_fingerprint=? AND model_family=? AND member_key=?""",
+                         (node_id, ver, failure_class, fingerprint, family, member_key))
             conn.execute("""INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
-                         lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest)
-                         VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (node_id, ver, failure_class, fingerprint, approach,
+                         lean_error_digest,verifiable_fact,recommended_action,model_family,member_key,compiler_fact,compiler_digest)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (node_id, ver, failure_class, fingerprint, approach,
                          clean_peer_text(lean_error_digest)[:300], clean_peer_text(verifiable_fact)[:180],
-                         clean_peer_text(recommended_action)[:180], family,
+                         clean_peer_text(recommended_action)[:180], family, member_key,
                          clean_peer_text(check["verifiable_fact"]) if trusted else "",
                          clean_peer_text(check["lean_error_digest"]) if trusted else ""))
             conn.execute("""DELETE FROM negative_cache WHERE node_id=? AND version=? AND id NOT IN (
@@ -1590,9 +1628,10 @@ class ProofMeshService(InviteService):
                             outcome="FAILED_FALSE" if failure_class == "STATEMENT_FALSE" else "FAILED")
             first = node["first_false_family"] if node["first_false_version"] == ver else None
             stats = conn.execute("""SELECT count(*),count(DISTINCT nullif(model_family,'unknown')),
-                count(DISTINCT nullif(model_family,'unknown')) FILTER (WHERE failure_class='MISSING_HYPOTHESIS')
+                count(DISTINCT nullif(model_family,'unknown')) FILTER (WHERE failure_class='MISSING_HYPOTHESIS'),
+                count(DISTINCT nullif(member_key,'')),count(*) FILTER (WHERE compiler_digest!='' AND member_key!='')
                 FROM negative_cache WHERE node_id=? AND version=?""", (node_id, ver)).fetchone()
-            failures, families, missing = stats
+            failures, families, missing, members, checked_failures = stats
             compile_ms = conn.execute("""SELECT coalesce(sum(duration_ms),0) FROM verifications
                                          WHERE node_id=? AND ok=0""", (node_id,)).fetchone()[0]
             tier = classify_model(node["model_id"], self.tier_overrides)["tier"]
@@ -1611,6 +1650,8 @@ class ProofMeshService(InviteService):
                     reason = f"{failures} distinct failures on version {ver}"
                 elif failures >= 2 and compile_ms >= 900_000:
                     reason = f"{failures} failures and {compile_ms} ms of failed compilation"
+            if members < 2 or not checked_failures:
+                reason = None
             status = "NEEDS_REPLAN" if reason else "OPEN"
             escalated = (not reason and stuck and failures >= 2 and tier in ("C", "B", "U")
                          and node["difficulty"] in ("chore", "normal"))

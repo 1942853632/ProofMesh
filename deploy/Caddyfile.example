@@ -1,3 +1,27 @@
+{
+    servers {
+        timeouts {
+            read_header 10s
+            read_body 30s
+            idle 60s
+        }
+    }
+}
+
 {$PROOFMESH_DOMAIN} {
+    # Bind ProofMesh to loopback and set --trust-proxy-hops 1 for this direct proxy.
+    # Caddy replaces untrusted forwarding headers. Rate-limit redemption per client
+    # at the edge as well when multiple coordinators share a public endpoint.
+    @redeem path /api/invites/redeem
+    request_body @redeem {
+        max_size 4096
+    }
+    @mcp path /mcp
+    request_body @mcp {
+        max_size 4194304
+    }
+    request_body {
+        max_size 16777216
+    }
     reverse_proxy 127.0.0.1:8765
 }

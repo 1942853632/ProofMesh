@@ -108,7 +108,7 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 <pre id="redeem-powershell"></pre><button data-copy="redeem-powershell">复制 PowerShell 环境变量</button></article></section>
 <section id="admin-invites-panel" hidden><h2>管理员邀请码与成员令牌管理</h2>
 <form id="create-invite"><div class="invite-fields"><label>邀请角色<select id="create-role">
-<option>prover</option><option>planner</option><option>verifier</option><option>prover+verifier</option><option>planner+verifier</option></select></label>
+<option>prover</option><option>planner</option></select></label>
 <label>可用次数<input id="create-uses" type="number" min="1" max="1000" value="20" required></label>
 <label>有效期（小时）<input id="create-hours" type="number" min="0.01" max="720" step="any" value="48" required></label>
 <label>备注<input id="create-note" maxlength="240"></label></div><button>生成邀请码（免重启生效）</button></form>
@@ -398,7 +398,7 @@ function renderPool(pool) {
                      w.jobs_completed, w.jobs_failed, runs ? Math.round(w.total_compile_ms / runs) : '—'])
       row.append(element('td', v));
     const modeCell = element('td');
-    modeCell.append(badge(w.capabilities.only_own ? '仅本人' : '共享'));
+    modeCell.append(badge(w.trusted ? (w.capabilities.only_own ? '可信 · 仅本人' : '可信 · 共享') : '仅本人草稿'));
     row.append(modeCell);
     return row;
   }));
@@ -463,10 +463,11 @@ function renderLive(data) {
   el('host-mode').textContent = v.verifier_mode + ' / ' + v.backend;
   el('as-of').textContent = '更新于 ' + new Date(r.server_time*1000).toLocaleTimeString();
   const view = JSON.stringify([online.total_nodes, online.planners.count, online.provers.members, data.model_tiers_summary, v, o, t, b,
-    a.recent_notes, a.recent_completions, a.recent_verifications.map(run => run.run_id), data.tasks_summary, data.alerts, r.total_active_minutes]);
+    a.recent_notes_count, a.recent_notes, a.recent_completions, a.recent_verifications.map(run => run.run_id), data.tasks_summary, data.alerts, r.total_active_minutes]);
   if (lastLive === view) return;
   lastLive = view;
-  renderNotes('live-notes', a.recent_notes);
+  if (!a.recent_notes.length && a.recent_notes_count) el('live-notes').textContent = '共 ' + a.recent_notes_count + ' 条公告';
+  else renderNotes('live-notes', a.recent_notes);
   el('alerts').replaceChildren(...data.alerts.map(alert => element('p', alert.message, alert.severity)));
   el('alerts').hidden = !data.alerts.length;
   const kpis = [
@@ -512,7 +513,7 @@ function renderLive(data) {
   el('live-formula').textContent = b.scoring_formula;
   drawTable('live-workers', ['状态','节点 ID','成员','后端','版本','模式','忙 / 总槽位','完成 / 失败','平均 ms'],
     b.verifiers.map(w => [w.status,w.worker_id,w.member_id || '—',w.backend,
-      (w.worker_version || 'unknown') + (w.update_available ? ' · 可升级' : ''),w.only_own ? '仅本人' : '共享',
+      (w.worker_version || 'unknown') + (w.update_available ? ' · 可升级' : ''),w.trusted ? (w.only_own ? '可信 · 仅本人' : '可信 · 共享') : '仅本人草稿',
       w.active_jobs+' / '+w.max_concurrency,w.jobs_completed+' / '+w.jobs_failed,w.avg_compile_ms]));
   function modelWithTier(m) {
     const group = element('span', m.model_id + ' ');
@@ -570,7 +571,7 @@ function buildInvite() {
       commands.push('workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"');
     }
     if (client === 'cursor' || verifier)
-      commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.8.0');
+      commands.push('python3 -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.9.0');
     if (participant && client === 'codex')
       commands.push('codex mcp add proofmesh --url ' + shellQuote(mcp) + ' --bearer-token-env-var PROOFMESH_TOKEN');
     if (participant && client === 'claude-code') {
@@ -748,7 +749,7 @@ async function update() {
     const [health, pool] = await Promise.all([api('/api/health'), api('/api/verifiers')]);
     if (seq !== serial) return;
     renderPool(pool);
-    const tasks = health.role === 'verifier' ? [] : await api('/api/tasks');
+    const tasks = ['verifier','trusted_verifier','draft_verifier'].includes(health.role) ? [] : await api('/api/tasks');
     if (seq !== serial) return;
     const old = selectedTask || el('tasks').value;
     el('tasks').replaceChildren(...tasks.map(t => {
@@ -760,7 +761,7 @@ async function update() {
     el('identity').replaceChildren(badge([(health.roles || [health.role]).join('+'), health.member_id, health.backend].filter(Boolean).join(' · ')));
     const id = el('tasks').value;
     if (!id) {
-      el('message').textContent = health.role === 'verifier' ? '' : '暂无任务';
+      el('message').textContent = ['verifier','trusted_verifier','draft_verifier'].includes(health.role) ? '' : '暂无任务';
       el('workspace').hidden = true;
       lastView = '';
       return;

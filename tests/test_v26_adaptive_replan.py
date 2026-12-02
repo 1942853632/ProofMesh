@@ -48,9 +48,11 @@ def child(name, **fields):
     return dict(node_id=name, statement="True", **fields)
 
 
-def fail(svc, model, kind, approach):
-    svc.claim_node("treeRoot", "peer", model_id=model)
-    return svc.report_failure("treeRoot", "peer", kind, approach)
+def fail(svc, model, kind, approach, member="peer", checked_failure=None):
+    svc.claim_node("treeRoot", member, model_id=model)
+    if checked_failure:
+        checked_failure(svc, "treeRoot")
+    return svc.report_failure("treeRoot", member, kind, approach)
 
 
 @pytest.mark.parametrize("difficulty,minimum", [("chore", None), ("normal", "C")])
@@ -70,9 +72,9 @@ def test_second_distinct_failure_escalates(service, difficulty, minimum):
     ([("deepseek-flash", "LOCAL_STUCK"), ("gemini-4-neon", "OOM_BLOWUP")], "Tier S"),
     ([("unknown", "HYPOTHESIS_WEAK")] * 3, "3 distinct failures"),
 ])
-def test_stage_two_signals_and_authoritative_note(service, reports, reason):
+def test_stage_two_signals_and_authoritative_note(service, reports, reason, checked_failure):
     for i, (model, kind) in enumerate(reports):
-        response = fail(service, model, kind, str(i))
+        response = fail(service, model, kind, str(i), member=f"peer{i}", checked_failure=checked_failure)
     assert response["status"] == "NEEDS_REPLAN" and response["replan_triggered"] and not response["escalated"]
     assert reason in response["replan_reason"]
     [note] = service.list_notes("tree")["notes"]
@@ -83,15 +85,14 @@ def test_stage_two_signals_and_authoritative_note(service, reports, reason):
     assert fail(service, "gemini-4-neon", "LOCAL_STUCK", "new version")["status"] == "OPEN"
 
 
-def test_compile_time_trigger_and_full_bulletin(service):
+def test_compile_time_trigger_and_full_bulletin(service, checked_failure):
     service.claim_node("treeRoot", "peer", model_id="deepseek-flash")
-    assert not service.verify_draft("treeRoot", "peer", "by fail")["ok"]
+    checked_failure(service, "treeRoot", duration_ms=900000)
     with service.db.transaction() as conn:
-        conn.execute("UPDATE verifications SET duration_ms=900000")
         conn.executemany("""INSERT INTO task_notes(task_id,kind,author_member,author_role,authority,content,created_at)
                             VALUES('tree','question','peer','prover','untrusted_peer','?',?)""", ((i,) for i in range(500)))
     service.report_failure("treeRoot", "peer", "LOCAL_STUCK", "one")
-    result = fail(service, "deepseek-flash", "TACTIC_TIMEOUT", "two")
+    result = fail(service, "deepseek-flash", "TACTIC_TIMEOUT", "two", member="peer2")
     assert result["replan_triggered"] and "900000 ms" in result["replan_reason"]
     assert not service.list_notes("tree", kind="blocker")["notes"]
 
@@ -134,13 +135,13 @@ def test_surgical_replacement_preserves_subtrees_and_sessions(lean):
 def test_graph_checks_and_budget(lean):
     lean.replan_node("treeRoot", keep_children=["A", "D"], child_specs=[child("Keep", depends_on=["D"])],
                      glue_proof="by exact A")
-    for keep, specs, message in [
+    for index, (keep, specs, message) in enumerate([
         (["Keep"], [], "referenced by active"), (["A", "A"], [], "unique active"), (["B"], [], "active direct"),
         ([], [], "child specs"), (["A"], [child("A")], "duplicate"), (["A"], [child("X", depends_on=["treeRoot"])], "cycle"),
         (["A"], [child("X", depends_on=["D"])], "unknown dependency"), (["A"], [child("X" + str(i)) for i in range(8)], "child specs")
-    ]:
+    ]):
         with pytest.raises(ValueError, match=message):
-            lean.propose_replan("treeRoot", "by trivial", "split", specs, keep)
+            lean.propose_replan("treeRoot", "by trivial", "split", specs, keep, agent_id=f"case{index}")
     overview = lean.replan_node("treeRoot", keep_children=["A"], child_specs=[
         child("After", depends_on=["Before"]), child("Before", depends_on=["A"])], glue_proof="by exact After")
     assert {n["node_id"] for n in overview["nodes"] if n["status"] == "OPEN"} == {"A", "After", "Before"}
@@ -156,13 +157,18 @@ def test_proposal_review_and_credit(lean):
     data = dict(target_node_id="treeRoot", glue_proof="by exact X", rationale="保留 A", keep_children=["A"],
                 child_specs=[child("X", depends_on=["A"], preferred_tier="B", difficulty="hard")],
                 model_id="kimi-k3.1-pro", harness="codex")
-    with authenticated_as("prover", "author"):
+    with authenticated_as("prover", "invalid"):
         with pytest.raises(ValueError, match="notInScope"):
             lean.propose_replan(**{**data, "glue_proof": "by exact notInScope"})
         with pytest.raises(PermissionError):
             lean.propose_replan(**{**data, "child_specs": [child("X", min_tier="A")]})
         assert not lean.list_replan_proposals("tree")["proposals"]
-        first, second, third = [lean.propose_replan(**data)["proposal"] for _ in range(3)]
+    proposals = []
+    for member in ("first", "author", "third"):
+        with authenticated_as("prover", member):
+            proposals.append(lean.propose_replan(**data)["proposal"])
+    first, second, third = proposals
+    with authenticated_as("prover", "author"):
         assert first["target_version"] == 1 and first["proposer_tier"] == "B"
         listed = lean.list_replan_proposals("tree", "PENDING")
         delimiter = listed["untrusted_data_delimiter"]

@@ -1,12 +1,13 @@
 """Construct standalone obligations and assemble the same proof terms in dependency order."""
 
 import json
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from textwrap import indent
 
-from .guard import check_lean_source, normalize_sublemma_hygiene, signature_present, visible_source
+from .guard import check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene, signature_present, visible_source
 
 
 def import_header(imports):
@@ -17,6 +18,16 @@ def proposition_term(statement):
     if "\n" in statement or ":=" in statement:
         return "(\n" + indent(statement, "  ") + "\n)"
     return f"({statement})"
+
+
+def frozen_contract(name, expression):
+    # Lean generalizes universe levels in declaration types. A hole appearing
+    # only in an abbrev's body can instead cause an unresolved-universe error.
+    if re.search(r"\b(?:Type|Sort)\s+_\b", expression):
+        return (f"private abbrev {name} (witness : (\n" + indent(expression, "  ")
+                + "\n) → True := fun _ => True.intro) : Prop :=\n"
+                  "  (fun {p : Prop} (_ : p → True) => p) witness\n")
+    return f"private abbrev {name} : Prop :=\n" + indent(expression, "  ") + "\n"
 
 
 def theorem_signature(name, statement, children=()):
@@ -52,7 +63,7 @@ def obligation(name, statement, imports, body, children=(), helpers="", *, node_
         # Elaborate the type before helper names or local instances enter scope.
         domains = [proposition_term(c["statement"]) for c in hypotheses]
         contract = " → ".join([*domains, proposition_term(statement)])
-        source += f"private abbrev proofMeshFrozenType : Prop := {contract}\n"
+        source += frozen_contract("proofMeshFrozenType", contract)
         source += "section ProofMeshHelpers\n" + normalize_sublemma_hygiene(helpers) + "\n"
     source += signature + " :=\n" + indent(normalize_sublemma_hygiene(body), "  ") + "\n"
     if helpers.strip():
@@ -105,7 +116,13 @@ def merge_task(task, nodes, *, allowed_imports=None):
         return MergeResult(False, "", ["expected a single root"])
     if roots[0]["statement"] != task["frozen_statement"]:
         return MergeResult(False, "", ["root proposition differs from the frozen task statement"])
-    output = [shared_header((m for n in nodes for m in n["imports"]), task.get("shared_prelude", ""))]
+    prelude = task.get("shared_prelude", "")
+    errors = check_scoped_fragment(prelude)
+    if errors:
+        return MergeResult(False, "", errors)
+    output = [shared_header((m for n in nodes for m in n["imports"]), prelude)]
+    output.append("section\n" + frozen_contract("proofMeshRootFrozenContract",
+                                                proposition_term(task["frozen_statement"])) + "end\n")
     by_id = {node["node_id"]: node for node in nodes}
     try:
         order = proof_order(nodes)
@@ -121,6 +138,9 @@ def merge_task(task, nodes, *, allowed_imports=None):
             helpers = node.get("verified_helpers", "")
         else:
             return MergeResult(False, "", [f"{key} is incomplete"])
+        errors = check_scoped_fragment(body) + check_scoped_fragment(helpers)
+        if errors:
+            return MergeResult(False, "", errors)
         hypotheses = [by_id[dep] for dep in node.get("depends_on", ())] + children[key]
         if hypotheses:
             lines = ["by"]
@@ -140,6 +160,7 @@ def merge_task(task, nodes, *, allowed_imports=None):
         if not signature_present(theorem, signature):
             return MergeResult(False, "", [f"{key}: expected exactly one frozen theorem signature"])
         output.append(theorem)
+    output.append(f"example : proofMeshRootFrozenContract := @{task['module_name']}\n")
     source = "\n".join(part for part in output if part)
     if allowed_imports is None:
         permitted = task.get("allowed_imports", task.get("imports", ()))

@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 
-DEFAULT_CONFIG_PATHS = [Path("./proofmesh-verifier.json"), Path.home() / ".config/proofmesh/verifier.json"]
+DEFAULT_CONFIG_PATHS = [Path.home() / ".config/proofmesh/verifier.json"]
 CACHE_ENV = {"LAKE_ARTIFACT_CACHE": "true", "LAKE_RESTORE_ARTIFACTS": "true"}
 PATH_KEYS = ("lean_project", "lean_bin", "goldbach_repo", "toolkit_dir")
 REPO_MARKERS = ("tools/goldbach.py", ".github/scripts/outside-guard.mjs")
@@ -30,8 +30,13 @@ def load_verifier_config(config_path=None, *, auto_discover=True):
     path = Path(path).expanduser()
     try:
         with path.open(encoding="utf-8") as stream:
-            private = sys.platform == "win32" or not (os.fstat(stream.fileno()).st_mode & 0o077)
+            mode = os.fstat(stream.fileno()).st_mode
+            if sys.platform != "win32" and (mode | path.parent.stat().st_mode) & 0o022:
+                raise PermissionError("verifier config and parent directory must not be group/other writable")
+            private = sys.platform == "win32" or not (mode & 0o077)
             config = json.load(stream)
+    except PermissionError as exc:
+        raise ValueError(str(exc)) from exc
     except (OSError, ValueError) as exc:
         raise ValueError(f"cannot read verifier JSON config at {path}") from exc
     if not isinstance(config, dict) or config.keys() - CONFIG_KEYS:

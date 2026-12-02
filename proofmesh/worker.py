@@ -5,7 +5,7 @@ import json
 import logging
 import math
 import os
-import socket
+import secrets
 import subprocess
 import sys
 import threading
@@ -60,7 +60,7 @@ class VerifierWorker:
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout)
         self.url = url.rstrip("/")
         self.token = token
-        self.worker_id = worker_id or socket.gethostname()
+        self.worker_id = worker_id or "w-" + secrets.token_hex(4)
         worker_identity(self.worker_id, self.verifier.backend)
         self.max_concurrency = max_concurrency
         self.poll_wait = poll_wait

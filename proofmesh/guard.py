@@ -128,6 +128,33 @@ def visible_source(source):
     return None if depth else "".join(visible)
 
 
+def check_scoped_fragment(code: str, *, allow_global_open: bool = False) -> list[str]:
+    visible = visible_source(code)
+    if visible is None:
+        return ["unbalanced comment in fragment"]
+    if (any(name in visible for name in ("ProofMeshHelpers", "ProofMesh.Node_", "proofMeshRootFrozenContract"))
+            or re.search(r"\b(?:namespace|end)\s+ProofMesh\b", visible)):
+        return ["reserved ProofMesh identifier in fragment"]
+    depth = 0
+    previous = None
+    previous_end = 0
+    for token in re.finditer(r"[\w.']+|[^\s]", visible):
+        word = token.group()
+        if word in ("namespace", "section", "mutual"):
+            if previous not in (None, ";", "noncomputable", "public") and "\n" not in visible[previous_end:token.start()]:
+                return ["block opener must start a command in fragment"]
+            depth += 1
+        elif word == "end":
+            depth -= 1
+            if depth < 0:
+                return ["unbalanced 'end' escapes enclosing scope"]
+        elif not depth and not allow_global_open and (word == "export" or (word == "instance" and previous != "local")):
+            return ["global instance or export in fragment"]
+        previous = word
+        previous_end = token.end()
+    return ["unclosed section/namespace/mutual block in fragment"] if depth else []
+
+
 def signature_present(source, signature):
     """Require the generated declaration, including its exact multi-line type."""
     visible = visible_source(source)
