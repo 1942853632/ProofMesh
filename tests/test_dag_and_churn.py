@@ -107,7 +107,7 @@ def test_top_k_dedup_size_and_provenance(service):
     service.claim_node("root", "a")
     result = service.report_failure("root", "a", "LOCAL_STUCK", "attempt" * 100, "5",
                                     lean_error_digest="E" * 1200, verifiable_fact="agent thinks False")
-    assert result["replan_triggered"]
+    assert not result["replan_triggered"]
     cache = service.get_task_overview("toy")["nodes"][0]["negative_cache"]
     assert [r["strategy_fingerprint"] for r in cache] == ["5", "4", "3", "2"]
     for r in cache:
@@ -136,12 +136,12 @@ def test_trusted_evidence_is_from_own_attempt(service, monkeypatch):
     assert all(peer_value(value) == "" for value in facts.values())
 
 
-def test_circuit_breaker_counts_families_not_reports(service):
+def test_circuit_breaker_rejects_uncorroborated_reports(service):
     for family in ("unknown", "alpha", "Alpha", "beta"):
         service.claim_node("root", "a", model_family=family)
         result = service.report_failure("root", "a", "STATEMENT_FALSE", "counterexample", strategy_fingerprint="same")
-        assert result["status"] == ("NEEDS_REPLAN" if family == "beta" else "OPEN")
-    assert service.list_open_nodes("toy") == []
+        assert result["status"] == "OPEN"
+    assert service.list_open_nodes("toy")
 
 
 def test_reopen_database_preserves_checkpoint_and_backend(service):
@@ -167,13 +167,13 @@ def test_votes_stay_on_their_node_version(service):
     assert service.report_failure("root", "second", "STATEMENT_FALSE", "new version")["status"] == "OPEN"
 
 
-def test_failure_storage_cap_preserves_breaker_vote(service):
+def test_failure_storage_cap_excludes_legacy_votes(service):
     service.claim_node("root", "first", "alpha")
     service.report_failure("root", "first", "STATEMENT_FALSE", "first vote")
     seed_legacy_failures(service, 33)
     service.claim_node("root", "second", "beta")
     result = service.report_failure("root", "second", "STATEMENT_FALSE", "second vote")
-    assert result["status"] == "NEEDS_REPLAN" and "STATEMENT_FALSE" in result["replan_reason"]
+    assert result["status"] == "OPEN" and result["replan_reason"] is None
     assert service.db.conn.execute("SELECT COUNT(*) FROM negative_cache").fetchone()[0] == 32
 
 

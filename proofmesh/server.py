@@ -2,6 +2,7 @@
 
 import argparse
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -18,7 +19,7 @@ from . import __version__
 from .dashboard import PAGE
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
-from .invites import credential_pattern, member_roles, static_token_map
+from .invites import VERIFIER_ROLES, credential_pattern, member_roles, static_token_map
 from .local_config import add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .model_tiers import load_tier_overrides
 from .rpc import dispatch, error, tools_fingerprint
@@ -28,6 +29,23 @@ from .verifier_pool import LeaseConflict, RemoteVerifier
 
 
 class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(30)
+
+    def _client_ip(self):
+        peer = self.client_address[0]
+        hops = self.server.trust_proxy_hops
+        if not hops or not ipaddress.ip_address(peer).is_loopback:
+            return peer
+        chain = ",".join(self.headers.get_all("X-Forwarded-For", [])).split(",")
+        if len(chain) >= hops:
+            try:
+                return str(ipaddress.ip_address(chain[-hops].strip()))
+            except ValueError:
+                pass
+        return peer
+
     def log_request(self, code="-", size="-"):
         logging.getLogger(__name__).debug("HTTP response %s (%s bytes)", code, size)
 
@@ -47,6 +65,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if html:
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                             "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
         if mcp:
             self.send_header("X-ProofMesh-Version", __version__)
             self.send_header("X-ProofMesh-Tools-Hash", tools_fingerprint(self.role, self.server.allow_agent_approve_replan))
@@ -67,12 +90,16 @@ class Handler(BaseHTTPRequestHandler):
         self.public_view = False
         if redeem:
             return True
+        self.trusted_verifier = True  # Local host mode without credentials.
         matched = None
         if self.server.credentials or self.server.public_dashboard or self.server.has_dynamic_tokens():
+            self.trusted_verifier = False
             supplied = self.headers.get("Authorization", "").encode()
             for secret, identity in self.server.credentials.items():
                 if hmac.compare_digest(supplied, ("Bearer " + secret).encode()):
                     matched = identity
+                    role, roles, member = identity
+                    self.trusted_verifier = (member is None or bool(roles & {"verifier", "trusted_verifier", "admin"}))
             if matched is None and supplied.startswith(b"Bearer "):
                 matched = self.server.service.authenticate_dynamic_token(self.headers["Authorization"][7:])
             if matched is None:
@@ -87,7 +114,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/admin/") and (matched is None or not admin):
             self.reply(403, {"error": "admin role required"})
             return False
-        if self.roles == {"verifier"} and not (
+        if self.roles <= VERIFIER_ROLES and not (
                 (self.command == "GET" and path in ("/api/health", "/api/verifiers", "/api/cluster/live", "/api/models/tiers")) or path.startswith("/api/verifiers/")):
             self.reply(403, {"error": "verifier role restricted to worker endpoints"})
             return False
@@ -179,7 +206,7 @@ class Handler(BaseHTTPRequestHandler):
         redeem = path == "/api/invites/redeem"
         if not self.allowed(redeem=redeem):
             return
-        if redeem and not self.server.allow_invite_attempt(self.client_address[0]):
+        if redeem and not self.server.allow_invite_attempt(self._client_ip()):
             return self.reply(429, {"error": "too many invite attempts; try again later"})
         revoke = re.fullmatch(r"/api/admin/(invites|tokens)/([^/]+)/revoke", path)
         create_invite = path == "/api/admin/invites"
@@ -194,7 +221,7 @@ class Handler(BaseHTTPRequestHandler):
                 (node_route or proposals or review or policy_route or notes_route or worker_route or redeem or create_invite or revoke)):
             return self.reply(404, {"error": "not found"})
         if worker_route:
-            if self.roles.isdisjoint({"verifier", "admin"}) and (self.role, self.member_id) != ("planner", None):
+            if not self.trusted_verifier and self.roles.isdisjoint(VERIFIER_ROLES):
                 return self.reply(403, {"error": "verifier role required"})
             if getattr(self.server.service.verifier, "mode", "local") != "remote":
                 return self.reply(400, {"error": "remote verifier mode required"})
@@ -204,7 +231,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(415, {"error": "expected application/json"})
         try:
             length = int(self.headers.get("Content-Length", ""))
-            if not 0 <= length <= 16 * 1024 * 1024:
+            limit = 4096 if redeem else 4 * 1024 * 1024 if path == "/mcp" else 16 * 1024 * 1024
+            if not 0 <= length <= limit:
                 return self.reply(413, {"error": "request too large"})
             data = json.loads(self.rfile.read(length))
         except (ValueError, RecursionError):
@@ -249,21 +277,21 @@ class Handler(BaseHTTPRequestHandler):
                 with authenticated_as(self.role, self.member_id, self.roles):
                     return self.reply(201, service.post_note(notes_route[1], **data))
             if worker_route:
-                if not isinstance(data, dict) or "member_id" in data:
+                if not isinstance(data, dict) or data.keys() & {"member_id", "trusted"}:
                     raise ValueError("expected worker arguments")
                 pool = service.verifier
                 if job_route:
                     job_id, action = job_route.groups()
                     if action == "heartbeat":
-                        value = pool.heartbeat_job(job_id, member_id=self.member_id, **data)
+                        value = pool.heartbeat_job(job_id, member_id=self.member_id, trusted=self.trusted_verifier, **data)
                     else:
                         if "result" in data:
                             data["result_payload"] = data.pop("result")
-                        value = pool.complete_job(job_id, member_id=self.member_id, **data)
+                        value = pool.complete_job(job_id, member_id=self.member_id, trusted=self.trusted_verifier, **data)
                 elif path == "/api/verifiers/heartbeat":
-                    value = pool.record_heartbeat(member_id=self.member_id, **data)
+                    value = pool.record_heartbeat(member_id=self.member_id, trusted=self.trusted_verifier, **data)
                 else:
-                    value = pool.claim_job(member_id=self.member_id, **data)
+                    value = pool.claim_job(member_id=self.member_id, trusted=self.trusted_verifier, **data)
                 return self.reply(200, value)
             self.planner_presence(node_route[3] if node_route else "update_task_policy" if policy_route else "create_task")
             with authenticated_as(self.role, self.member_id, self.roles):
@@ -290,10 +318,38 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class ProofMeshHTTPServer(ThreadingHTTPServer):
-    daemon_threads = False
+    daemon_threads = True
+    request_queue_size = 64
+
+    def process_request(self, request, client_address):
+        if not self.connections.acquire(blocking=False):
+            try:
+                request.settimeout(0.1)
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n"
+                                b"X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connections.release()
 
     def __init__(self, address, service, token=None, tokens=None, public_dashboard=None,
-                 public_live_cache_seconds=None, allow_agent_approve_replan=False):
+                 public_live_cache_seconds=None, allow_agent_approve_replan=False, *, trust_proxy_hops=0, max_connections=128):
+        if type(trust_proxy_hops) is not int or trust_proxy_hops < 0:
+            raise ValueError("trust_proxy_hops must be a nonnegative integer")
+        self.trust_proxy_hops = trust_proxy_hops
+        self.connections = threading.BoundedSemaphore(max_connections)
         self.allow_agent_approve_replan = allow_agent_approve_replan
         if public_live_cache_seconds is None:
             public_live_cache_seconds = os.getenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", "0")
@@ -315,7 +371,7 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
                     raise ValueError("invalid token identity")
                 member = identity.get("member_id")
                 role, roles = member_roles(identity)
-                member_identifier(member)
+                member = member_identifier(member)
                 if not isinstance(secret, str) or not secret or secret == token:
                     raise ValueError("invalid or conflicting member credential")
                 self.credentials[secret] = (role, roles, member)
@@ -400,6 +456,7 @@ def main(argv=None):
                         default=os.getenv("PROOFMESH_ALLOW_AGENT_APPROVE_REPLAN") == "1")
     parser.add_argument("--affinity-grace", type=float, default=os.getenv("PROOFMESH_AFFINITY_GRACE", "3"))
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--trust-proxy-hops", type=int, default=os.getenv("PROOFMESH_TRUST_PROXY_HOPS", "0"))
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db", default="proofmesh.sqlite3")
     parser.add_argument("--lease-ttl", type=int)
@@ -418,6 +475,8 @@ def main(argv=None):
                         help="allow anonymous access to the sanitized live snapshot")
     parser.add_argument("--seed-demo", action="store_true")
     args = parser.parse_args(argv)
+    if args.trust_proxy_hops < 0:
+        parser.error("--trust-proxy-hops must be nonnegative")
     logging.basicConfig(level=logging.INFO)
     try:
         tokens = static_token_map(args.tokens_file)
@@ -426,6 +485,10 @@ def main(argv=None):
         parser.error(str(exc))
     db = ProofMeshDB(args.db, args.lease_ttl)
     try:
+        if args.host not in ("127.0.0.1", "::1", "localhost") and not (args.token or tokens):
+            with db.transaction(write=False) as conn:
+                if not conn.execute("SELECT 1 FROM member_tokens LIMIT 1").fetchone():
+                    parser.error("refusing to bind non-loopback host without authentication")
         config = (load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
                   if args.verifier_mode == "local" or args.config else {})
         timeouts = {key: getattr(args, key) if getattr(args, key) is not None else config.get(key)
@@ -450,7 +513,8 @@ def main(argv=None):
                                 goldbach_repo=paths["goldbach_repo"], **timeouts)
         service = ProofMeshService(db, verifier, tier_overrides=overrides)
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens, args.public_dashboard,
-                                 args.public_live_cache_seconds, args.allow_agent_approve_replan) as server:
+                                 args.public_live_cache_seconds, args.allow_agent_approve_replan,
+                                 trust_proxy_hops=args.trust_proxy_hops) as server:
             logging.info("ProofMesh listening on %s:%d (%s %s)", args.host, server.server_port,
                          verifier.mode, verifier.backend)
             # Remote workers must be able to claim the seed task's glue check.

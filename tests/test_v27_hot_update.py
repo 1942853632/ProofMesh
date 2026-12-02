@@ -124,7 +124,7 @@ def test_role_fingerprints_and_heartbeat(svc):
         alert, = [a for a in snap["alerts"] if a["code"] == "WORKER_OUTDATED"]
         assert alert["severity"] == "info" and "worker-1" in alert["message"]
     with pytest.raises(ValueError, match="worker_version"):
-        svc.verifier.record_heartbeat("w", backend="mock", worker_version="界" * 14)
+        svc.verifier.record_heartbeat("w", trusted=True, backend="mock", worker_version="界" * 14)
 
 
 def test_migrate_v26_worker(tmp_path):

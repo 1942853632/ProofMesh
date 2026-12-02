@@ -156,9 +156,9 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 
 ### 成员身份与本机优先调度
 
-令牌身份可在 `role` 之外声明 `roles` 数组，例如 `["planner","verifier"]`。MCP 和任务管理按主角色授权，Worker 接口另行检查 Verifier 或 Admin 权限。健康接口同时返回主角色和完整角色列表。
+令牌身份可在 `role` 之外声明 `roles` 数组，例如 `["planner","draft_verifier"]`。MCP 和任务管理按主角色授权，Worker 接口另行检查 Verifier 或 Admin 权限。健康接口同时返回主角色和完整角色列表。
 
-入队事务把请求成员写入 `verification_jobs.preferred_member_id`。具名请求使用鉴权身份，匿名兼容模式的证明操作取 `agent_id` 的成员部分。若该成员有心跳有效且检查种类、后端和空槽均匹配的节点，入队时把 `affinity_until` 设为当前时间加上 `--affinity-grace`（默认 3 秒，亦可用 `PROOFMESH_AFFINITY_GRACE`）。其余作业立即允许共享节点领取。长轮询在宽限期到点时醒来。仅本人节点始终按成员过滤。认领、完成、过期与回收更新活动槽位，Worker 心跳同步本机负载。
+仅 DRAFT 草稿入队时把请求成员写入 `verification_jobs.preferred_member_id`。具名请求使用鉴权身份，匿名兼容模式的证明操作取 `agent_id` 的成员部分。若该成员有心跳有效且检查种类、后端和空槽均匹配的节点，入队时把 `affinity_until` 设为当前时间加上 `--affinity-grace`（默认 3 秒，亦可用 `PROOFMESH_AFFINITY_GRACE`）。AUTHORITATIVE 作业的成员亲和与截止时间均为空，仅静态 trusted_verifier、兼容 verifier、Admin 或房主可领取和回写。动态旧 verifier 与 draft_verifier 在认领、续租、完成时均限本人草稿。长轮询在宽限期到点时醒来。仅本人节点始终按成员过滤。认领、完成、过期与回收更新活动槽位，Worker 心跳同步本机负载。
 
 本地模式 Host 与 Worker 通过同一配置和目录发现逻辑选择 Lean、Goldbach 工程、Mathlib 缓存与 toolkit。发现只探测固定的工程标志、工具链文件和缓存路径。配置示例见[独立验证节点](ROLE_GUIDES.md#独立验证节点)。
 
@@ -166,20 +166,22 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 
 `GET /api/cluster/live` 先回收过期租约，再在同一 SQLite 读事务内汇总任务、贡献会话、核验记录与 Worker 心跳。`member_presence` 持久记录成员最近一次调用，默认在线窗口为 300 秒。有效租约的持有者也计入在线 Prover。总节点按成员去重后加上在线 Worker，同一成员贡献的独立 Worker 单独计数，离线 Worker 的槽位不计入容量。Host uptime 从当前进程启动计时，累计活跃分钟取各会话认领至最后活动的时间，核验耗时按运行记录求和，自报 Token 独立统计。
 
-`--public-dashboard`（或 `PROOFMESH_PUBLIC_DASHBOARD=1`）开放匿名观测快照和模型分级目录。投影包括成员和 Worker 标识、模型、任务元数据、统计及 `recent_activity.recent_notes`（全站最近 20 条，最新在前，包含正文）。快照会遮蔽凭据，并排除命题、源码、草稿、失败详情与作业载荷。私有工作台和 MCP 要求有效凭据。命令行 `proofmesh live --db PATH --json` 使用相同的聚合逻辑，离线查询的 uptime 为零。
+`--public-dashboard`（或 `PROOFMESH_PUBLIC_DASHBOARD=1`）开放匿名观测快照和模型分级目录。投影包括成员和 Worker 标识、模型、任务元数据、统计及 `recent_activity.recent_notes_count`。公开快照的公告和标签数组为空。快照会遮蔽凭据，并排除命题、源码、草稿、失败详情与作业载荷。私有工作台和 MCP 要求有效凭据。命令行 `proofmesh live --db PATH --json` 使用相同的聚合逻辑，离线查询的 uptime 为零。
 
 
 ### 自助邀请与动态身份
 
 `proofmesh invite create/list/revoke` 和 `proofmesh tokens list/revoke` 支持 `--db` 或 `--url`。HTTP 管理入口位于 `/api/admin/invites`、`/api/admin/tokens`，接受已认证的 Admin 和无成员名的兼容单令牌 Planner。没有管理凭据的本地开发 Host 可通过 CLI 的 `--db` 创建首枚邀请。HTTP 令牌列表包含 Host 加载的静态身份；直读数据库时只列动态身份。控制台通过片段 `/live#invite?code=…` 预填邀请码，随后从地址栏移除该片段参数。
 
-`POST /api/invites/redeem` 接受同源浏览器 JSON 请求，也允许无 Origin 的客户端。每个来源 IP 每 60 秒最多尝试 20 次。SQLite 在同一写事务内检查邀请有效期、次数和成员名占用，扣减额度并签发个人令牌。数据库保存 SHA-256 摘要和掩码提示。明文邀请码只随创建响应返回，个人令牌只随兑换响应返回。
+`POST /api/invites/redeem` 接受同源浏览器 JSON 请求，也允许无 Origin 的客户端。兑换请求上限 4096 字节，每个来源 IP 每 60 秒最多尝试 20 次。回环反代可用 `--trust-proxy-hops 1` 选择转发链最右地址，默认使用直连地址。Host 最多并发 128 个连接，套接字超时 30 秒。SQLite 在同一写事务内检查邀请有效期、次数和成员名占用，扣减额度并签发个人令牌。数据库保存 SHA-256 摘要和掩码提示。明文邀请码只随创建响应返回，个人令牌只随兑换响应返回。
 
 每次请求先核对静态凭据，再查未吊销的动态令牌。作废邀请保留已签发身份，吊销个人令牌在下一次请求生效。首次签发动态令牌后，吊销最后一枚也会保留鉴权要求。房主可用本地数据库重新签发邀请。
 
+合并文件在导入和共享前置声明后定义私有命题 `proofMeshRootFrozenContract`。所有节点拼装完成后，Lean 用根定理常量检查该冻结类型。服务在写入证明、辅助声明和草稿前检查片段作用域及系统保留名。
+
 ## 失败升级与局部重拆
 
-同一版本按失败类别、策略指纹和模型族去重。以下任一条件会触发 `NEEDS_REPLAN`，Host 在公告容量允许时同步写入权威 blocker。
+同一版本按成员、失败类别、策略指纹和模型族去重。至少两个不同成员报告失败，且当前版本有可信编译失败摘要时，以下任一条件会触发 `NEEDS_REPLAN`，Host 在公告容量允许时同步写入权威 blocker。
 
 - 两个不同的具名模型族报告命题为假，或两个不同的具名模型族均报告缺少假设。
 - 当前 S/A 档模型报告策略受阻、超时、内存耗尽或缺少假设，且已有至少两个具名模型族失败。
@@ -188,6 +190,8 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 若节点继续开放，当前 C/B/U 档模型报告策略受阻、超时或内存耗尽，且已有两条不同失败记录，则 chore/normal 升为 hard。已有的最低档位原样保留，原先为空时设为 A。
 
 `keep_children` 选择保留的直属子树。Host 在剪枝后的活动图上检查依赖和环，使用保留与新增子命题共同构造 Lean L1 胶水验证目标。编译期间释放写锁。写回事务复核父节点、保留子节点和依赖，再剪枝、插入子节点、替换胶水并增加版本和重拆计数。仅保留已完成子树也可立即触发拼装与容器预检，两个结果分别记录。
+
+非规划成员每题最多发 50 条公告，每 60 秒最多发 5 条。每名提案人每 60 秒最多尝试 2 次，每个节点只允许一项本人待审提案，每题最多 20 项待审。待审数量由看板直接统计。
 
 `replan_proposals` 保存提案的目标版本和提交时的模型档位。创建提案和审批采纳分别执行 L1，mock 无法签发编译成功结果。审批在同一写事务内确认 PENDING、应用证明树变更、写入选定决策并给提案作者记录 DECOMPOSED 会话。迁移已有数据库时，原有节点的重拆计数从零开始。
 

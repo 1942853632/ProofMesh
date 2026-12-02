@@ -51,7 +51,7 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
         touch_presence(conn, "offline", role="planner", now=0)
     svc.verifier = RemoteVerifier(svc.db, "mock")
     for name, own in [("shared", False), ("personal", True), ("stale", False)]:
-        svc.verifier.record_heartbeat(name, member_id="gpu", backend="mock", max_concurrency=3,
+        svc.verifier.record_heartbeat(name, trusted=True, member_id="gpu", backend="mock", max_concurrency=3,
                                       active_jobs=1, capabilities={"only_own": own})
     with svc.db.transaction() as conn:
         conn.execute("UPDATE verifier_workers SET jobs_completed=2,jobs_failed=1,total_compile_ms=240 WHERE worker_id='shared'")
@@ -94,12 +94,13 @@ def test_live_roles_counters_activity_and_worker_ranking(svc):
     assert tasks["planned"]["owner_planner"] == "alice" and tasks["done"]["verified_leaves"] == 1
 
 
-def test_alerts_and_expiry_reconciliation(svc):
+def test_alerts_and_expiry_reconciliation(svc, checked_failure):
     svc.create_task(**task("parent", count=3))
     svc.claim_node("parent0", "expiring")
     svc.claim_node("parent1", "expired")
     for member, family in [("p", "gpt"), ("q", "claude")]:
         svc.claim_node("parent2", member, model_family=family)
+        checked_failure(svc, "parent2")
         svc.report_failure("parent2", member, "STATEMENT_FALSE", "counterexample")
     svc.verifier = RemoteVerifier(svc.db, "mock")
     with svc.db.transaction() as conn:
@@ -114,7 +115,7 @@ def test_alerts_and_expiry_reconciliation(svc):
     assert "parent0" in alerts["EXPIRING_LEASES"]["message"] and "parent1" not in str(alerts)
     assert data["outcomes"]["open_nodes"] == data["outcomes"]["needs_replan_nodes"] == 1
     assert data["online"]["provers"]["active_leased_nodes"] == 1
-    svc.verifier.record_heartbeat("online", backend="mock")
+    svc.verifier.record_heartbeat("online", trusted=True, backend="mock")
     assert "VERIFIER_BACKLOG" not in str(svc.get_cluster_live()["alerts"])
 
 
@@ -123,7 +124,9 @@ def test_public_projection_and_private_routes(svc, monkeypatch):
     svc.create_task(**{**task("done"), "frozen_statement": "True /\\ True"})
     svc.claim_node("doneRoot", "peer")
     svc.submit_proof("doneRoot", "peer", "by exact And.intro trivial trivial")
-    svc.create_task(**task("pending", owner_planner=keys["admin"]))
+    svc.create_task(**task("pending"))
+    with svc.db.transaction() as conn:
+        conn.execute("UPDATE tasks SET owner_planner=? WHERE task_id='pending'", (keys["admin"],))
     svc.claim_node("pendingRoot", "peer")
     svc.set_node_guidance("pendingRoot", "private planner advice")
     svc.save_checkpoint("pendingRoot", "peer", "by sorry -- private proof draft", note="private checkpoint")
@@ -241,7 +244,7 @@ def test_chromium_tabs_and_safe_invites(svc, monkeypatch):
     lean_bin = discover_local_verifier_env()["lean_bin"]
     if lean_bin:
         svc.verifier = Verifier("lean", lean_bin=lean_bin)
-    RemoteVerifier(svc.db, "mock").record_heartbeat("browser-worker", backend="mock", worker_version="2.6.0")
+    RemoteVerifier(svc.db, "mock").record_heartbeat("browser-worker", trusted=True, backend="mock", worker_version="2.6.0")
     keys, tokens = roster(ops="admin")
     member = '<b id="browser-injection">peer</b>'
     svc.create_task(**task("first"))

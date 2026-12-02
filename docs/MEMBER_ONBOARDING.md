@@ -74,7 +74,7 @@ claude mcp add --transport http proofmesh http://127.0.0.1:8765/mcp
 
 ## Cursor
 
-使用 stdio 时，请在自己的虚拟环境中手动运行 `python -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.8.0`，再在专用空目录配置 `proofmesh-mcp-stdio`。将 Cursor 的可用工具限制为 ProofMesh MCP。
+使用 stdio 时，请在自己的虚拟环境中手动运行 `python -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.9.0`，再在专用空目录配置 `proofmesh-mcp-stdio`。将 Cursor 的可用工具限制为 ProofMesh MCP。
 
 本机演示可将下列内容放入 `.cursor/mcp.json`，随后在 MCP 设置中启用 ProofMesh。
 
@@ -149,6 +149,8 @@ claude mcp add --transport http proofmesh http://127.0.0.1:8765/mcp
 
 Host 使用 `--verifier-mode remote` 时，多位 Planner 和 Prover 继续使用同一个 MCP 地址。提交后，Host 等待较高配 Linux 节点返回编译结果。成员可通过看板或 `proofmesh verifiers --url "$BASE"` 查看节点在线状态、占用槽位和排队数。Planner 和 Admin 可直接调用 `get_cluster_verifiers`。
 
+自助邀请只签发 prover 或 planner。成员 ID 为 1–32 位 ASCII 字母、数字、点、下划线或连字符，以字母或数字开头。吊销后仍保留该名字。
+
 提供验证算力的成员从房主取得 Host 的 HTTPS 基址与具名令牌，把令牌放入私有环境变量 `PROOFMESH_TOKEN`。已担任 Planner 或 Prover 时，可请房主在 `init-tokens` 的 `--verifiers` 名单中加入同一成员名。例如 `--planner alice --verifiers alice,gpu1` 会为 Alice 生成一枚双角色令牌。
 
 在自己的机器上运行 `proofmesh doctor`，可查看自动找到的 Lean 4.36.0、Goldbach 工程及 Mathlib 缓存路径。以下命令保存环境并启动只处理本人作业的节点。
@@ -158,4 +160,4 @@ proofmesh doctor --write-config ~/.config/proofmesh/verifier.json
 proofmesh verifier-worker --config ~/.config/proofmesh/verifier.json --url "$BASE" --worker-id alice-local --backend lean --only-own
 ```
 
-本机下线、槽位用尽或未及时领取时，共享池会接手本人的作业。愿意验证他人作业时，去掉 `--only-own`。每个 Worker 使用独立的节点 ID，同一成员可以有多个 Worker。[独立验证节点](ROLE_GUIDES.md#独立验证节点)
+本机下线、槽位用尽或未及时领取时，共享池会接手本人的作业。静态可信 Worker 去掉 `--only-own` 后可领取共享作业。draft_verifier 和旧邀请签发的 verifier 仅可核验本人草稿。严格提交等待可信 Worker。每个 Worker 使用独立的节点 ID，同一成员可以有多个 Worker。[独立验证节点](ROLE_GUIDES.md#独立验证节点)

@@ -154,7 +154,7 @@ def test_dashboard_templates():
     prompt = PAGE.split("const lines = [", 1)[1].split("el('agent-prompt').textContent", 1)[0]
     assert all(cmd not in prompt for cmd in ("codex mcp add", "claude mcp add-json", "pip install"))
     assert all(word not in PAGE for word in ("innerHTML", "outerHTML", "insertAdjacentHTML", "localStorage", "sessionStorage"))
-    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.8.0" in PAGE
+    assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.9.0" in PAGE
 
 
 def test_cli_startup_requires_sandbox(tmp_path, monkeypatch):
@@ -175,6 +175,6 @@ def test_legacy_workers_cannot_claim_lean_l1():
 
     with closing(ProofMeshDB(":memory:")) as db:
         pool = RemoteVerifier(db)
-        pool.record_heartbeat("legacy", backend="lean", worker_version="2.7.0")
+        pool.record_heartbeat("legacy", trusted=True, backend="lean", worker_version="2.7.0")
         with pytest.raises(ValueError, match="v2.8.0"):
-            pool.claim_job("legacy", backend="lean", kinds=["L1", "AXIOMS"])
+            pool.claim_job("legacy", trusted=True, backend="lean", kinds=["L1", "AXIOMS"])

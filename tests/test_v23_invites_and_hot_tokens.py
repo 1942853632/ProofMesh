@@ -54,7 +54,7 @@ def test_live_issuance_roles_revocation_and_storage(service, tmp_path, monkeypat
     keys, static = roster(owner="admin", existing="planner")
     admin = keys["owner"]
     with team_server(service, static) as base:
-        status, invite = request(base, INVITES, {"roles": ["prover", "verifier"], "max_uses": 3}, admin)
+        status, invite = request(base, INVITES, {"roles": ["prover"], "max_uses": 3}, admin)
         assert status == 201 and invite["created_by"] == "owner"
         code = invite["code"]
         status, personal = redeem(base, "  " + code, "member")
@@ -66,14 +66,14 @@ def test_live_issuance_roles_revocation_and_storage(service, tmp_path, monkeypat
             assert redeem(base, code, member) == (409, {"error": "member_id is already registered"})
         assert request(base, INVITES, token=admin)[1][0]["uses_count"] == 1
         status, health = request(base, "/api/health", token=token)
-        assert status == 200 and health["roles"] == ["prover", "verifier"] and health["member_id"] == "member"
+        assert status == 200 and health["roles"] == ["prover"] and health["member_id"] == "member"
         used = service.list_member_tokens()[0]["last_used_at"]
         assert used is not None
         status, tools = request(base, "/mcp", rpc("tools/list"), token)
         assert status == 200 and "claim_node" in [t["name"] for t in tools["result"]["tools"]]
-        assert request(base, "/api/verifiers/heartbeat", {"worker_id": "worker", "backend": "mock"}, token)[0] == 200
+        assert request(base, "/api/verifiers/heartbeat", {"worker_id": "worker", "backend": "mock"}, token)[0] == 403
         assert service.list_member_tokens()[0]["last_used_at"] == used
-        assert request(base, "/api/verifiers/heartbeat", {"worker_id": token, "backend": "mock"}, token)[0] == 400
+        assert request(base, "/api/verifiers/heartbeat", {"worker_id": token, "backend": "mock"}, admin)[0] == 400
         _, response = request(base, "/mcp", rpc("tools/call", {"name": "claim_next_node",
                               "arguments": {"agent_id": "member", "model_id": code}}), token)
         assert response["result"]["isError"] and code not in json.dumps(response)
@@ -101,7 +101,8 @@ def test_live_issuance_roles_revocation_and_storage(service, tmp_path, monkeypat
         assert request(base, TOKENS + "/missing/revoke", {}, admin)[0] == 404
 
         invite = service.create_invite(role="planner")
-        status, result = redeem(base, invite["code"], "member")
+        assert redeem(base, invite["code"], "MEMBER")[0] == 409
+        status, result = redeem(base, invite["code"], "planner2")
         assert status == 201
         status, tools = request(base, "/mcp", rpc("tools/list"), result["token"])
         assert status == 200 and "create_task" in [t["name"] for t in tools["result"]["tools"]]
@@ -188,10 +189,10 @@ def test_cli_management(service, tmp_path, capsys, monkeypatch, source):
             assert cli.main([*args, *target, "--json"]) == 0
             return json.loads(capsys.readouterr().out)
 
-        invite = run("invite", "create", "--role", "planner", "--also-verifier", "--max-uses", "2", "--note", "hi\x01")
+        invite = run("invite", "create", "--role", "planner", "--max-uses", "2", "--note", "hi\x01")
         if source == "url":
             assert invite["url"] == base + "/live#invite?code=" + invite["code"]
-        assert invite["roles"] == ["planner", "verifier"] and invite["note"] == "hi"
+        assert invite["roles"] == ["planner"] and invite["note"] == "hi"
         assert run("invite", "list") == [{k: v for k, v in invite.items() if k not in {"code", "url"}}]
         status, personal = redeem(base, invite["code"], "cli-member")
         assert status == 201

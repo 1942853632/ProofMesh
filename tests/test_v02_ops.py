@@ -30,7 +30,7 @@ def children(*names):
     return [{"node_id": name, "statement": "True"} for name in names]
 
 
-def test_replace_dead_subtree(svc):
+def test_replace_dead_subtree(svc, checked_failure):
     svc.create_task(MODULE, "True", task_id="toy", root_node_id="root",
                     child_specs=children("left", "right"), glue_proof="by exact left")
     svc.claim_node("left", "one")
@@ -38,6 +38,7 @@ def test_replace_dead_subtree(svc):
     svc.claim_node("leased", "worker")
     for family in ("a", "b"):
         svc.claim_node("stuck", family, family)
+        checked_failure(svc, "stuck")
         outcome = svc.report_failure("stuck", family, "STATEMENT_FALSE", "counterexample")
     assert outcome["status"] == "NEEDS_REPLAN"
     with pytest.raises(ValueError, match="bound by parent glue"):

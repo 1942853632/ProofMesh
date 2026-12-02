@@ -3,6 +3,7 @@
 import json
 import secrets
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
@@ -41,7 +42,9 @@ def unpack_notes(response):
     return notes
 
 
-def test_mcp_bulletin_crosses_siblings_and_paginates(service):
+def test_mcp_bulletin_crosses_siblings_and_paginates(service, monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
     keys, tokens = roster(bob="prover", alice="planner")
     with team_server(service, tokens) as base:
         for key in keys.values():
@@ -56,6 +59,7 @@ def test_mcp_bulletin_crosses_siblings_and_paginates(service):
         assert unpack_notes(empty) == [] and empty["latest_note_id"] == 0 and empty["peer_policy"] == PEER_POLICY
         notes = []
         for i in range(21):
+            now += 15
             kind = "proof_idea" if i % 2 else "question"
             note = success(base, keys["bob"], "post_note", task_id="tree", node_id="tree0",
                            agent_id="bob:window", kind=kind, content=f"hint {i}")["note"]
@@ -127,7 +131,11 @@ def test_rest_roles_and_public_redaction(service, monkeypatch):
         for key in (None, keys["bob"]):
             status, live = request(base, "/api/cluster/live", token=key)
             assert status == 200 and static not in json.dumps(live)
-            assert live["recent_activity"]["recent_notes"][-1]["content"] == "old [redacted]"
+            if key:
+                assert live["recent_activity"]["recent_notes"][-1]["content"] == "old [redacted]"
+            else:
+                assert live["recent_activity"]["recent_notes"] == []
+                assert live["recent_activity"]["recent_notes_count"] == 5
 
 
 def test_validation_and_atomic_capacity(service, tmp_path):

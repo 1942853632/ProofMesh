@@ -37,7 +37,7 @@ proofmesh live --db team.sqlite3 --json       # 离线快照
 
 ```sh
 proofmesh upgrade --url "$PROOFMESH_URL" --check  # 查询 Host 版本
-proofmesh upgrade --version 2.8.0                 # 安装指定发布版
+proofmesh upgrade --version 2.9.0                 # 安装指定发布版
 proofmesh upgrade --source ./ProofMesh            # 安装本地可信工作副本
 proofmesh verifier-worker --url "$PROOFMESH_URL" --auto-update
 ```
@@ -46,7 +46,7 @@ Host 只公布版本号。客户端默认从 `https://github.com/zhu-chen/ProofM
 
 ## 任务公告与共享经验板
 
-在任务工作台发布 Mathlib 引理、证明思路、阻塞或问题，可关联具体节点。领取节点时只推送最近 10 条权威公告。同伴笔记数见 `untrusted_notes_count`，按需调用 `list_notes` 查看。Planner 和 Admin 可发布权威广播。开启公开大屏后，访客可在「Agent 共享经验板」阅读全站最近 20 条公告的正文、署名和关联节点。
+在任务工作台发布 Mathlib 引理、证明思路、阻塞或问题，可关联具体节点。领取节点时只推送最近 10 条权威公告。同伴笔记数见 `untrusted_notes_count`，按需调用 `list_notes` 查看。Planner 和 Admin 可发布权威广播。访客可查看公告总数。成员登录后可阅读最近 20 条公告和任务标签。
 
 ```sh
 proofmesh notes post --url "$PROOFMESH_URL" --task-id "$TASK_ID" --kind question --content "两个子节点是否都需要自然数假设？"
@@ -57,17 +57,17 @@ proofmesh notes list --url "$PROOFMESH_URL" --task-id "$TASK_ID" --since-id 0 --
 
 ## 自助邀请与令牌吊销
 
-管理员或单令牌房主登录 `/live#invite`，选择角色、次数和有效期，复制群发链接 `/live#invite?code=…`。成员打开链接，填写成员 ID，将仅显示一次的个人令牌保存到本机 `PROOFMESH_TOKEN`，即可使用页面生成的接入命令。请在 HTTPS 团队 Host 上分发链接。
+管理员或单令牌房主登录 `/live#invite`，选择 prover 或 planner、次数和有效期，复制群发链接 `/live#invite?code=…`。成员打开链接，填写成员 ID，将仅显示一次的个人令牌保存到本机 `PROOFMESH_TOKEN`，即可使用页面生成的接入命令。请在 HTTPS 团队 Host 上分发链接。
 
 ```sh
-proofmesh invite create --url "$PROOFMESH_URL" --role prover --also-verifier --max-uses 20
+proofmesh invite create --url "$PROOFMESH_URL" --role prover --max-uses 20
 proofmesh invite list --url "$PROOFMESH_URL"
 proofmesh invite revoke "$INVITE_ID" --url "$PROOFMESH_URL"
 proofmesh tokens list --url "$PROOFMESH_URL"
 proofmesh tokens revoke "$TOKEN_ID" --url "$PROOFMESH_URL"
 ```
 
-命令从环境变量读取管理员令牌，也支持 `--db team.sqlite3` 直接操作本地数据库。作废邀请码会关闭后续兑换。吊销个人令牌后，下一次 HTTP 或 MCP 请求即失效。两项操作均无需重启 Host。
+命令从环境变量读取管理员令牌，也支持 `--db team.sqlite3` 直接操作本地数据库。作废邀请码会关闭后续兑换。吊销个人令牌会同步释放该成员所有活跃租约。成员名永久保留，注册时忽略大小写。两项操作均无需重启 Host。
 
 ## L1 验证环境
 
@@ -119,7 +119,7 @@ claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,
 
 ## Cursor
 
-使用 stdio 时，请在自己的虚拟环境中手动运行 `python -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.8.0`，再在专用空目录配置 `proofmesh-mcp-stdio`。将 Cursor 的可用工具限制为 ProofMesh MCP。
+使用 stdio 时，请在自己的虚拟环境中手动运行 `python -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.9.0`，再在专用空目录配置 `proofmesh-mcp-stdio`。将 Cursor 的可用工具限制为 ProofMesh MCP。
 
 在 `.cursor/mcp.json` 的 `mcpServers.proofmesh.url` 中填写团队 MCP 地址。私有服务的鉴权和 stdio 配置见[成员接入指南](docs/MEMBER_ONBOARDING.md#cursor)。
 
@@ -206,9 +206,9 @@ proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean --max-conc
 
 成员可用 `proofmesh verifiers --url "$BASE"` 或看板查看节点、队列与完成数。房主可用 `proofmesh verifiers --db team.sqlite3 --json` 读取上次启动的 Host 配置和数据库快照。远程 L2 需要 Host 加 `--remote-l2`，并在至少一个 Worker 上设置预装镜像 `PROOFMESH_L2_IMAGE`。[验证节点部署](docs/ROLE_GUIDES.md#独立验证节点)
 
-Planner、Prover 或 Admin 也可以在自己的机器上运行 Worker。在成员名单中用同一个名字兼任两种角色，例如 `--planner alice --provers bob --verifiers alice,gpu1`。Alice 用同一枚令牌连接 MCP 和 Worker。Host 优先把她发起的草稿、证明和胶水检查交给她在线且有空槽的 Worker。本机离线或已满时，共享池立即可领。本机心跳正常却未领取时，共享池在默认 3 秒后接手。
+Planner、Prover 或 Admin 也可以在自己的机器上运行 Worker。在成员名单中用同一个名字兼任两种角色，例如 `--planner alice --provers bob --verifiers alice,gpu1`。Alice 用同一枚令牌连接 MCP 和 Worker。Host 仅为草稿检查设置本机优先。正式证明、胶水、L2 和公理审计交给静态可信 Worker。本机离线或已满时，共享池立即可领。本机心跳正常却未领取时，共享池在默认 3 秒后接手。
 
-已有 Goldbach 或 goldbach-proofs 检出的成员可直接复用 Lean 4.36.0 和 Mathlib 缓存。在自己的机器上执行以下命令。去掉 `--only-own` 可用空闲槽位帮助其他成员。
+已有 Goldbach 或 goldbach-proofs 检出的成员可直接复用 Lean 4.36.0 和 Mathlib 缓存。在自己的机器上执行以下命令。持有静态可信身份时，去掉 `--only-own` 可参与共享池。仅草稿身份始终只能领取自己的草稿。
 
 ```sh
 proofmesh doctor --write-config ~/.config/proofmesh/verifier.json

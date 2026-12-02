@@ -175,8 +175,8 @@ def test_lean_436_multiline_collision_and_merge(tmp_path, monkeypatch):
         svc.create_task(MODULE, STATEMENT, imports=["Fixture"], task_id="real", root_node_id="root",
                         child_specs=children("left", "right"), glue_proof="by exact keep _ left", helpers=glue)
         svc.claim_node("left", "planner")
-        misplaced = svc.verify_draft("left", "planner", "by intro n; rfl", helpers="namespace Elsewhere")
-        assert not misplaced["ok"] and misplaced["compiler_checked"]
+        with pytest.raises(ValueError, match="unclosed"):
+            svc.verify_draft("left", "planner", "by intro n; rfl", helpers="namespace Elsewhere")
         unknown = "missingLemma" + "X" * 500
         failed = svc.verify_draft("left", "planner", "by exact " + unknown)
         assert failed["compiler_checked"] and unknown in failed["diagnostic"]

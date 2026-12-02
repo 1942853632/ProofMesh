@@ -99,7 +99,7 @@ def wait_queued(pool):
 
 def finish(pool, job):
     result = Verifier("mock").verify(job["source"], job["expected_signature"])
-    pool.complete_job(job["job_id"], job["worker_id"], job["lease_epoch"], asdict(result),
+    pool.complete_job(job["job_id"], job["worker_id"], job["lease_epoch"], asdict(result), trusted=True,
                       member_id=job["worker_member_id"])
 
 
@@ -110,15 +110,15 @@ def test_fallback(service, mode):
         pool.affinity_grace_seconds = 0
     service.create_task(**task("fallback"))
     service.claim_node("fallbackRoot", "alice:editor")
-    pool.record_heartbeat("alice-local", member_id="alice", backend="lean" if mode == "wrong-backend" else "mock",
+    pool.record_heartbeat("alice-local", trusted=True, member_id="alice", backend="lean" if mode == "wrong-backend" else "mock",
                           active_jobs=int(mode == "saturated"), capabilities={"kinds": ["L2" if mode == "wrong-kind" else "L1"]})
     if mode == "stale":
         with pool.db.transaction() as conn:
             conn.execute("UPDATE verifier_workers SET last_heartbeat_at=0")
     with ThreadPoolExecutor(2) as clients:
         # Long poll can already be asleep before the job arrives.
-        shared = clients.submit(pool.claim_job, "shared-1", backend="mock", member_id="gpu1", wait_seconds=3)
-        proof = clients.submit(service.submit_proof, "fallbackRoot", "alice:editor", "by trivial")
+        shared = clients.submit(pool.claim_job, "shared-1", trusted=True, backend="mock", member_id="gpu1", wait_seconds=3)
+        proof = clients.submit(service.verify_draft, "fallbackRoot", "alice:editor", "by trivial")
         job = shared.result(timeout=4)["job"]
         assert job["preferred_member_id"] == "alice"
         delay = job["affinity_until"] - job["created_at"]
@@ -136,21 +136,21 @@ def test_available_slot_and_own_priority(service):
     for member in ("alice", "bob"):
         service.create_task(**task(member))
         service.claim_node(member + "Root", member)
-    pool.record_heartbeat("local", member_id="alice", backend="mock", capabilities={"kinds": ["L1"]})
+    pool.record_heartbeat("local", trusted=True, member_id="alice", backend="mock", capabilities={"kinds": ["L1"]})
     with ThreadPoolExecutor(3) as clients:
-        bob = clients.submit(service.submit_proof, "bobRoot", "bob", "by trivial")
+        bob = clients.submit(service.verify_draft, "bobRoot", "bob", "by trivial")
         wait_queued(pool)
-        assert pool.claim_job("local", backend="mock", member_id="alice", only_own=True)["job"] is None
+        assert pool.claim_job("local", trusted=True, backend="mock", member_id="alice", only_own=True)["job"] is None
         alice = clients.submit(service.verify_draft, "aliceRoot", "alice", "by trivial")
         with pool.db.verification_changed:
             assert pool.db.verification_changed.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 2, 2)
-        own = pool.claim_job("local", backend="mock", member_id="alice")["job"]
+        own = pool.claim_job("local", trusted=True, backend="mock", member_id="alice")["job"]
         assert own["preferred_member_id"] == "alice"
         assert pool.pool_status()["workers"][0]["active_jobs"] == 1
         # Another draft arrives before the next heartbeat. The shared worker can take both jobs.
         more = clients.submit(service.verify_draft, "aliceRoot", "alice", "by trivial")
         for expected in ("bob", "alice"):
-            job = pool.claim_job("shared", backend="mock", member_id="gpu1", wait_seconds=2)["job"]
+            job = pool.claim_job("shared", trusted=True, backend="mock", member_id="gpu1", wait_seconds=2)["job"]
             assert job["preferred_member_id"] == expected and job["affinity_until"] == job["created_at"]
             finish(pool, job)
         finish(pool, own)
@@ -158,9 +158,9 @@ def test_available_slot_and_own_priority(service):
         assert all(w["active_jobs"] == 0 for w in pool.pool_status()["workers"])
     for invalid in (1, None, "yes"):
         with pytest.raises(ValueError, match="boolean"):
-            pool.claim_job("shared", backend="mock", only_own=invalid)
+            pool.claim_job("shared", trusted=True, backend="mock", only_own=invalid)
     with pytest.raises(ValueError, match="member-scoped"):
-        pool.claim_job("shared", backend="mock", only_own=True)
+        pool.claim_job("shared", trusted=True, backend="mock", only_own=True)
     for invalid in (True, -1, float("inf"), float("nan")):
         with pytest.raises(ValueError, match="affinity"):
             RemoteVerifier(pool.db, affinity_grace_seconds=invalid)
@@ -170,13 +170,13 @@ def test_reclaim_releases_slot_and_affinity(service):
     pool = service.verifier
     service.create_task(**task("retry"))
     service.claim_node("retryRoot", "alice")
-    pool.record_heartbeat("local", member_id="alice", backend="mock", capabilities={"kinds": ["L1"]})
+    pool.record_heartbeat("local", trusted=True, member_id="alice", backend="mock", capabilities={"kinds": ["L1"]})
     with ThreadPoolExecutor(1) as clients:
-        proof = clients.submit(service.submit_proof, "retryRoot", "alice", "by trivial")
-        old = pool.claim_job("local", backend="mock", member_id="alice", only_own=True, wait_seconds=2)["job"]
+        proof = clients.submit(service.verify_draft, "retryRoot", "alice", "by trivial")
+        old = pool.claim_job("local", trusted=True, backend="mock", member_id="alice", only_own=True, wait_seconds=2)["job"]
         assert pool.db.reclaim_expired_verification_jobs(now=old["lease_expires_at"]) == 1
         assert pool.pool_status()["workers"][0]["active_jobs"] == 0
-        retry = pool.claim_job("shared", backend="mock")["job"]
+        retry = pool.claim_job("shared", trusted=True, backend="mock")["job"]
         assert retry["job_id"] == old["job_id"] and retry["affinity_until"] is None
         finish(pool, retry)
         assert proof.result()["ok"]
@@ -206,8 +206,7 @@ def layout(tmp_path, monkeypatch):
     monkeypatch.chdir(cwd)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
-    monkeypatch.setattr(local_config, "DEFAULT_CONFIG_PATHS", [cwd / "proofmesh-verifier.json",
-                                                               home / ".config/proofmesh/verifier.json"])
+    monkeypatch.setattr(local_config, "DEFAULT_CONFIG_PATHS", [home / ".config/proofmesh/verifier.json"])
     for key in (*local_config.PATH_KEYS, "verifier_config", "l2_image"):
         monkeypatch.delenv("PROOFMESH_" + key.upper(), raising=False)
     monkeypatch.delenv("GOLDBACH_REPO", raising=False)
@@ -276,12 +275,13 @@ def test_doctor_config_and_worker_roundtrip(service, layout, tmp_path, capsys, m
 
 def test_config_resolution_and_validation(layout, tmp_path, monkeypatch):
     assert local_config.load_verifier_config() == {}
-    first, second = local_config.DEFAULT_CONFIG_PATHS
+    first = Path("proofmesh-verifier.json")
+    [second] = local_config.DEFAULT_CONFIG_PATHS
     second.parent.mkdir(parents=True)
     second.write_text('{"worker_id":"second"}')
     assert local_config.load_verifier_config()["worker_id"] == "second"
     first.write_text('{"worker_id":"first"}')
-    assert local_config.load_verifier_config()["worker_id"] == "first"
+    assert local_config.load_verifier_config()["worker_id"] == "second"
     monkeypatch.setenv("PROOFMESH_VERIFIER_CONFIG", str(tmp_path / "absent"))
     with pytest.raises(ValueError):
         local_config.load_verifier_config()
@@ -313,5 +313,5 @@ def test_upgrade_persisted_queue(tmp_path):
         with closing(ProofMeshDB(path)) as db, db.transaction(write=False) as conn:
             assert tuple(conn.execute("SELECT preferred_member_id,affinity_until FROM verification_jobs").fetchone()) == (None, None)
     with closing(ProofMeshDB(path)) as db:
-        job = RemoteVerifier(db, "mock").claim_job("shared", backend="mock")["job"]
+        job = RemoteVerifier(db, "mock").claim_job("shared", trusted=True, backend="mock")["job"]
         assert job["job_id"] == "old"
