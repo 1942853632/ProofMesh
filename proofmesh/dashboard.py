@@ -117,7 +117,7 @@ nav a[aria-current]{color:var(--sea);border-color:var(--sea)}
 <pre id="redeem-powershell"></pre><button data-copy="redeem-powershell">复制 PowerShell 环境变量</button></article></section>
 <section id="admin-invites-panel" hidden><h2>管理员邀请码与成员令牌管理</h2>
 <form id="create-invite"><div class="invite-fields"><label>邀请权限<select id="create-role">
-<option value="prover">无 Planner 权限（可自由选 Prover / Verifier）</option><option value="planner">有 Planner 权限（可自由组合，Verifier 自动可信）</option></select></label>
+<option value="prover">无 Planner 权限（可自由选 Prover / Verifier）</option><option value="planner">有 Planner 权限（可自由组合，Verifier 不会自动可信，需管理员显式提升）</option></select></label>
 <label>可用次数<input id="create-uses" type="number" min="1" max="1000" value="20" required></label>
 <label>有效期（小时）<input id="create-hours" type="number" min="0.01" max="720" step="any" value="48" required></label>
 <label>备注<input id="create-note" maxlength="240"></label></div><button>生成邀请码（免重启生效）</button></form>
