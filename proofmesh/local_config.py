@@ -5,6 +5,7 @@ import math
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 
 
@@ -26,7 +27,7 @@ def load_verifier_config(config_path=None):
     path = Path(path).expanduser()
     try:
         with path.open(encoding="utf-8") as stream:
-            private = not (os.fstat(stream.fileno()).st_mode & 0o077)
+            private = sys.platform == "win32" or not (os.fstat(stream.fileno()).st_mode & 0o077)
             config = json.load(stream)
     except (OSError, ValueError) as exc:
         raise ValueError(f"cannot read verifier JSON config at {path}") from exc

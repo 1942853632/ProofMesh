@@ -271,9 +271,19 @@ def test_stdio_budget_and_graceful_handoff(service, tmp_path, limit):
     messages.extend([tool("save_checkpoint", **owner, partial_code="by trivial", release=True),
                      tool("list_open_nodes", task_id="toy"), tool("report_failure", **owner)])
     packets = [json.dumps(dict(jsonrpc="2.0", id=i, **msg)) for i, msg in enumerate(messages)]
-    proc = subprocess.run(args, env=env, input="\n".join(packets) + "\n", text=True, capture_output=True,
-                          check=True, timeout=10)
-    replies = [json.loads(line) for line in proc.stdout.splitlines()]
+    if limit == "minutes":
+        with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as proc:
+            proc.stdin.write("\n".join(packets[:2]) + "\n")
+            proc.stdin.flush()
+            time.sleep(0.05)  # Exceed Windows ~15.6ms monotonic clock tick before capped calls.
+            stdout, stderr = proc.communicate("\n".join(packets[2:]) + "\n", timeout=10)
+            assert proc.returncode == 0, stderr
+    else:
+        proc = subprocess.run(args, env=env, input="\n".join(packets) + "\n", text=True, capture_output=True,
+                              check=True, timeout=10)
+        stdout = proc.stdout
+    replies = [json.loads(line) for line in stdout.splitlines()]
     assert [r["id"] for r in replies] == list(range(len(messages)))
     assert replies[0]["result"]["protocolVersion"] == "2025-06-18"
     tools = replies[1]["result"]["tools"]

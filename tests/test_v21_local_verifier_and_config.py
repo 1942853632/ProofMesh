@@ -4,6 +4,7 @@ import json
 import secrets
 import sqlite3
 import stat
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
@@ -37,7 +38,8 @@ def test_dual_role_http(service, tmp_path, capsys):
     tokens = json.loads(path.read_text())
     keys = {v["member_id"]: k for k, v in tokens.items()}
     assert len(tokens) == 3 and all(k.startswith("pm_") for k in tokens)
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     output = capsys.readouterr().out
     assert all(k not in output for k in tokens)
     for member, primary in (("alice", "planner"), ("bob", "prover")):
@@ -242,7 +244,9 @@ def test_doctor_config_and_worker_roundtrip(service, layout, tmp_path, capsys, m
     assert cli.main(["doctor", "--write-config", str(path)]) == 0
     output = capsys.readouterr().out
     assert "[auto]" in output and secret not in output
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600 and secret not in path.read_text()
+    if sys.platform != "win32":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert secret not in path.read_text()
     config = json.loads(path.read_text())
     assert config == {"token_env": "PROOFMESH_TOKEN", **{k: str(layout[k]) for k in local_config.PATH_KEYS}}
     with team_server(service, {secret: {"roles": ["verifier"], "member_id": "alice"}}) as base:
@@ -277,10 +281,11 @@ def test_config_resolution_and_validation(layout, tmp_path, monkeypatch):
     assert local_config.load_verifier_config(first)["worker_id"] == "first"
     secret = "pm_" + secrets.token_urlsafe()
     first.write_text(json.dumps({"token": secret}))
-    first.chmod(0o644)
-    with pytest.raises(ValueError, match="private"):
-        local_config.load_verifier_config(first)
-    first.chmod(0o600)
+    if sys.platform != "win32":
+        first.chmod(0o644)
+        with pytest.raises(ValueError, match="private"):
+            local_config.load_verifier_config(first)
+        first.chmod(0o600)
     assert local_config.load_verifier_config(first)["token"] == secret
     for raw in ("oops", "[]", '{"unknown":true}', '{"only_own":1}', '{"poll_wait":90}'):
         first.write_text(raw)
