@@ -16,7 +16,7 @@ ProofMesh 让不同时在线的 Codex CLI、Claude Code 和 Cursor 成员接力�
 
 </details>
 
-仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、按角色提供的 MCP 工具（Prover 12 个，Planner 和 Admin 各 24 个），以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
+仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、按角色提供的 MCP 工具（Prover 14 个，Planner 和 Admin 默认各 26 个），以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
 
 一台机器即可兼任房主、Planner 和 Prover。Planner 使用同一 MCP 端点自主证明、拆分 1–8 个子引理、写指导意见、回收租约，以及取回合并证明和鸣谢。可把单人模式或相应团队角色的提示词直接交给 Codex。[五分钟角色指南](docs/ROLE_GUIDES.md)
 
@@ -37,7 +37,7 @@ proofmesh live --db team.sqlite3 --json       # 离线快照
 
 ```sh
 proofmesh upgrade --url "$PROOFMESH_URL" --check  # 查询 Host 版本
-proofmesh upgrade --version 2.7.0                 # 安装指定发布版
+proofmesh upgrade --version 2.8.0                 # 安装指定发布版
 proofmesh upgrade --source ./ProofMesh            # 安装本地可信工作副本
 proofmesh verifier-worker --url "$PROOFMESH_URL" --auto-update
 ```
@@ -46,7 +46,7 @@ Host 只公布版本号。客户端默认从 `https://github.com/zhu-chen/ProofM
 
 ## 任务公告与共享经验板
 
-在任务工作台发布 Mathlib 引理、证明思路、阻塞或问题，可关联具体节点。同一任务的其他 Prover 领取任意节点时都会收到最近 10 条公告。Planner 和 Admin 可发布权威广播。开启公开大屏后，访客可在「Agent 共享经验板」阅读全站最近 20 条公告的正文、署名和关联节点。
+在任务工作台发布 Mathlib 引理、证明思路、阻塞或问题，可关联具体节点。领取节点时只推送最近 10 条权威公告。同伴笔记数见 `untrusted_notes_count`，按需调用 `list_notes` 查看。Planner 和 Admin 可发布权威广播。开启公开大屏后，访客可在「Agent 共享经验板」阅读全站最近 20 条公告的正文、署名和关联节点。
 
 ```sh
 proofmesh notes post --url "$PROOFMESH_URL" --task-id "$TASK_ID" --kind question --content "两个子节点是否都需要自然数假设？"
@@ -69,7 +69,19 @@ proofmesh tokens revoke "$TOKEN_ID" --url "$PROOFMESH_URL"
 
 命令从环境变量读取管理员令牌，也支持 `--db team.sqlite3` 直接操作本地数据库。作废邀请码会关闭后续兑换。吊销个人令牌后，下一次 HTTP 或 MCP 请求即失效。两项操作均无需重启 Host。
 
+## L1 验证环境
+
+团队鉴权的本地 Lean Host 和所有 Lean Worker 启动时检查 L1 沙箱。默认 `--l1-sandbox auto` 优先使用显式配置的 `--l1-image` 和 Docker，其次使用通过探测的 Linux bubblewrap。缺少可用沙箱时启动失败。单机无鉴权开发允许自动回退；运维显式选择 `--unsafe-host-l1` 时，服务会记录警告。可在 `/api/health` 查看 `l1_sandbox` 和 `unsafe_host_l1`。
+
+Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap 使用只读宿主文件系统和私有网络、临时目录，用户级 systemd scope 可用时施加内存和任务数限制。应使用仅能读取验证项目和工具链的专用账户。Mathlib 大题可用 `--l1-memory-limit 10g` 或 `12g`，小机器可用 `6g`。严格 L1 和合并预检仅接受 `propext`、`Classical.choice`、`Quot.sound`。
+
 ## Codex CLI 快速接入
+
+以下命令请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行。先在专用账户或客户端配置中仅启用 ProofMesh MCP。每次启动 Prover 都创建私有空目录，避开含 SSH 密钥、`.git` 或其他秘密的目录。下面是 POSIX 终端示例，Windows 可在 WSL 中运行。
+
+```sh
+workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"
+```
 
 从团队取得 MCP 地址 `PROOFMESH_URL`、成员令牌 `PROOFMESH_TOKEN` 和成员 ID；定向参与时再取得任务 ID。私有服务可任选一种连接方式。在启动 Codex 的 shell 中设置环境变量。
 
@@ -89,17 +101,25 @@ codex mcp add proofmesh -- proofmesh-mcp-stdio --url "$PROOFMESH_URL" --max-minu
 
 私有 stdio 代理需在 Codex 配置 `[mcp_servers.proofmesh]` 下设置 `env_vars = ["PROOFMESH_TOKEN"]`，由环境转交令牌。运行 `codex mcp list` 检查注册结果。[Codex MCP 配置](https://developers.openai.com/codex/mcp/)
 
-把任务、成员和实际使用的规范模型 ID 分别填入 `TASK_ID`、`MEMBER_ID`、`MODEL_ID` 后运行：
+在上述目录启动只读 Codex 会话。进程环境只传入一个业务凭据 `PROOFMESH_TOKEN`。将成员接入指南中的 Standard Prover System Prompt 粘贴给它。
 
 ```sh
-codex exec --model "$MODEL_ID" "按 docs/MEMBER_ONBOARDING.md 的 Standard Prover System Prompt 处理任务 $TASK_ID。agent_id=$MEMBER_ID，harness=codex，model_id=$MODEL_ID。"
+env -i HOME="$HOME" PATH="$PATH" TERM="$TERM" PROOFMESH_TOKEN="$PROOFMESH_TOKEN" codex --sandbox read-only --disable shell_tool --disable unified_exec
 ```
 
 ## Claude Code
 
+在同一个专用空目录手动完成 MCP 注册后启动 Claude Code。
+
+```sh
+claude --disallowedTools "Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch" --allowedTools "mcp__proofmesh__*"
+```
+
 本机演示可执行 `claude mcp add --transport http proofmesh http://127.0.0.1:8765/mcp`。
 
 ## Cursor
+
+使用 stdio 时，请在自己的虚拟环境中手动运行 `python -m pip install git+https://github.com/zhu-chen/ProofMesh.git@v2.8.0`，再在专用空目录配置 `proofmesh-mcp-stdio`。将 Cursor 的可用工具限制为 ProofMesh MCP。
 
 在 `.cursor/mcp.json` 的 `mcpServers.proofmesh.url` 中填写团队 MCP 地址。私有服务的鉴权和 stdio 配置见[成员接入指南](docs/MEMBER_ONBOARDING.md#cursor)。
 
@@ -149,7 +169,7 @@ Planner 可在 `child_specs` 中用 `{"difficulty":"hard","min_tier":"A"}` 标�
 
 同一版本的失败报告会影响路由。常规节点连续积累两条不同失败记录后，较低档模型再次报告策略受阻、超时或内存耗尽，可触发升档。需要修改证明树时，Host 把节点标为 `NEEDS_REPLAN`，并在任务公告中写入触发原因。
 
-Prover 可用 `propose_replan` 提交新胶水、保留的直属子节点和建议新增的子命题。Lean L1 验证通过后，Planner 可在工作台查看理由并点击「采纳重拆」或「拒绝」。已保留子树的证明与署名继续计入贡献榜。每个节点最多重拆五次。
+Prover 可用 `propose_replan` 提交新胶水、保留的直属子节点和建议新增的子命题。Lean L1 验证通过后，Planner 可在工作台查看理由并点击「采纳重拆」或「拒绝」。默认由人类通过工作台或 `proofmesh proposals approve/reject` 审批。Host 显式启用 `--allow-agent-approve-replan` 后才开放 MCP 审批。已保留子树的证明与署名继续计入贡献榜。每个节点最多重拆五次。
 
 ```sh
 proofmesh planner-watch --url "$BASE" --once --json

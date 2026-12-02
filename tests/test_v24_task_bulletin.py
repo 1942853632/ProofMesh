@@ -8,6 +8,8 @@ from contextlib import closing
 
 import pytest
 
+from test_v28_p0_security_2_4 import peer_value
+
 from proofmesh import cli
 from proofmesh.db import NOTE_KINDS, SCHEMA, ProofMeshDB
 from proofmesh.service import PEER_POLICY, ProofMeshService, authenticated_as
@@ -28,6 +30,17 @@ def service(tmp_path):
         yield svc
 
 
+def unpack_notes(response):
+    delimiter = response["untrusted_data_delimiter"]
+    notes = []
+    for note in response["notes"]:
+        if note["authority"] != "authoritative":
+            assert note["content"].startswith(f"<{delimiter}>\n")
+            note = dict(note, content=peer_value(note["content"]))
+        notes.append(note)
+    return notes
+
+
 def test_mcp_bulletin_crosses_siblings_and_paginates(service):
     keys, tokens = roster(bob="prover", alice="planner")
     with team_server(service, tokens) as base:
@@ -39,8 +52,8 @@ def test_mcp_bulletin_crosses_siblings_and_paginates(service):
             assert fields["limit"] == dict(type="integer", minimum=1, maximum=50, default=20)
             assert fields["since_id"] == dict(type="integer", minimum=0)
             assert fields["kind"]["enum"] == schemas["post_note"]["properties"]["kind"]["enum"] == list(NOTE_KINDS)
-        assert success(base, keys["bob"], "list_notes", task_id="tree") == dict(
-            task_id="tree", peer_policy=PEER_POLICY, latest_note_id=0, notes=[])
+        empty = success(base, keys["bob"], "list_notes", task_id="tree")
+        assert unpack_notes(empty) == [] and empty["latest_note_id"] == 0 and empty["peer_policy"] == PEER_POLICY
         notes = []
         for i in range(21):
             kind = "proof_idea" if i % 2 else "question"
@@ -58,18 +71,18 @@ def test_mcp_bulletin_crosses_siblings_and_paginates(service):
         assert broadcast["authority"] == "authoritative" and broadcast["node_id"] is None
         foreign = service.post_note("other", "another task")["note"]
         first = success(base, keys["bob"], "list_notes", task_id="tree", since_id=0, limit=3)
-        assert first["notes"] == notes[:3] and first["latest_note_id"] == broadcast["note_id"]
-        assert success(base, keys["bob"], "list_notes", task_id="tree", since_id=notes[2]["note_id"],
-                       limit=3, kind="proof_idea", node_id="tree0")["notes"] == notes[3:8:2]
-        assert success(base, keys["bob"], "list_notes", task_id="tree", kind="question", limit=2)["notes"] == notes[18:21:2]
+        assert unpack_notes(first) == notes[:3] and first["latest_note_id"] == broadcast["note_id"]
+        assert unpack_notes(success(base, keys["bob"], "list_notes", task_id="tree", since_id=notes[2]["note_id"],
+                       limit=3, kind="proof_idea", node_id="tree0")) == notes[3:8:2]
+        assert unpack_notes(success(base, keys["bob"], "list_notes", task_id="tree", kind="question", limit=2)) == notes[18:21:2]
         assert success(base, keys["bob"], "list_notes", task_id="tree", since_id=foreign["note_id"])["notes"] == []
         direct = success(base, keys["bob"], "claim_node", agent_id="bob", node_id="tree1")
         auto = success(base, keys["bob"], "claim_next_node", agent_id="bob:next", task_ids=["tree"])
         assert auto["node_id"] == "tree0"
         for claim in (direct, auto):
-            assert claim["task_bulletin"] == notes[-10:]
+            assert claim["task_bulletin"] == [broadcast] and claim["untrusted_notes_count"] == 21
             assert claim["peer_data_policy"] == PEER_POLICY
-            assert all(term in PEER_POLICY for term in ("draft_checkpoint", "negative_cache", "task_bulletin", "untrusted_peer"))
+            assert "UNTRUSTED_PEER_DATA" in PEER_POLICY
         assert success(base, keys["alice"], "get_task_overview", task_id="tree")["recent_notes"] == notes[-20:]
         assert service.get_cluster_live()["recent_activity"]["recent_notes"] == [foreign, *notes[:-20:-1]]
 
@@ -93,7 +106,7 @@ def test_rest_roles_and_public_redaction(service, monkeypatch):
             assert (note["author_role"], note["author_member"]) == (role, member)
             assert note["authority"] == ("untrusted_peer" if role == "prover" else "authoritative")
             query = f"?node_id=tree0&kind=mathlib_tip&limit=1&since_id={note['note_id'] - 1}"
-            assert request(base, path + query, token=key)[1]["notes"] == [note]
+            assert unpack_notes(request(base, path + query, token=key)[1]) == [note]
             assert request(base, path, dict(content="broadcast", kind="planner_broadcast"), key)[0] == (
                 403 if role == "prover" else 201)
         for data in (dict(content="idea", authority="authoritative"), dict(content="idea", author_role="admin")):
@@ -166,7 +179,7 @@ def test_cli_local_and_http(service, tmp_path, capsys, monkeypatch):
             note = json.loads(capsys.readouterr().out)["note"]
             assert note["author_member"] == author and note["content"] == "需要引理"
             assert cli.main(["notes", "list", *opts, "--limit", "1", "--since-id", str(note["note_id"] - 1)]) == 0
-            assert json.loads(capsys.readouterr().out)["notes"] == [note]
+            assert unpack_notes(json.loads(capsys.readouterr().out)) == [note]
         static = secrets.token_hex(24)
         monkeypatch.setenv("PROOFMESH_TOKENS", json.dumps({static: {"role": "prover", "member_id": "x"}}))
         assert cli.main(["notes", "post", "--db", str(tmp_path / "notes.db"),

@@ -9,6 +9,8 @@ from urllib.error import HTTPError
 
 import pytest
 
+from test_v28_p0_security_2_4 import build_fixture
+
 from proofmesh import import_gap
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
@@ -131,8 +133,7 @@ def test_real_axiom_audit(tmp_path, monkeypatch):
     if not shutil.which("lean") or "version 4.36.0," not in subprocess.check_output(["lean", "--version"], text=True):
         pytest.skip("requires Lean 4.36.0")
     (tmp_path / "Fixture.lean").write_text("axiom untrusted : False\n")
-    subprocess.run(["lean", "-o", "Fixture.olean", "Fixture.lean"], cwd=tmp_path, check=True)
-    monkeypatch.setenv("LEAN_PATH", str(tmp_path))
+    build_fixture(tmp_path)
     verifier = Verifier("lean", project_dir=tmp_path)
     assert verifier.check_axioms("theorem good : True := True.intro", "good").ok
     assert verifier.check_axioms("theorem ext : True = True := propext Iff.rfl", "ext").ok

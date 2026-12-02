@@ -26,7 +26,7 @@ from proofmesh.verifier import Verifier
 
 
 def test_doctor_explicit_paths_and_optional_tools(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli.shutil, "which", lambda tool: None)
+    monkeypatch.setattr(cli.shutil, "which", lambda tool, **kwargs: None)
     monkeypatch.setenv("PROOFMESH_LEAN_PROJECT", str(tmp_path))
     assert cli.main(["doctor", "--no-auto-discover", "--json"]) == 0
     checks = json.loads(capsys.readouterr().out)["checks"]
@@ -39,7 +39,7 @@ def test_doctor_explicit_paths_and_optional_tools(tmp_path, monkeypatch, capsys)
         p = tmp_path / name
         p.parent.mkdir(parents=True, exist_ok=True)
         p.touch()
-    monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/" + name)
+    monkeypatch.setattr(cli.shutil, "which", lambda name, **kwargs: "/bin/" + name)
     version = "4.36.0"
     def run(cmd, *, cwd, **kwargs):
         assert cmd == ["/bin/lake", "env", "lean", "--version"]
@@ -195,6 +195,7 @@ def test_health_roles_and_recent_task_scoped_runs(blackboard):
                 return json.load(r)
         for role in tokens:
             assert get("/api/health", tokens[role]) == {"ok": True, "backend": "mock", "verifier_mode": "local",
+                                                        "l1_sandbox": "none", "unsafe_host_l1": False,
                                                         "role": role, "roles": [role], "member_id": role + "-one",
                                                         "version": __version__, "tools_fingerprint": tools_fingerprint(role)}
         runs = get("/api/tasks/first/verifications", tokens["prover"])

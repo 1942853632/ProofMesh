@@ -11,6 +11,8 @@ from urllib.error import HTTPError
 
 import pytest
 
+from test_v28_p0_security_2_4 import peer_value
+
 from proofmesh import __version__, cli
 from proofmesh.dashboard import PAGE
 from proofmesh.db import ProofMeshDB
@@ -101,8 +103,8 @@ def test_isolation_and_delegation(service, transport):
             invoke("peer", "update_task_policy", task_id="legacy", priority=1)
         assert json.loads(http(base, "/api/health", token=keys["local"])[1]) == {
             "ok": True, "backend": "mock", "verifier_mode": "local", "role": "planner", "roles": ["planner"],
-            "member_id": None, "version": __version__, "tools_fingerprint": tools_fingerprint("planner")}
-        for member, expected in (("peer", 14), ("alice", 27), ("lead", 27)):
+            "l1_sandbox": "none", "unsafe_host_l1": False, "member_id": None, "version": __version__, "tools_fingerprint": tools_fingerprint("planner")}
+        for member, expected in (("peer", 14), ("alice", 26), ("lead", 26)):
             assert len(json.loads(http(base, "/mcp", rpc("tools/list"), keys[member])[1])["result"]["tools"]) == expected
 
 
@@ -172,7 +174,7 @@ def test_dependencies_and_warm_handoff(service):
     service.set_node_guidance("blocked", "finish")
     claim = service.claim_next_node("three", token_budget=120)
     assert claim["node_id"] == "blocked" and claim["dispatch_reason"]["deps_ready"]
-    assert claim["dispatch_reason"]["has_checkpoint"] and claim["draft_checkpoint"]["partial_code"] == "by trivial"
+    assert claim["dispatch_reason"]["has_checkpoint"] and peer_value(claim["draft_checkpoint"]["partial_code"]) == "by trivial"
     assert claim["budget"]["token_budget"] == 120 and claim["planner_guidance"] == "finish"
 
 

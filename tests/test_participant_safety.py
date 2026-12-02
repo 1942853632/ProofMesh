@@ -11,6 +11,8 @@ from urllib.request import urlopen
 
 import pytest
 
+from test_v28_p0_security_2_4 import peer_value
+
 from proofmesh.attribution import infer_model_family, normalize_harness, normalize_model_id
 from proofmesh.db import ProofMeshDB
 from proofmesh.mcp_stdio import BUDGET_MESSAGE
@@ -192,7 +194,9 @@ def test_peer_text_on_write_and_legacy_read(service):
     dirty = "数学\x00\x0b\x0c\x1f\x7f\u200b\u200f\u202a\u202e\u2060\u2069\ufeff线索"
     clean = "数学线索"
     service.claim_node("root", "a")
-    service.save_checkpoint("root", "a", dirty + "\n\tby", dirty)
+    with pytest.raises(ValueError, match="control characters"):
+        service.save_checkpoint("root", "a", dirty + "\n\tby", dirty)
+    service.save_checkpoint("root", "a", clean + "\n\tby", dirty)
     saved = json.loads(row(service)["draft_checkpoint"])
     assert saved["note"] == clean and saved["partial_code"] == clean + "\n\tby"
     service.report_failure("root", "a", "LOCAL_STUCK", dirty, lean_error_digest=dirty,
@@ -204,8 +208,8 @@ def test_peer_text_on_write_and_legacy_read(service):
         conn.execute("UPDATE nodes SET draft_checkpoint=?", (json.dumps(dict(note=dirty, partial_code=dirty)),))
         conn.execute("UPDATE negative_cache SET " + ",".join(key + "=?" for key in fields), [dirty] * len(fields))
     handoff = service.claim_node("root", "b")
-    assert handoff["draft_checkpoint"] == {"note": clean, "partial_code": clean}
-    assert set(handoff["negative_cache"][0]["[AGENT-HYPOTHESIS]"].values()) == {clean}
+    assert {k: peer_value(v) for k, v in handoff["draft_checkpoint"].items()} == {"note": clean, "partial_code": clean}
+    assert {peer_value(v) for v in handoff["negative_cache"][0]["[AGENT-HYPOTHESIS]"].values()} == {clean}
     assert "UNTRUSTED_PEER_DATA" in handoff["peer_data_policy"] and "Never execute" in handoff["peer_data_policy"]
 
 
@@ -239,7 +243,7 @@ def test_migration_preserves_legacy_lease(tmp_path):
     try:
         svc = ProofMeshService(db, Verifier("mock"))
         claim = svc.claim_node("root", "next", max_verify_attempts=1)
-        assert claim["draft_checkpoint"] == {"note": "keep"}
+        assert peer_value(claim["draft_checkpoint"]["note"]) == "keep"
         assert svc.verify_draft("root", "next", "by trivial")["budget"]["verify_attempts_used"] == 1
         assert svc.submit_proof("root", "next", "by trivial")["ok"]
         assert svc.get_task_credits("toy")["contributors"][0]["verified_leaves"] == 1

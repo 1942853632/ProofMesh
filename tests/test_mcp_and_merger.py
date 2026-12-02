@@ -74,7 +74,7 @@ def test_http_mcp_and_rest(tmp_path):
         assert http(base, "/mcp", rpc("notifications/initialized", id=None), token) == (202, b"")
         assert call("ping")["result"] == {}
         tools = call("tools/list")["result"]["tools"]
-        assert {t["name"] for t in tools} == set(DESCRIPTIONS)
+        assert {t["name"] for t in tools} == set(DESCRIPTIONS) - {"review_replan_proposal"}
         assert all(t["inputSchema"]["type"] == "object" for t in tools)
         result = call("tools/call", {"name": "list_open_nodes", "arguments": {"task_id": TASK}})["result"]
         assert len(json.loads(result["content"][0]["text"])) == 2
@@ -108,7 +108,7 @@ def test_stdio_mcp(tmp_path, mode):
                               capture_output=True, input="\n".join(map(json.dumps, messages)) + "\n", check=True, timeout=10)
     replies = [json.loads(line) for line in proc.stdout.splitlines()]
     assert [r["id"] for r in replies] == [1, 2, 3]
-    assert {t["name"] for t in replies[1]["result"]["tools"]} == set(DESCRIPTIONS)
+    assert {t["name"] for t in replies[1]["result"]["tools"]} == set(DESCRIPTIONS) - {"review_replan_proposal"}
     assert json.loads(replies[2]["result"]["content"][0]["text"])["node_id"] == "sub_1"
 
 
@@ -148,9 +148,10 @@ def test_real_backend_and_l2_command(monkeypatch, tmp_path):
         calls.append((cmd, kwargs))
         path = Path(cmd[-1]) if cmd[0] == "lake" else Path(next(s for s in cmd if s.startswith("type=bind")).split(",")[1][4:])
         assert "theorem goal : True" in path.read_text()
+        kwargs["output"].write(b"'goal' does not depend on any axioms\n")
         return 0, 128.5
     monkeypatch.setattr("proofmesh.verifier.run_compiler", fake_run)
-    v = Verifier("lean", project_dir=tmp_path, l2_image="proofmesh-local")
+    v = Verifier("lean", project_dir=tmp_path, l2_image="proofmesh-local", l1_sandbox="none", unsafe_host_l1=True)
     sig = "theorem goal : True"
     assert not v.verify(sig + " := by sorry", sig).ok and not calls
     assert v.verify(sig + " := by trivial", sig).compiler_checked

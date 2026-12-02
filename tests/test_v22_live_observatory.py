@@ -126,7 +126,7 @@ def test_public_projection_and_private_routes(svc, monkeypatch):
     svc.create_task(**task("pending", owner_planner=keys["admin"]))
     svc.claim_node("pendingRoot", "peer")
     svc.set_node_guidance("pendingRoot", "private planner advice")
-    svc.save_checkpoint("pendingRoot", "peer", "private partial proof", note="private checkpoint")
+    svc.save_checkpoint("pendingRoot", "peer", "by sorry -- private proof draft", note="private checkpoint")
     svc.report_failure("pendingRoot", "peer", "LOCAL_STUCK", "private strategy", lean_error_digest="private failure")
     with svc.db.transaction() as conn:
         conn.execute("UPDATE verifications SET lean_error_digest='private diagnostic',verifiable_fact='private fact'")

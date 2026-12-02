@@ -11,6 +11,8 @@ from urllib.error import HTTPError
 
 import pytest
 
+from test_v28_p0_security_2_4 import peer_value
+
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
 from proofmesh.service import ProofMeshService
@@ -21,7 +23,7 @@ from test_v02_ops import children, team_server
 
 PROVER = {"propose_replan", "list_replan_proposals", "get_model_tiers", "claim_next_node", "list_open_nodes", "claim_node", "verify_draft", "submit_proof", "submit_refinement",
           "save_checkpoint", "report_failure", "renew_lease", "post_note", "list_notes"}
-PLANNER = {"review_replan_proposal", "set_node_routing", "get_cluster_verifiers", "get_dispatch_queue", "update_task_policy", "create_task", "replan_node", "set_node_guidance", "force_release_node",
+PLANNER = { "set_node_routing", "get_cluster_verifiers", "get_dispatch_queue", "update_task_policy", "create_task", "replan_node", "set_node_guidance", "force_release_node",
            "get_task_overview", "get_merged_proof", "get_task_credits", "get_leaderboard"}
 TASK = dict(task_id="toy", root_node_id="root", module_name=MODULE, frozen_statement="True")
 
@@ -79,7 +81,7 @@ def test_one_host_plans_and_proves_in_parallel(service, mode):
         manage("save_checkpoint", node_id="second", agent_id=owners[1], partial_code="by trivial")
         manage("force_release_node", node_id="second", reason="window closed")
         work[1] = ("second", "replacement", planner)
-        assert claim(work[1])["draft_checkpoint"]["partial_code"] == "by trivial"
+        assert peer_value(claim(work[1])["draft_checkpoint"]["partial_code"]) == "by trivial"
 
         manage("replan_node", node_id="branch", child_specs=children("oldLeaf"), glue_proof="by exact oldLeaf")
         manage("claim_node", node_id="oldLeaf", agent_id="alice")

@@ -1,5 +1,6 @@
 """Static checks, local Lean compilation, and opt-in container preflight."""
 
+import logging
 import os
 import re
 import shutil
@@ -10,11 +11,13 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from .guard import check_lean_source, normalize_sublemma_hygiene, signature_present
 from .local_config import build_lean_env, find_lake_in_dir
 
+STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 LEAN_OPTIONS = ["-DmaxHeartbeats=400000", "-DautoImplicit=false"]
 
 
@@ -38,7 +41,7 @@ class VerifyResult:
 
 def prepare_source(source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target):
     """Use identical static checks before local compilation or remote dispatch."""
-    source = source if l2 or audit_target else normalize_sublemma_hygiene(source)
+    source = source if l2 or (audit_target and signature is None) else normalize_sublemma_hygiene(source)
     guard = check_lean_source(source, allowed_imports=set(allowed_imports or ()), target_module=target_module,
                               forbid_global_simp=True, allow_sorry=allow_sorry)
     errors = list(guard.errors)
@@ -47,6 +50,56 @@ def prepare_source(source, signature, allow_sorry, target_module, allowed_import
     if audit_target is not None and not re.fullmatch(r"[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*", audit_target):
         errors.append("invalid target theorem name")
     return source, guard, errors
+
+
+def build_l1_docker_command(source_path, image, *, timeout, memory, cpus, pids_limit):
+    return [
+        "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
+        "--pids-limit", str(pids_limit), "--cpus", str(cpus), "--memory", memory, "--memory-swap", memory,
+        "--ulimit", "fsize=67108864:67108864", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--user", "1000:1000", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=128m",
+        "--env", "LAKE_ARTIFACT_CACHE=true", "--env", "LAKE_RESTORE_ARTIFACTS=true",
+        "--mount", f"type=bind,src={Path(source_path).resolve()},dst=/proof.lean,readonly",
+        image, "timeout", "--kill-after=5", str(timeout), "lake", "env", "lean", "--threads=2",
+        *LEAN_OPTIONS, "/proof.lean",
+    ]
+
+
+def _scope_env(env):
+    return {**env, **{k: os.environ[k] for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}}
+
+
+@lru_cache(maxsize=4)
+def _probe(command, systemd=False):
+    env = build_lean_env()
+    try:
+        return subprocess.run(command, env=_scope_env(env) if systemd else env, timeout=5,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_limit, use_systemd_scope=True):
+    env = build_lean_env(lean_bin, temp_home="/tmp")
+    command = []
+    systemd = shutil.which("systemd-run", path=env["PATH"])
+    if use_systemd_scope and systemd and _probe((systemd, "--user", "--quiet", "--scope", "-p", "MemoryMax=512M", "true"), True):
+        command += [systemd, "--user", "--quiet", "--scope", "-p", f"MemoryMax={memory.upper()}",
+                    "-p", "MemorySwapMax=0", "-p", f"TasksMax={pids_limit}"]
+    command += ["bwrap", "--unshare-all", "--clearenv", "--ro-bind", "/", "/", "--dev", "/dev",
+                "--proc", "/proc", "--tmpfs", "/tmp"]
+    # A test or operator project may itself live under the private tmpfs mount.
+    for directory in (project_dir, lean_bin):
+        if directory and Path("/tmp") in Path(directory).resolve().parents:
+            path = str(Path(directory).resolve())
+            command += ["--ro-bind", path, path]
+    command += ["--ro-bind", str(Path(source_path).resolve()), "/tmp/proof.lean"]
+    for name, value in env.items():
+        command += ["--setenv", name, value]
+    if project_dir:
+        command += ["--chdir", str(Path(project_dir).resolve())]
+    lake = find_lake_in_dir(lean_bin) or "lake"
+    return [*command, lake, "env", "lean", *LEAN_OPTIONS, "/tmp/proof.lean"]
 
 
 def build_l2_command(source_path, image, timeout=900):
@@ -74,11 +127,19 @@ def run_toolkit_guards(source_path, *, module, rel_path, community_imports=(),
     return subprocess.run([sys.executable, str(script), str(source_path), "--repo", str(goldbach_repo),
                            "--module", module, "--rel-path", rel_path,
                            "--community-imports", ",".join(community_imports)],
-                          capture_output=True, text=True, timeout=120, check=True)
+                          env=build_lean_env(), capture_output=True, text=True, timeout=120, check=True)
 
 
 def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None):
-    options = dict(cwd=cwd, env=build_lean_env(lean_bin), stdout=output, stderr=subprocess.STDOUT)
+    env = build_lean_env(lean_bin)
+    if Path(cmd[0]).name == "systemd-run":
+        env = _scope_env(env)
+    if os.name == "nt":
+        executable = shutil.which(cmd[0]) if cmd[0] == "docker" else shutil.which(cmd[0], path=env["PATH"])
+        if not executable:
+            raise FileNotFoundError(f"missing verifier executable: {cmd[0]}")
+        cmd = [executable, *cmd[1:]]
+    options = dict(cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT)
     if not local or not hasattr(os, "wait4"):
         result = subprocess.run(cmd, timeout=timeout, check=False, **options)
         return result.returncode, None
@@ -110,8 +171,9 @@ def configured_timeout(value, name, fallback):
 
 
 class VerificationChecks:
-    def verify(self, source, expected_signature, *, allow_sorry=False, target_module=None, allowed_imports=None):
-        return self._check(source, expected_signature, allow_sorry, target_module, allowed_imports, l2=False)
+    def verify(self, source, expected_signature, *, allow_sorry=False, target_module=None, allowed_imports=None, audit_target=None):
+        return self._check(source, expected_signature, allow_sorry, target_module, allowed_imports, l2=False,
+                           audit_target=audit_target if self.backend == "lean" and not allow_sorry else None)
 
     def preflight(self, source, expected_signature, *, target_module=None, allowed_imports=None):
         return self._check(source, expected_signature, False, target_module, allowed_imports, l2=True)
@@ -129,7 +191,9 @@ class Verifier(VerificationChecks):
     mode = "local"
 
     def __init__(self, backend=None, project_dir=None, l2_image=None, max_concurrency=None,
-                 l1_timeout=None, l2_timeout=None, lean_bin=None, goldbach_repo=None, toolkit_dir=None):
+                 l1_timeout=None, l2_timeout=None, lean_bin=None, goldbach_repo=None, toolkit_dir=None, *,
+                 l1_sandbox=None, l1_image=None, l1_memory_limit=None, l1_pids_limit=64, l1_cpus=2,
+                 unsafe_host_l1=False, require_l1_sandbox=False):
         self.l1_timeout = configured_timeout(l1_timeout, "l1_timeout", 180)
         self.l2_timeout = configured_timeout(l2_timeout, "l2_timeout", 930)
         if max_concurrency is None:
@@ -140,13 +204,51 @@ class Verifier(VerificationChecks):
         self.lean_bin = lean_bin or os.getenv("PROOFMESH_LEAN_BIN")
         self.goldbach_repo = goldbach_repo
         self.toolkit_dir = toolkit_dir
+        self.l1_sandbox = l1_sandbox or os.getenv("PROOFMESH_L1_SANDBOX", "auto")
+        self.l1_image = l1_image or os.getenv("PROOFMESH_L1_IMAGE")
+        self.l2_image = l2_image or os.getenv("PROOFMESH_L2_IMAGE")
+        if self.l1_sandbox == "docker" and not self.l1_image:
+            self.l1_image = self.l2_image
         if self.lean_bin and backend != "mock" and not find_lake_in_dir(self.lean_bin):
             raise ValueError("lean_bin must contain an executable lake")
-        self.backend = backend or ("lean" if self.lean_bin or shutil.which("lake") else "mock")
+        self.backend = backend or ("lean" if self.lean_bin or shutil.which("lake") or self.l1_image or self.l1_sandbox == "docker" else "mock")
         if self.backend not in {"lean", "mock"}:
             raise ValueError("backend must be lean or mock")
         self.project_dir = project_dir or os.getenv("PROOFMESH_LEAN_PROJECT")
-        self.l2_image = l2_image or os.getenv("PROOFMESH_L2_IMAGE")
+        self.l1_memory_limit = l1_memory_limit if l1_memory_limit is not None else os.getenv("PROOFMESH_L1_MEMORY_LIMIT", "8g")
+        if not re.fullmatch(r"[0-9]+[gGmM]", self.l1_memory_limit) or not self.l1_memory_limit[:-1].strip("0"):
+            raise ValueError("l1_memory_limit must be a positive size such as 8g or 512m")
+        self.l1_pids_limit = configured_timeout(l1_pids_limit, "l1_pids_limit", 64)
+        self.l1_cpus = configured_timeout(l1_cpus, "l1_cpus", 2)
+        self.unsafe_host_l1 = unsafe_host_l1 or os.getenv("PROOFMESH_UNSAFE_HOST_L1") == "1"
+        self.require_l1_sandbox = require_l1_sandbox
+        self.active_sandbox = self.resolve_l1_sandbox() if self.backend == "lean" else "none"
+        if self.unsafe_host_l1:
+            logging.warning("UNSAFE HOST L1 enabled: Lean may execute directly on the verifier host")
+
+    def resolve_l1_sandbox(self):
+        mode = self.l1_sandbox
+        path = build_lean_env(self.lean_bin)["PATH"]
+        docker = shutil.which("docker") if os.name == "nt" else shutil.which("docker", path=path)
+        bwrap = sys.platform.startswith("linux") and shutil.which("bwrap", path=path)
+        if mode == "docker":
+            if not (self.l1_image and docker):
+                raise ValueError("L1 Docker requires an L1 image and the docker executable")
+            return mode
+        if mode == "bwrap":
+            if not bwrap:
+                raise ValueError("L1 bwrap requires Linux and the bwrap executable")
+            return mode
+        if mode == "auto":
+            if self.l1_image and docker:
+                return "docker"
+            if bwrap and _probe((bwrap, "--unshare-all", "--clearenv", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "/bin/true")):
+                return "bwrap"
+        elif mode != "none":
+            raise ValueError("unknown L1 sandbox mode")
+        if (self.require_l1_sandbox or mode == "none") and not self.unsafe_host_l1:
+            raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
+        return "none"
 
     def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None):
         start = time.monotonic()
@@ -155,6 +257,12 @@ class Verifier(VerificationChecks):
             audit_target = target_module
         source, guard, errors = prepare_source(source, signature, allow_sorry, target_module, allowed_imports,
                                               l2, audit_target)
+        if (backend == "lean" or l2) and not allow_sorry and audit_target is None:
+            declaration = re.match(r"theorem ([A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*)(?=\s)", signature or "")
+            if declaration:
+                audit_target = declaration[1]
+            else:
+                errors.append("strict verification requires an audit target or a frozen theorem signature")
         compiled = False
         peak = None
         if not errors:
@@ -204,6 +312,14 @@ class Verifier(VerificationChecks):
                 path.chmod(0o644)
                 grace = min(30, self.l2_timeout // 10)
                 cmd = build_l2_command(path, self.l2_image, timeout=self.l2_timeout - grace)
+            elif self.active_sandbox == "docker":
+                path.chmod(0o644)
+                cmd = build_l1_docker_command(path, self.l1_image, timeout=self.l1_timeout,
+                                              memory=self.l1_memory_limit, cpus=self.l1_cpus,
+                                              pids_limit=self.l1_pids_limit)
+            elif self.active_sandbox == "bwrap":
+                cmd = build_l1_bwrap_command(path, lean_bin=self.lean_bin, project_dir=self.project_dir,
+                                             memory=self.l1_memory_limit, pids_limit=self.l1_pids_limit)
             else:
                 cmd = ["lake", "env", "lean", *LEAN_OPTIONS, str(path)]
             code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
@@ -228,7 +344,7 @@ class Verifier(VerificationChecks):
                     if not match:
                         return ["missing or malformed Lean axiom report"], True, peak
                     axioms = {item.strip() for item in match[1].split(",")}
-                    forbidden = axioms - {"propext", "Classical.choice", "Quot.sound"}
+                    forbidden = axioms - STANDARD_AXIOMS
                     if forbidden:
                         return ["unapproved axioms: " + ", ".join(sorted(forbidden))], True, peak
             return [], True, peak

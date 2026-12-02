@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -168,8 +169,31 @@ def resolve_local_paths(args, config):
     return paths
 
 
-def build_lean_env(lean_bin=None, base_env=None):
-    env = {**(os.environ if base_env is None else base_env), **CACHE_ENV}
+def add_l1_options(parser):
+    parser.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
+    parser.add_argument("--l1-image")
+    parser.add_argument("--l1-memory-limit")
+    parser.add_argument("--unsafe-host-l1", action="store_true")
+
+
+def build_lean_env(lean_bin=None, *, base_env=None, temp_home=None):
+    host = os.environ if base_env is None else base_env
+    home = str(temp_home or tempfile.gettempdir())
+    env = dict(CACHE_ENV, HOME=home)
+    if os.name == "nt":
+        root = host.get("SYSTEMROOT") or host.get("WINDIR") or r"C:\Windows"
+        system = os.path.join(root, "System32")
+        dirs = [system, root]
+        env.update(USERPROFILE=home, TEMP=home, TMP=home, SYSTEMROOT=root, WINDIR=root,
+                   COMSPEC=os.path.join(system, "cmd.exe"), PATHEXT=host.get("PATHEXT", ".COM;.EXE;.BAT;.CMD"))
+    else:
+        dirs = host.get("PROOFMESH_SAFE_PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin").split(os.pathsep)
+        env.update(TMPDIR=home, LANG="C.UTF-8", LC_ALL="C.UTF-8")
+    if lean_bin is None:
+        lake = shutil.which("lake", path=host.get("PATH", os.defpath))
+        if lake and str(Path(lake).absolute().parent) not in dirs:
+            lean_bin = Path(lake).absolute().parent
     if lean_bin:
-        env["PATH"] = os.pathsep.join((str(lean_bin), env.get("PATH", os.defpath)))
+        dirs.insert(0, str(lean_bin))
+    env["PATH"] = os.pathsep.join(dict.fromkeys(d for d in dirs if d))
     return env

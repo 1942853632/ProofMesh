@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from test_v28_p0_security_2_4 import build_fixture, peer_value
+
 from proofmesh.db import ProofMeshDB
 from proofmesh.demo_task import MODULE
 from proofmesh.merger import obligation
@@ -69,7 +71,7 @@ def test_helper_rpc_checkpoint_and_import_policy(monkeypatch):
         for node in ("left", "right"):
             svc.claim_node(node, "first")
             svc.save_checkpoint(node, "first", "by sorry", release=True, helpers=SIBLING_HELPERS)
-            assert svc.claim_node(node, "second")["draft_checkpoint"]["helpers"] == SIBLING_HELPERS
+            assert peer_value(svc.claim_node(node, "second")["draft_checkpoint"]["helpers"]) == SIBLING_HELPERS
             rejected = svc.verify_draft(node, "second", "by sorry", helpers="axiom helper : False")
             assert not rejected["guard_ok"] and "axiom" in rejected["diagnostic"]
             assert svc.submit_proof(node, "second", "by intro n; exact aux n", helpers=SIBLING_HELPERS)["ok"]
@@ -98,7 +100,7 @@ def test_migrate_populated_database_twice(tmp_path):
     with closing(ProofMeshDB(path)) as db:
         svc = ProofMeshService(db, Verifier("mock"))
         checkpoint = svc.claim_node("root", "next")["draft_checkpoint"]
-        assert svc.submit_proof("root", "next", checkpoint["partial_code"])["ok"]
+        assert svc.submit_proof("root", "next", peer_value(checkpoint["partial_code"]))["ok"]
         assert svc.get_merged_proof("old")["status"] == "MERGED"
 
 
@@ -112,7 +114,7 @@ def test_concurrent_compiles_and_live_diagnostics(monkeypatch):
     overlap = threading.Event()
     raw = "type mismatch\n" + "  expected Nat\n" * 400
 
-    def compile_error(source, l2, allow_sorry):
+    def compile_error(source, l2, allow_sorry, audit_target=None):
         nonlocal active, peak
         with lock:
             active += 1
@@ -164,8 +166,7 @@ def test_lean_436_multiline_collision_and_merge(tmp_path, monkeypatch):
         'macro mods:declModifiers "lemma " id:declId sig:declSig val:declVal : command =>\n'
         '  `($mods:declModifiers theorem $id $sig:declSig $val:declVal)\n'
     )
-    subprocess.run(["lean", "-o", "Fixture.olean", fixture.name], cwd=tmp_path, check=True, timeout=120)
-    monkeypatch.setenv("LEAN_PATH", str(tmp_path))
+    build_fixture(tmp_path)
     monkeypatch.delenv("PROOFMESH_L2_IMAGE", raising=False)
     verifier = Verifier("lean", project_dir=tmp_path)
     with closing(ProofMeshDB(tmp_path / "real.db")) as db:
