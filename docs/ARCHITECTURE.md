@@ -246,4 +246,4 @@ Worker 的认领入口和待升级标记共用一把锁。收到新版本后，�
 
 MCP 工具指纹取角色可见工具按名称排序后的规范 JSON，以 SHA-256 前 16 个十六进制字符表示。HTTP 的 200 和 202 响应均携带版本和指纹。stdio 代理第一次响应建立基线；工具变化时先发送原响应，再发出 `notifications/tools/list_changed`。若当前请求已经是 `tools/list`，客户端已经取得新的列表。
 
-公开大屏的可选缓存只保存经过脱敏的匿名响应字节，在单个 Host 进程内按单调时钟计时。认证请求每次读取当前状态。配置 `--public-live-cache-seconds` 或 `PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS` 可以指定秒数，默认 0。
+公开大屏的可选缓存只保存经过脱敏的匿名响应字节，在单个 Host 进程内按单调时钟计时。认证请求每次读取当前状态。配置 `--public-live-cache-seconds` 或 `PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS` 可以指定秒数，默认 2，设为 0 关闭缓存。

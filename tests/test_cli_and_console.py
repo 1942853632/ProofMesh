@@ -3,6 +3,7 @@
 import json
 import os
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from html.parser import HTMLParser
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -239,6 +241,90 @@ def test_dashboard_dom_integrity():
     prompt = PAGE.split("const lines = [", 1)[1].split("el('agent-prompt').textContent", 1)[0]
     assert all(cmd not in prompt for cmd in ("codex mcp add", "claude mcp add-json", "pip install"))
     assert "--disallowedTools" in PAGE and "ProofMesh.git@v2.11.0" in PAGE
+
+
+def test_dashboard_polling_and_state_guards():
+    # A hung request must abort so update() reaches its finally block and polling resumes.
+    api = PAGE.split("async function api(path, data) {", 1)[1].split("function plannerButton", 1)[0]
+    for required in ("new AbortController()", "options.signal = controller.signal",
+                     "controller.abort()", "clearTimeout(timer)"):
+        assert required in api
+    # Lease countdowns follow the server clock offset instead of the browser clock.
+    tick = PAGE.split("function tick() {", 1)[1].split("function routingBadges", 1)[0]
+    assert "serverNow()" in tick and "Date.now()" not in tick
+    assert "function serverNow()" in PAGE and "serverSync = {epoch: r.server_time" in PAGE
+    assert PAGE.count("clockBase = serverSync = null") == 2
+    # Expanded failure diagnostics survive a re-render.
+    nodes = PAGE.split("function renderNodes(nodes, base, canManage) {", 1)[1].split("function renderMembers", 1)[0]
+    assert "details[open]" in nodes and "d.open = expanded.has(d.dataset.key)" in nodes
+    # Leaving the invite tab drops the one-time token, but only after the member confirms.
+    navigate = PAGE.split("function navigate() {", 1)[1].split("function shellQuote", 1)[0]
+    assert "clearRedemption()" in navigate and "confirm(" in navigate
+    # The generated workspace is an empty directory, never a process-level sandbox.
+    assert "不是进程级沙箱" in PAGE and "/tmp/proofmesh-sandbox.XXXXXXXX" in PAGE
+
+
+def test_dashboard_post_waits_past_the_polling_deadline(tmp_path):
+    """A slow approval must not be aborted: the Host still completes it, so reporting a failure
+    and re-enabling the button would invite a duplicate submission. Only reads keep the deadline."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the dashboard api() helper")
+    source = PAGE.split("async function api(path, data) {", 1)[1].split("function plannerButton", 1)[0]
+    probe = tmp_path / "api_probe.cjs"
+    probe.write_text(
+        "let token = '';\n"
+        "const controllers = [];\n"
+        "class AbortController {\n"
+        "  constructor() { this.signal = {aborted: false}; controllers.push(this); }\n"
+        "  abort() { this.signal.aborted = true; }\n"
+        "}\n"
+        "let release;\n"
+        "const fetch = (path, options) => new Promise((resolve, reject) => {\n"
+        "  release = () => options.signal && options.signal.aborted\n"
+        "    ? reject(Object.assign(new Error('aborted'), {name: 'AbortError'}))\n"
+        "    : resolve({ok: true, status: 200, json: async () => ({approved: true})});\n"
+        "});\n"
+        "globalThis.AbortController = AbortController;\n"
+        # Fire the 15 second deadline immediately so the response arrives after it elapsed.
+        "globalThis.setTimeout = fn => { fn(); return 0; };\n"
+        "globalThis.clearTimeout = () => {};\n"
+        "async function api(path, data) {" + source + "\n"
+        "(async () => {\n"
+        "  const post = api('/api/tasks/t/proposals/p/review', {decision: 'approve'});\n"
+        "  release();\n"
+        "  const postResult = await post.then(() => 'ok', e => 'fail:' + e.message);\n"
+        "  const postControllers = controllers.length;\n"
+        "  const read = api('/api/cluster/live');\n"
+        "  release();\n"
+        "  const readResult = await read.then(() => 'ok', e => 'fail:' + e.message);\n"
+        "  console.log(JSON.stringify({postResult, postControllers, readResult,\n"
+        "    readControllers: controllers.length - postControllers}));\n"
+        "})();\n", encoding="utf-8")
+    run = subprocess.run([node, str(probe)], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert run.returncode == 0, run.stderr
+    payload = json.loads(run.stdout)
+    # The approval resolves even though the polling deadline already elapsed, and arms no timer.
+    assert payload["postResult"] == "ok" and payload["postControllers"] == 0, payload
+    # A polling read still aborts, so update() reaches its finally block and polling resumes.
+    assert payload["readResult"].startswith("fail:请求超时") and payload["readControllers"] == 1, payload
+
+
+def test_deploy_templates_are_hardened():
+    root = Path(__file__).resolve().parent.parent
+    dockerfile = (root / "deploy/Dockerfile.verifier").read_text(encoding="utf-8")
+    assert "ARG LEAN_SHA256" in dockerfile and "sha256sum -c" in dockerfile
+    ignore = (root / ".dockerignore").read_text(encoding="utf-8")
+    for pattern in (".git", "*.sqlite3", ".venv", "__pycache__", ".pytest_cache",
+                    "*.token", "members.json", "verifier.json"):
+        assert pattern in ignore
+    def unit(name):
+        return (root / "deploy" / name).read_text(encoding="utf-8")
+    coordinator, worker = unit("proofmesh.service.example"), unit("proofmesh-verifier-worker.service.example")
+    sandboxed = [line.split("=")[0] for line in worker.splitlines()
+                 if line.startswith(("Protect", "RestrictAddressFamilies", "CapabilityBoundingSet"))]
+    assert sandboxed and all(key in coordinator for key in sandboxed)
+    assert "ReadWritePaths=/var/lib/proofmesh" in coordinator
 
 
 def test_smoke_test_real_http_and_failure(tmp_path, monkeypatch, capsys):

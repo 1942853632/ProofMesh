@@ -4,13 +4,15 @@ import json
 import secrets
 import time
 from contextlib import closing
+from types import SimpleNamespace
 from urllib.error import HTTPError
 
 import pytest
 
-from proofmesh import cli
+from proofmesh import cli, server
 from proofmesh.local_config import discover_local_verifier_env
 from proofmesh.db import ProofMeshDB, touch_presence
+from proofmesh.server import ProofMeshHTTPServer
 from proofmesh.service import ProofMeshService
 from proofmesh.verifier import Verifier
 from proofmesh.verifier_pool import RemoteVerifier
@@ -212,6 +214,32 @@ def test_prover_activity_and_recent_limits(svc):
     assert len(recent["recent_verifications"]) == 12
     assert [row["run_id"] for row in recent["recent_verifications"]] == list(range(16, 4, -1))
     assert [row["outcome"] for row in recent["recent_completions"]] == ["VERIFIED", "VERIFIED", "DECOMPOSED"]
+
+
+def test_public_snapshot_cache_default_and_scope(svc, monkeypatch):
+    monkeypatch.setenv("PROOFMESH_PUBLIC_DASHBOARD", "1")
+    monkeypatch.delenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", raising=False)
+    keys, tokens = roster(peer="prover", worker="verifier")
+    calls = []
+    live = svc.get_cluster_live
+    def counted(*, host_started_at, public):
+        calls.append(public)
+        return live(host_started_at=host_started_at, public=public)
+    monkeypatch.setattr(svc, "get_cluster_live", counted)
+    now = time.monotonic()
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    with team_server(svc, tokens) as base:
+        anonymous = snapshot(base)
+        # Anonymous readers share one redacted snapshot instead of one write transaction each.
+        assert snapshot(base) == anonymous and calls == [True]
+        snapshot(base, keys["peer"])
+        snapshot(base, keys["worker"])
+        # Authenticated members, verifier roles included, always read current state.
+        assert calls == [True, False, True]
+    with ProofMeshHTTPServer(("127.0.0.1", 0), svc, tokens=tokens) as defaulted:
+        assert defaulted.public_live_cache_seconds == 2
+    with ProofMeshHTTPServer(("127.0.0.1", 0), svc, tokens=tokens, public_live_cache_seconds=0) as disabled:
+        assert disabled.public_live_cache_seconds == 0
 
 
 def test_chromium_tabs_and_safe_invites(svc, monkeypatch):

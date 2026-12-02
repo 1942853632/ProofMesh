@@ -31,7 +31,7 @@ codex mcp add proofmesh --url http://127.0.0.1:8765/mcp
 
 ## 角色 1：Prover（证明成员 · 5 分钟上手）
 
-以下命令请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行。先在专用账户或客户端配置中仅启用 ProofMesh MCP。每次启动 Prover 都创建私有空目录，避开含 SSH 密钥、`.git` 或其他秘密的目录。下面是 POSIX 终端示例，Windows 可在 WSL 中运行。
+以下命令请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行。先在专用账户或客户端配置中仅启用 ProofMesh MCP。每次启动 Prover 都创建私有空目录，避开含 SSH 密钥、`.git` 或其他秘密的目录。**该目录只是切换工作目录，不是进程级沙箱**：它不限制 Agent 对本机的文件读写、网络或子进程，只有下文的 Codex `--sandbox read-only` 与 Claude Code `--disallowedTools` 才真正限制工具，其余客户端（例如 Cursor）请在客户端内自行收紧权限。该目录不会自动清理，用完可自行删除。下面是 POSIX 终端示例，Windows 可在 WSL 中运行。
 
 ```sh
 workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"

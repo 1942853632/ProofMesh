@@ -191,10 +191,21 @@ async function api(path, data) {
     options.method = 'POST';
     options.body = JSON.stringify(data);
   }
-  const r = await fetch(path, options);
-  const result = await r.json();
-  if (!r.ok) throw Error(result.error || 'HTTP ' + r.status);
-  return result;
+  // Only polling reads get the short deadline. A POST such as approving a replan waits for the
+  // Host to finish Lean verification, which can take minutes; aborting it would report a failure
+  // and re-enable the button while the Host still completes the operation, inviting a duplicate.
+  const controller = data === undefined ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 15000) : null;
+  if (controller) options.signal = controller.signal;
+  try {
+    const r = await fetch(path, options);
+    const result = await r.json();
+    if (!r.ok) throw Error(result.error || 'HTTP ' + r.status);
+    return result;
+  } catch (e) {
+    if (e.name === 'AbortError') throw Error('请求超时，请检查网络或 Host 状态');
+    throw e;
+  } finally { if (timer) clearTimeout(timer); }
 }
 function plannerButton(title, path, getData) {
   const b = element('button', title);
@@ -210,8 +221,9 @@ function plannerButton(title, path, getData) {
 }
 function tick() {
   drawClock();
+  const now = serverNow();
   for (const timer of document.querySelectorAll('time[data-expiry]')) {
-    timer.textContent = Math.max(0, Math.ceil(Number(timer.dataset.expiry) - Date.now()/1000)) + ' s';
+    timer.textContent = Math.max(0, Math.ceil(Number(timer.dataset.expiry) - now)) + ' s';
   }
 }
 function routingBadges(node) {
@@ -226,6 +238,7 @@ function renderNodes(nodes, base, canManage) {
     if (!children.has(n.parent_node_id)) children.set(n.parent_node_id, []);
     children.get(n.parent_node_id).push(n);
   }
+  const expanded = new Set([...el('cache').querySelectorAll('details[open]')].map(d => d.dataset.key));
   el('nodes').replaceChildren();
   el('cache').replaceChildren();
   function draw(n, depth) {
@@ -271,6 +284,8 @@ function renderNodes(nodes, base, canManage) {
     el('nodes').append(card);
     for (const f of n.negative_cache) {
       const d = element('details');
+      d.dataset.key = n.node_id + '|' + f.failure_class + '|' + f.strategy_fingerprint;
+      d.open = expanded.has(d.dataset.key);
       d.append(element('summary', n.node_id + ' · ' + f.failure_class), element('pre', JSON.stringify(f, null, 2)));
       el('cache').append(d);
     }
@@ -445,7 +460,7 @@ function renderPool(pool) {
   }));
   el('pool').hidden = false;
 }
-let tab = '', selectedTask = '', clockBase = null, lastLive = '';
+let tab = '', selectedTask = '', clockBase = null, lastLive = '', serverSync = null;
 function clockText(seconds) {
   const n = Math.max(0, Math.floor(seconds));
   const time = [Math.floor(n/3600)%24, Math.floor(n/60)%60, n%60].map(v => String(v).padStart(2, '0')).join(':');
@@ -456,6 +471,9 @@ function drawClock() {
   const text = clockText((performance.now() - clockBase)/1000);
   el('host-clock').textContent = '运行中 · ' + text;
   if (el('live-clock')) el('live-clock').textContent = text;
+}
+function serverNow() {
+  return serverSync === null ? Date.now()/1000 : serverSync.epoch + (performance.now() - serverSync.mono)/1000;
 }
 function drawTable(id, columns, rows) {
   const table = element('table');
@@ -499,7 +517,9 @@ function renderLive(data) {
   const {online, outcomes:o, runtime:r, tokens:t, leaderboards:b, recent_activity:a} = data;
   showHostVersion(r.version);
   const v = online.verifiers;
-  clockBase = performance.now() - 1000 * Math.max(0, r.server_time - r.host_started_at);
+  const synced = performance.now();
+  clockBase = synced - 1000 * Math.max(0, r.server_time - r.host_started_at);
+  serverSync = {epoch: r.server_time, mono: synced};
   drawClock();
   el('host-mode').textContent = v.verifier_mode + ' / ' + v.backend;
   el('as-of').textContent = '更新于 ' + new Date(r.server_time*1000).toLocaleTimeString();
@@ -572,6 +592,14 @@ function renderLive(data) {
 function navigate() {
   const [route, query] = location.hash.slice(1).split('?');
   const [name, id] = route.split('/');
+  const next = ['workbench','invite'].includes(name) ? name : 'live';
+  if (tab === 'invite' && next !== 'invite' && !el('redeem-result').hidden) {
+    if (!confirm('离开领取页会清除页面上展示的个人令牌（仅展示一次）。已复制保存？')) {
+      history.replaceState(null, '', '#invite');
+      return;
+    }
+    clearRedemption();
+  }
   if (name === 'invite' && query !== undefined) {
     const params = new URLSearchParams(query);
     const code = params.get('code');
@@ -589,7 +617,7 @@ function navigate() {
     history.replaceState(null, '', '#invite');
   }
   selectedTask = name === 'workbench' && id ? id : '';
-  tab = ['workbench','invite'].includes(name) ? name : 'live';
+  tab = next;
   for (const link of document.querySelectorAll('nav a')) {
     const target = link.hash.slice(1);
     el(target).hidden = target !== tab;
@@ -705,7 +733,9 @@ function buildInvite() {
     if (verifier) lines.push('验证节点由成员在独立终端启动和维护。');
     const setup = [...commands, ...launch].join(' &&\n');
     el('join-command').textContent = [
-      participant ? '# 在专用空目录启动。请勿在含 SSH 密钥、.git 或其他秘密的目录运行。' : '',
+      participant ? '# 下面只把工作目录切到新建的空目录（mktemp -d），不是进程级沙箱：不限制文件读写、网络或子进程。\n' +
+        '# 只有 codex 与 claude-code 的启动参数带工具限制，其余客户端没有任何工具限制，请自行在客户端内收紧权限。\n' +
+        '# 请勿在含 SSH 密钥、.git 或其他秘密的目录运行；该目录不会自动清理，用完请自行删除。' : '',
       setup,
       workerCommand ? '# 请在独立终端运行 Verifier' : '',
       workerCommand
@@ -883,7 +913,7 @@ async function update() {
     el('nodes').replaceChildren();
     lastView = '';
     if (!receivedSnapshot) {
-      clockBase = null;
+      clockBase = serverSync = null;
       el('host-clock').textContent = '未连接';
       el('host-mode').textContent = '';
       el('live').hidden = true;
@@ -926,7 +956,7 @@ el('auth').onsubmit = e => {
   bindWorkbench();
   ++serial;
   lastView = lastLive = '';
-  clockBase = null;
+  clockBase = serverSync = null;
   el('host-clock').textContent = '等待连接';
   el('host-mode').textContent = el('message').textContent = '';
   el('pool').hidden = el('live').hidden = true;

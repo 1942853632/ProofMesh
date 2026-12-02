@@ -12,7 +12,7 @@ Docker 默认限制 8g 内存、64 个进程和 2 个 CPU。Linux 的 bubblewrap
 
 ## ChatGPT 客户端 / Codex CLI 快速接入
 
-以下命令请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行。先在专用账户或客户端配置中仅启用 ProofMesh MCP。每次启动 Prover 都创建私有空目录，避开含 SSH 密钥、`.git` 或其他秘密的目录。下面是 POSIX 终端示例，Windows 可在 WSL 中运行。
+以下命令请由你在本机终端审核后手动执行，切勿交给 Agent 自动执行。先在专用账户或客户端配置中仅启用 ProofMesh MCP。每次启动 Prover 都创建私有空目录，避开含 SSH 密钥、`.git` 或其他秘密的目录。**这只是切换工作目录，不是进程级沙箱**：它不限制 Agent 对本机的文件读写、网络或子进程，只有下文 codex 的 `--sandbox read-only` 与 Claude Code 的 `--disallowedTools` 才真正限制工具，其余客户端请在客户端内自行收紧权限。该目录不会自动清理，用完可自行删除。下面是 POSIX 终端示例，Windows 可在 WSL 中运行。
 
 ```sh
 workspace=$(mktemp -d /tmp/proofmesh-sandbox.XXXXXXXX) && cd "$workspace"
