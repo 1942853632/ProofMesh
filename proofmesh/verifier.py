@@ -346,9 +346,11 @@ class Verifier(VerificationChecks):
                 audit_target = declaration[1]
                 if audit_target == "goal":
                     visible = visible_source(source)
-                    ns = visible and re.search(r"^\s*namespace\s+(ProofMesh\.Node_[A-Za-z0-9_]+)\s*$", visible, re.M)
-                    if ns:
-                        audit_target = f"{ns.group(1)}.goal"
+                    matches = re.findall(r"^\s*namespace\s+(ProofMesh\.Node_[A-Za-z0-9_]+)\s*$", visible or "", re.M)
+                    if len(matches) == 1:
+                        audit_target = f"{matches[0]}.goal"
+                    elif len(matches) > 1:
+                        errors.append("ambiguous ProofMesh.Node namespace; pass explicit audit_target")
             else:
                 errors.append("strict verification requires an audit target or a frozen theorem signature")
         compiled = False

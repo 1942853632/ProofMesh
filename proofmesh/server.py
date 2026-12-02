@@ -218,6 +218,8 @@ class Handler(BaseHTTPRequestHandler):
                 if len(parts) == 4 and parts[3] == "verifications":
                     return self.reply(200, service.list_verifications(parts[2]))
                 if len(parts) == 4 and parts[3] == "merged":
+                    if self.role not in ("planner", "admin"):
+                        return self.reply(403, {"error": "planner role required"})
                     return self.reply(200, service.get_merged_proof(parts[2]))
                 if len(parts) == 4 and parts[3] == "credits":
                     return self.reply(200, service.get_task_credits(parts[2]))

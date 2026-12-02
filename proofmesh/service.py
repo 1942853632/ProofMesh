@@ -180,6 +180,14 @@ def touch_prover(conn, agent_id, action, harness, model_id):
                    roles=roles if member else None, harness=harness, model_id=model_id, action=action)
 
 
+def can_manage_task(conn, task_id, *, change_members=False):
+    try:
+        assert_can_manage_task(conn, task_id, change_members=change_members)
+        return True
+    except PermissionError:
+        return False
+
+
 def assert_can_manage_task(conn, task_id, *, change_members=False):
     task = required(conn, "SELECT owner_planner,co_planners FROM tasks WHERE task_id=?", task_id)
     role, member, _ = _identity.get()
@@ -638,8 +646,6 @@ class ProofMeshService(InviteService):
             raise PermissionError("participant role required")
         if kind not in NOTE_KINDS:
             raise ValueError("unknown note kind")
-        if kind == "planner_broadcast" and role not in ("planner", "admin"):
-            raise PermissionError("planner or admin required for planner_broadcast")
         if not isinstance(content, str):
             raise ValueError("expected note content")
         self.check_submission_credentials({"content": content})
@@ -647,18 +653,21 @@ class ProofMeshService(InviteService):
         if not member and agent_id is not None:
             member = member_identifier(canonical_member(string(agent_id, "agent_id")))
         author = member or "planner"
-        authority = "authoritative" if role in ("planner", "admin") else "untrusted_peer"
-        fields = (content, author, role, kind, authority, task_id, node_id)
-        pattern = self._credential_pattern()
-        if any(isinstance(value, str) and pattern.search(value) for value in fields):
-            raise ValueError("submitted note contains a ProofMesh credential")
         with self.db.transaction() as conn:
             validate_note_scope(conn, task_id, node_id)
+            manages = can_manage_task(conn, task_id)
+            if kind == "planner_broadcast" and not manages:
+                raise PermissionError("task planner or admin required for planner_broadcast")
+            authority = "authoritative" if manages else "untrusted_peer"
+            fields = (content, author, role, kind, authority, task_id, node_id)
+            pattern = self._credential_pattern()
+            if any(isinstance(value, str) and pattern.search(value) for value in fields):
+                raise ValueError("submitted note contains a ProofMesh credential")
             count = conn.execute("SELECT count(*) FROM task_notes WHERE task_id=?", (task_id,)).fetchone()[0]
             if count >= 500:
                 raise ValueError("task bulletin note limit reached")
             now = time.time()
-            if role not in ("planner", "admin"):
+            if not manages:
                 total, recent = conn.execute("""SELECT count(*) FILTER (WHERE task_id=?),
                     count(*) FILTER (WHERE created_at>?) FROM task_notes WHERE author_member=?""",
                     (task_id, now - 60, author)).fetchone()
@@ -831,6 +840,11 @@ class ProofMeshService(InviteService):
         track_planner = proof_body is not None or (bool(children) and any(
             value is not None for value in (tokens_used, input_tokens, output_tokens)))
         if track_planner:
+            auth_role, auth_member, _ = _identity.get()
+            if proposal is None and review is None and auth_member is not None and auth_role != "admin":
+                if contributor == "planner":
+                    contributor = auth_member
+                check_agent_identity(contributor)
             string(contributor, "contributor")
             model_id = normalize_model_id(model_id)
             model_family = infer_model_family(model_id, string(model_family, "model_family"))
@@ -850,6 +864,7 @@ class ProofMeshService(InviteService):
             credit = (contributor, model_family, harness, model_id, harness_version)
         started_at = time.time()
         if status != "OPEN":
+            self._check_local_sandbox_policy()
             source, sig = obligation(self._name(node), statement, self._imports(imports, children),
                                      glue_proof if children else proof_body, children,
                                      helpers if children else proof_helpers, node_id=node_id if parent_id else None,
@@ -1548,9 +1563,22 @@ class ProofMeshService(InviteService):
         return self._verify(node_id, agent_id, glue_proof, helpers=helpers, specs=child_specs,
                             tokens=validate_token_usage(tokens_used, input_tokens, output_tokens))
 
+    def _check_local_sandbox_policy(self):
+        if (getattr(self.verifier, "mode", "local") != "local"
+                or getattr(self.verifier, "backend", "mock") != "lean"
+                or getattr(self.verifier, "active_sandbox", "none") != "none"
+                or getattr(self.verifier, "unsafe_host_l1", False)):
+            return
+        if _identity.get()[1] is not None:
+            raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
+        with self.db.transaction(write=False) as conn:
+            if conn.execute("SELECT 1 FROM member_tokens UNION ALL SELECT 1 FROM invite_codes LIMIT 1").fetchone():
+                raise ValueError("unsandboxed L1 requires --unsafe-host-l1")
+
     def _verify(self, node_id, agent_id, body, *, helpers="", draft=False, specs=None, tokens=(0, 0, 0)):
         helpers = scoped_fragment(helpers, "helpers", empty=True)
         body = scoped_fragment(body, "proof term")
+        self._check_local_sandbox_policy()
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
             action = "verify_draft" if draft else "submit_proof" if specs is None else "submit_refinement"

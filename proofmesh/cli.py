@@ -265,7 +265,16 @@ def proposals(args):
                 if not listing and not conn.execute("SELECT 1 FROM replan_proposals WHERE task_id=? AND proposal_id=?",
                                                     (args.task_id, pid)).fetchone():
                     raise ValueError("unknown proposal for task")
-            service = ProofMeshService(db, Verifier(task["backend"]))
+            if listing:
+                verifier = Verifier(task["backend"])
+            else:
+                unsafe = bool(getattr(args, "unsafe_host_l1", False))
+                verifier = Verifier(task["backend"], project_dir=getattr(args, "lean_project", None),
+                                    l1_sandbox=getattr(args, "l1_sandbox", None),
+                                    l1_image=getattr(args, "l1_image", None),
+                                    unsafe_host_l1=unsafe, require_l1_sandbox=not unsafe,
+                                    allow_unsafe_host_env=False)
+            service = ProofMeshService(db, verifier)
             result = (service.list_replan_proposals(args.task_id, args.status) if listing
                       else service.review_replan_proposal(pid, **data))
     if args.json:
@@ -678,6 +687,10 @@ def main(argv=None):
                     p.add_argument("identifier", nargs="?")
                     p.add_argument("--proposal-id")
                     p.add_argument("--review-note", default="")
+                    p.add_argument("--lean-project", type=Path)
+                    p.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
+                    p.add_argument("--l1-image")
+                    p.add_argument("--unsafe-host-l1", action="store_true")
                 p.set_defaults(run=proposals)
                 continue
             if group == "notes":
