@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import re
-from pathlib import Path
 import sqlite3
 import threading
 import time
@@ -17,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 from .dashboard import PAGE
 from .db import ProofMeshDB, touch_presence
 from .demo_task import seed_demo
-from .invites import SECRET_PATTERN, member_roles
+from .invites import SECRET_PATTERN, credential_pattern, member_roles, static_token_map
 from .local_config import add_local_options, load_verifier_config, resolve_local_paths
 from .rpc import dispatch, error
 from .service import ProofMeshService, authenticated_as, member_identifier
@@ -101,10 +100,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, service.list_member_tokens(static_identities=self.server.credentials.values()))
         if path == "/api/cluster/live":
             snapshot = service.get_cluster_live(host_started_at=self.server.started_at, public=self.public_view)
-            if self.public_view:
-                # A member can accidentally use a credential as a display name or tag.
-                snapshot = self.server.redact_public_metadata(snapshot)
-            return self.reply(200, snapshot)
+            # Previously stored display names, tags or notes may contain a current credential.
+            return self.reply(200, self.server.redact_public_metadata(snapshot))
         if path == "/api/verifiers":
             return self.reply(200, service.get_cluster_verifiers())
         if path == "/api/health":
@@ -125,6 +122,12 @@ class Handler(BaseHTTPRequestHandler):
                     model_family=query.get("model_family", ["unknown"])[0], required_tags=query.get("required_tags"),
                     limit=int(query.get("limit", ["50"])[0])))
             if parts[:2] == ["api", "tasks"]:
+                if len(parts) == 4 and parts[3] == "notes":
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                    if query.keys() - {"limit", "since_id", "kind", "node_id"} or any(len(v) != 1 for v in query.values()):
+                        raise ValueError("invalid notes query")
+                    filters = {k: int(v[0]) if k in ("limit", "since_id") else v[0] for k, v in query.items()}
+                    return self.reply(200, service.list_notes(parts[2], **filters))
                 if len(parts) == 3:
                     return self.reply(200, service.get_task_overview(parts[2]))
                 if len(parts) == 4 and parts[3] == "verifications":
@@ -150,17 +153,18 @@ class Handler(BaseHTTPRequestHandler):
         create_invite = path == "/api/admin/invites"
         node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release)", path)
         policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
+        notes_route = re.fullmatch(r"/api/tasks/([^/]+)/notes", path)
         job_route = re.fullmatch(r"/api/verifiers/jobs/([^/]+)/(heartbeat|complete)", path)
         worker_route = path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim") or job_route
         if (path not in ("/mcp", "/api/tasks") and not
-                (node_route or policy_route or worker_route or redeem or create_invite or revoke)):
+                (node_route or policy_route or notes_route or worker_route or redeem or create_invite or revoke)):
             return self.reply(404, {"error": "not found"})
         if worker_route:
             if self.roles.isdisjoint({"verifier", "admin"}) and (self.role, self.member_id) != ("planner", None):
                 return self.reply(403, {"error": "verifier role required"})
             if getattr(self.server.service.verifier, "mode", "local") != "remote":
                 return self.reply(400, {"error": "remote verifier mode required"})
-        elif not redeem and path != "/mcp" and self.role not in ("planner", "admin"):
+        elif not redeem and not notes_route and path != "/mcp" and self.role not in ("planner", "admin"):
             return self.reply(403, {"error": "planner role required"})
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "expected application/json"})
@@ -188,6 +192,11 @@ class Handler(BaseHTTPRequestHandler):
                 method = service.revoke_invite if revoke[1] == "invites" else service.revoke_member_token
                 return self.reply(200, method(revoke[2]))
             service.check_submission_credentials(data)
+            if notes_route:
+                if not isinstance(data, dict) or data.keys() - {"content", "kind", "node_id", "agent_id"}:
+                    raise ValueError("invalid note arguments")
+                with authenticated_as(self.role, self.member_id, self.roles):
+                    return self.reply(201, service.post_note(notes_route[1], **data))
             if worker_route:
                 if not isinstance(data, dict) or "member_id" in data:
                     raise ValueError("expected worker arguments")
@@ -252,13 +261,13 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         if token:
             self.credentials[token] = ("planner", frozenset({"planner"}), None)
         self.reserved_members = {member.strip() for _, _, member in self.credentials.values() if member is not None}
-        static_patterns = [re.escape(key) for key in sorted(self.credentials, key=len, reverse=True)]
-        self.credential_pattern = re.compile("|".join([SECRET_PATTERN.pattern, *static_patterns]))
+        self.credential_pattern = credential_pattern(self.credentials)
         self.invite_lock = threading.Lock()
         self.invite_attempts = deque()
         self.invite_counts = Counter()
         super().__init__(address, Handler)
         self.service = service
+        self.service.host_credential_pattern = self.credential_pattern
         with service.db.transaction() as conn:
             conn.execute("""INSERT OR REPLACE INTO verifier_host(singleton,mode,backend,worker_stale_seconds)
                             VALUES(1,?,?,?)""", (getattr(service.verifier, "mode", "local"), service.verifier.backend,
@@ -335,10 +344,10 @@ def main(argv=None):
     parser.add_argument("--seed-demo", action="store_true")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
-    raw = Path(args.tokens_file).read_text() if args.tokens_file else os.getenv("PROOFMESH_TOKENS")
-    tokens = json.loads(raw) if raw is not None else None
-    if raw is not None and not isinstance(tokens, dict):
-        parser.error("expected token map")
+    try:
+        tokens = static_token_map(args.tokens_file)
+    except ValueError as exc:
+        parser.error(str(exc))
     db = ProofMeshDB(args.db, args.lease_ttl)
     try:
         config = (load_verifier_config(args.config, auto_discover=not args.no_auto_discover)

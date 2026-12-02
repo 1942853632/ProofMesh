@@ -6,10 +6,12 @@ import sqlite3
 
 from . import __version__
 from .attribution import canonical_member
-from .db import FAILURE_CLASSES, touch_presence
+from .db import FAILURE_CLASSES, NOTE_KINDS, touch_presence
 from .service import ProofMeshService, authenticated_as
 
 PROVER_TOOLS = {
+    "post_note": "Share a task-wide mathematical hint, blocker or question. Planners and admins can broadcast guidance.",
+    "list_notes": "Read chronological task notes, optionally filtered by kind, node and exclusive note ID cursor.",
     "list_open_nodes": "List claimable nodes in a task.",
     "claim_next_node": "Lease the highest ranked open node across eligible tasks.",
     "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint.",
@@ -61,10 +63,16 @@ def tool_definition(name):
             schema["description"] = "Node-local Lean declarations available to the proof term."
         elif key == "owner_planner":
             schema = {"type": ["string", "null"]}
+        elif key == "kind":
+            schema["enum"] = list(NOTE_KINDS)
+        elif key == "since_id":
+            schema = {"type": "integer", "minimum": 0}
         elif key in ("priority", "limit"):
             schema = {"type": "integer", "minimum": 1}
             if key == "priority":
                 schema["maximum"] = 100
+            elif name == "list_notes":
+                schema["maximum"] = 50
         elif key in ("release", "dispatch_enabled"):
             schema = {"type": "boolean"}
         elif key in ("available_minutes", "max_verify_attempts"):
@@ -135,7 +143,7 @@ def dispatch(service, message, *, member_id=None, role="planner", roles=None):
             service.check_submission_credentials(args)
             agent = args.get("agent_id")
             member = member_id or (canonical_member(agent) if isinstance(agent, str) else None)
-            if member:
+            if member and name != "post_note":
                 with service.db.transaction() as conn:
                     touch_presence(conn, member, role=role if member_id else "prover",
                                    roles=roles if member_id else None, action=name)

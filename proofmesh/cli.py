@@ -15,11 +15,11 @@ import time
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
 from . import import_gap, server, worker
-from .db import ProofMeshDB
+from .db import NOTE_KINDS, ProofMeshDB
 from .local_config import (REPO_MARKERS, TOOLKIT_MARKERS, add_local_options, build_lean_env, find_lake_in_dir,
                            is_lean_project, load_verifier_config, resolve_local_paths)
 from .service import ProofMeshService, member_identifier
@@ -173,6 +173,30 @@ def request_json(args, path, data=None):
     request = Request(args.url.rstrip("/") + path, data=body, headers=headers)
     with build_opener(import_gap.NoRedirect).open(request, timeout=30) as response:
         return json.load(response)
+
+
+def notes(args):
+    options = {key: getattr(args, key) for key in ("kind", "node_id", "content", "limit", "since_id")
+               if getattr(args, key, None) is not None}
+    post = args.action == "post"
+    if args.url:
+        path = "/api/tasks/" + quote(args.task_id, safe="") + "/notes"
+        if not post and options:
+            path += "?" + urlencode(options)
+        result = request_json(args, path, options if post else None)
+    else:
+        if not args.db.is_file():
+            raise ValueError(f"database does not exist: {args.db}")
+        with closing(ProofMeshDB(args.db)) as db:
+            service = ProofMeshService(db)
+            method = service.post_note if post else service.list_notes
+            result = method(args.task_id, **options)
+    if args.json:
+        print_json(result)
+    else:
+        for note in [result["note"]] if post else result["notes"]:
+            print(note["note_id"], note["kind"], note["authority"], note["author_member"],
+                  note["node_id"] or "—", note["content"], sep="  ")
 
 
 def manage_credentials(args):
@@ -422,7 +446,8 @@ def main(argv=None):
     p.add_argument("--force", action="store_true")
     p.add_argument("--print-secrets", action="store_true")
     p.set_defaults(run=init_tokens)
-    for group, actions in (("invite", ("create", "list", "revoke")), ("tokens", ("list", "revoke"))):
+    for group, actions in (("invite", ("create", "list", "revoke")), ("tokens", ("list", "revoke")),
+                           ("notes", ("list", "post"))):
         operations = commands.add_parser(group).add_subparsers(dest="action", required=True)
         for action in actions:
             p = operations.add_parser(action)
@@ -431,6 +456,17 @@ def main(argv=None):
             source.add_argument("--url")
             p.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
             p.add_argument("--json", action="store_true")
+            if group == "notes":
+                p.add_argument("--task-id", required=True)
+                p.add_argument("--kind", choices=NOTE_KINDS)
+                p.add_argument("--node-id")
+                if action == "post":
+                    p.add_argument("--content", required=True)
+                else:
+                    p.add_argument("--limit", type=int)
+                    p.add_argument("--since-id", type=int)
+                p.set_defaults(run=notes)
+                continue
             if action == "create":
                 p.add_argument("--role", choices=("prover", "planner", "verifier", "admin"), default="prover")
                 p.add_argument("--also-verifier", action="store_true")

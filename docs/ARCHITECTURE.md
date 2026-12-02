@@ -9,6 +9,7 @@
 | `tasks` | 任务 ID、正式模块名、冻结的闭合命题、导入、验证后端、任务状态、合并正文及错误 |
 | `nodes` | 父子边、闭合命题与导入、版本、状态、租约持有者和到期时间、认领轮次、模型与 harness、已验证证明项或胶水、最近草稿、贡献者和熔断证据 |
 | `contribution_sessions` | 每轮认领的节点版本、成员、模型与客户端、活动时间戳、L1 次数与耗时、检查点标记、自报 Token 和结局 |
+| `task_notes` | 任务公告及可选节点、递增 ID、作者身份与权限、类型、正文和发布时间。启动时为既有数据库建表和索引。 |
 | `negative_cache` | 节点与版本、失败类别、策略指纹、尝试、诊断、建议、模型，以及服务器记录的编译证据 |
 | `verifications` | 节点、认领轮次、层级和后端、检查结果、guard 结果、耗时、可用时的峰值 RSS、短诊断和可核验事实 |
 
@@ -20,10 +21,12 @@
 
 ## MCP 工具
 
-`tools/list` 向 Prover 列出下表的 9 个工具，向 Planner 和 Admin 列出全部 20 个工具。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
+`tools/list` 向 Prover 列出下表的 11 个工具，向 Planner 和 Admin 列出全部 22 个工具。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
 
 | 工具 | 输入与返回值 |
 | --- | --- |
+| `post_note` | 输入 `task_id, content`，可选 `kind, node_id, agent_id`。返回已写入的公告。 |
+| `list_notes` | 输入 `task_id`，可按 `kind, node_id` 过滤，用 `since_id` 增量读取。 |
 | `list_open_nodes` | 输入 `task_id`。返回可认领节点列表，含标识、父节点、命题及状态。 |
 | `claim_next_node` | 自动选题并认领，复用 `claim_node` 的租约、署名、预算及交接字段，另附任务信息和排序依据 `dispatch_reason`。 |
 | `claim_node` | 输入 `node_id, agent_id`，可选 `model_family, model_id, harness, harness_version, available_minutes, max_verify_attempts, token_budget`。返回冻结的完整模板、签名、到期时间、验证后端、Top-4 失败记录和最近 checkpoint。 |
@@ -55,6 +58,12 @@ Planner 可直接用 MCP 完成整个任务：
 交接字段在保存与读取时均清除控制字符、零宽和双向显示标记。认领响应通过 `peer_data_policy` 标记失败记录及 checkpoint 为不可信数学线索。
 
 失败类别为 `STATEMENT_FALSE`、`HYPOTHESIS_WEAK`、`MISSING_MATHLIB_LEMMA`、`TACTIC_TIMEOUT`、`OOM_BLOWUP`、`LOCAL_STUCK`。每节点每版本最多保留 32 条，按最近记录取四个不同的“失败类别、策略指纹”组合。诊断最多 300 字符。`[COMPILER-VERIFIED]` 来自服务器记录的本轮最近一次实际编译失败，`[AGENT-HYPOTHESIS]` 保存成员的解释和建议。编译失败本身无法证明数学命题为假。模型族由团队客户端申报，`unknown` 不参与熔断计数。
+
+## 任务公告
+
+`GET /api/tasks/<task_id>/notes` 和 `POST /api/tasks/<task_id>/notes` 与同名 MCP 操作共用服务。Prover、Planner、Admin 可读写，Verifier 单角色无法访问。每条正文清理控制字符后限 2048 个 UTF-8 字节。服务在同一写事务中校验节点归属、检查每任务 500 条上限、插入公告并更新成员在线记录。作者与权限来自认证身份。Prover 公告标为 `untrusted_peer`，Planner 和 Admin 公告标为 `authoritative`，后两种角色可使用 `planner_broadcast`。
+
+`list_notes` 返回任务当前最大 ID（空板为 0）及按 ID 递增排列的公告。默认取最近 20 条，`limit` 可设 1–50。提供 `since_id` 时取严格大于该 ID 的下一页；继续翻页时使用本页最后一条的 `note_id`。显式认领和自动派发的 `task_bulletin` 各含最近 10 条，任务概览的 `recent_notes` 含最近 20 条。认领者应将所有 `untrusted_peer` 公告视为待核对的数学线索。
 
 ## 多 Planner 与自动派发
 
@@ -149,7 +158,7 @@ Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Do
 
 `GET /api/cluster/live` 先回收过期租约，再在同一 SQLite 读事务内汇总任务、贡献会话、核验记录与 Worker 心跳。`member_presence` 持久记录成员最近一次调用，默认在线窗口为 300 秒。有效租约的持有者也计入在线 Prover。总节点按成员去重后加上在线 Worker，同一成员贡献的独立 Worker 单独计数，离线 Worker 的槽位不计入容量。Host uptime 从当前进程启动计时，累计活跃分钟取各会话认领至最后活动的时间，核验耗时按运行记录求和，自报 Token 独立统计。
 
-`--public-dashboard`（或 `PROOFMESH_PUBLIC_DASHBOARD=1`）仅开放匿名观测快照。投影包括成员和 Worker 标识、模型、任务元数据和统计，排除命题、源码、草稿、失败详情与作业载荷。私有工作台和 MCP 要求有效凭据。命令行 `proofmesh live --db PATH --json` 使用相同的聚合逻辑，离线查询的 uptime 为零。
+`--public-dashboard`（或 `PROOFMESH_PUBLIC_DASHBOARD=1`）仅开放匿名观测快照。投影包括成员和 Worker 标识、模型、任务元数据、统计及 `recent_activity.recent_notes`（全站最近 20 条，最新在前，包含正文）。快照会遮蔽凭据，并排除命题、源码、草稿、失败详情与作业载荷。私有工作台和 MCP 要求有效凭据。命令行 `proofmesh live --db PATH --json` 使用相同的聚合逻辑，离线查询的 uptime 为零。
 
 
 ### 自助邀请与动态身份

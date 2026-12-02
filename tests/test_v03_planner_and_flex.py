@@ -20,7 +20,7 @@ from test_v02_ops import children, team_server
 
 
 PROVER = {"claim_next_node", "list_open_nodes", "claim_node", "verify_draft", "submit_proof", "submit_refinement",
-          "save_checkpoint", "report_failure", "renew_lease"}
+          "save_checkpoint", "report_failure", "renew_lease", "post_note", "list_notes"}
 PLANNER = {"get_cluster_verifiers", "get_dispatch_queue", "update_task_policy", "create_task", "replan_node", "set_node_guidance", "force_release_node",
            "get_task_overview", "get_merged_proof", "get_task_credits", "get_leaderboard"}
 TASK = dict(task_id="toy", root_node_id="root", module_name=MODULE, frozen_statement="True")

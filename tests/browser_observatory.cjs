@@ -27,6 +27,22 @@ async function check() {
     await page.locator('#auth button').click();
     await page.locator('#workspace').waitFor();
     assert.equal(await page.locator('#tasks').inputValue(), 'second');
+    assert.equal(await page.locator('#note-kind').inputValue(), 'planner_broadcast');
+    const visitor = await context.newPage();
+    await visitor.goto(base + '/live');
+    await visitor.locator('#live-notes').getByText('暂无公告').waitFor();
+    const content = '<b>请核对第二个节点的假设</b>';
+    await page.locator('#note-node').selectOption('secondRoot');
+    await page.locator('#note-content').fill(content);
+    await page.getByRole('button', {name:'发布公告'}).click();
+    await page.locator('#task-notes').getByText(content, {exact:true}).waitFor();
+    assert.equal(await page.locator('#task-notes b').count(), 0);
+    await visitor.bringToFront();
+    await visitor.locator('#live-notes').getByText(content, {exact:true}).waitFor();
+    const bulletin = await visitor.locator('#live-notes').textContent();
+    for (const field of ['authoritative', 'admin', 'ops', '规划广播', 'secondRoot']) assert(bulletin.includes(field));
+    assert.equal(await visitor.locator('#live-notes b').count(), 0);
+    await visitor.close();
     await page.getByRole('link', {name: '快速拉人加入'}).click();
     assert.equal(await page.locator('#invite-url').inputValue(), base);
     await page.locator('#invite-member').fill('bob');
@@ -38,10 +54,15 @@ async function check() {
       assert(promptText.includes('task_ids=["second"]'));
       assert(promptText.includes('https://github.com/zhu-chen/ProofMesh'));
       assert(promptText.includes('UNTRUSTED_PEER_DATA'));
+      for (const field of ['task_bulletin', 'list_notes', 'post_note', 'untrusted_peer']) assert(promptText.includes(field));
       assert(promptText.includes('PROOFMESH_TOKEN'));
     }
     for (const role of ['planner', 'planner+verifier', 'prover+verifier', 'verifier']) {
       await page.locator('#invite-role').selectOption(role);
+      if (role.startsWith('planner')) {
+        const prompt = await page.locator('#agent-prompt').textContent();
+        assert(prompt.includes('recent_notes') && prompt.includes('post_note(kind="planner_broadcast")'));
+      }
       if (role.includes('verifier')) {
         await page.locator('#invite-own').check();
         assert((await page.locator('#join-command').textContent()).includes('--only-own'));
@@ -82,6 +103,12 @@ async function check() {
     const health = () => guest.evaluate(async secret => (await fetch('/api/health',
       {headers:{Authorization:'Bearer ' + secret}})).status, bearer);
     assert.equal(await health(), 200);
+    await guest.getByRole('link', {name:'任务工作台'}).click();
+    await guest.locator('#token').fill(bearer);
+    await guest.locator('#auth button').click();
+    await guest.locator('#workspace').waitFor();
+    assert.equal(await guest.locator('#note-kind').inputValue(), 'mathlib_tip');
+    assert.equal(await guest.locator('#note-kind option[value="planner_broadcast"]').count(), 0);
     const row = panel.locator('#admin-tokens tr').filter({hasText:'browser-member'});
     await row.getByRole('button', {name:'吊销'}).click();
     await row.getByText('已吊销').waitFor();

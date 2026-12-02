@@ -18,6 +18,8 @@ FAILURE_CLASSES = (
     "TACTIC_TIMEOUT", "OOM_BLOWUP", "LOCAL_STUCK",
 )
 
+NOTE_KINDS = ("mathlib_tip", "proof_idea", "blocker", "question", "planner_broadcast")
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS invite_codes (
     invite_id TEXT PRIMARY KEY, code_hash TEXT NOT NULL UNIQUE, code_hint TEXT NOT NULL,
@@ -40,6 +42,18 @@ CREATE TABLE IF NOT EXISTS tasks (
     priority INTEGER NOT NULL DEFAULT 10 CHECK(priority BETWEEN 1 AND 100), tags TEXT NOT NULL DEFAULT '[]',
     dispatch_enabled INTEGER NOT NULL DEFAULT 1 CHECK(dispatch_enabled IN (0,1))
 );
+CREATE TABLE IF NOT EXISTS task_notes (
+    note_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    node_id TEXT,
+    author_member TEXT NOT NULL,
+    author_role TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    authority TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS task_notes_task ON task_notes(task_id, note_id DESC);
 CREATE TABLE IF NOT EXISTS nodes (
     node_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks, parent_node_id TEXT REFERENCES nodes,
     statement TEXT NOT NULL, imports TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,

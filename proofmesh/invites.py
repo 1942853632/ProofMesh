@@ -3,10 +3,12 @@
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import time
 import unicodedata
+from pathlib import Path
 
 
 def clean_peer_text(value):
@@ -43,6 +45,23 @@ def member_roles(identity):
 
 # Public snapshots can contain user-supplied labels. Both formats have fixed lengths.
 SECRET_PATTERN = re.compile(r"pmi_[A-Za-z0-9_-]{24}|pm_[A-Za-z0-9_-]{43}")
+
+
+def static_token_map(path):
+    raw = Path(path).read_text(encoding="utf-8") if path else os.getenv("PROOFMESH_TOKENS")
+    if raw is None:
+        return None
+    tokens = json.loads(raw)
+    if not isinstance(tokens, dict):
+        raise ValueError("expected token map")
+    return tokens
+
+
+def credential_pattern(static_keys):
+    literals = [re.escape(key) for key in sorted(filter(None, static_keys), key=len, reverse=True)]
+    return re.compile("|".join([*literals, SECRET_PATTERN.pattern]))
+
+
 INVITE_FIELDS = ("invite_id, code_hint, role, roles, max_uses, uses_count, expires_at, "
                  "created_by, created_at, revoked_at, note")
 TOKEN_FIELDS = ("token_id, token_hint, member_id, role, roles, invite_id, "
