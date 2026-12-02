@@ -148,7 +148,7 @@ def check_scoped_fragment(code: str, *, allow_global_open: bool = False) -> list
             depth -= 1
             if depth < 0:
                 return ["unbalanced 'end' escapes enclosing scope"]
-        elif not depth and not allow_global_open and (word == "export" or (word == "instance" and previous != "local")):
+        elif not allow_global_open and (word == "export" or (word == "instance" and previous != "local")):
             return ["global instance or export in fragment"]
         previous = word
         previous_end = token.end()

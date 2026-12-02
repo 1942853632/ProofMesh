@@ -436,7 +436,10 @@ def export_merged(args):
     if not source:
         raise ValueError(merged["merge_error"] or f"{args.task_id} has no merged proof ({merged['status']})")
     if args.check_axioms:
-        verifier = Verifier("lean", project_dir=args.lean_project)
+        verifier = Verifier("lean", project_dir=args.lean_project, l1_sandbox=args.l1_sandbox,
+                            l1_image=args.l1_image, unsafe_host_l1=args.unsafe_host_l1,
+                            require_l1_sandbox=not args.unsafe_host_l1, allow_unsafe_host_env=False)
+        print(f"L1 sandbox: {verifier.active_sandbox}", file=sys.stderr)
         result = verifier.check_axioms(source, merged["module_name"], allowed_imports=merged["allowed_imports"])
         if not result.ok:
             raise ValueError("axiom check failed: " + result.lean_error_digest)
@@ -651,6 +654,9 @@ def main(argv=None):
         if command == "export-merged":
             p.add_argument("--out", type=Path)
             p.add_argument("--check-axioms", action="store_true")
+            p.add_argument("--l1-sandbox", choices=("auto", "docker", "bwrap", "none"))
+            p.add_argument("--l1-image")
+            p.add_argument("--unsafe-host-l1", action="store_true")
             p.add_argument("--lean-project", type=Path)
         else:
             p.add_argument("--json", action="store_true")

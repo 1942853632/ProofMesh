@@ -63,7 +63,7 @@ def test_sandbox_commands_and_gate(tmp_path, monkeypatch):
     if sys.platform.startswith("linux"):
         cmd = build_l1_bwrap_command(source, lean_bin=None, project_dir=None, memory="6g", pids_limit=32,
                                      use_systemd_scope=False)
-        assert cmd[:7] == ["bwrap", "--unshare-all", "--clearenv", "--ro-bind", "/", "/", "--dev"]
+        assert cmd[:7] == ["bwrap", "--unshare-all", "--clearenv", "--tmpfs", "/", "--dev", "/dev"]
         assert cmd[cmd.index(str(source)) + 1] == "/tmp/proof.lean"
     monkeypatch.delenv("PROOFMESH_UNSAFE_HOST_L1", raising=False)
     monkeypatch.setattr(shutil, "which", lambda *args, **kw: None)
