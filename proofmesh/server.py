@@ -171,7 +171,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, service.list_member_tokens(static_identities=self.server.credentials.values()))
         if path == "/api/cluster/live":
             public = self.public_view or self.roles <= VERIFIER_ROLES
-            if public and self.server.public_live_cache_seconds:
+            # Only anonymous snapshots are cached; every authenticated reader gets current state.
+            if self.public_view and self.server.public_live_cache_seconds:
                 return self.reply(200, self.server.cached_public_live())
             snapshot = service.get_cluster_live(host_started_at=self.server.started_at, public=public)
             # Previously stored display names, tags or notes may contain a current credential.
@@ -403,7 +404,7 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.client_connections = threading.BoundedSemaphore(max_connections)
         self.allow_agent_approve_replan = allow_agent_approve_replan
         if public_live_cache_seconds is None:
-            public_live_cache_seconds = os.getenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", "0")
+            public_live_cache_seconds = os.getenv("PROOFMESH_PUBLIC_LIVE_CACHE_SECONDS", "2")
         self.public_live_cache_seconds = float(public_live_cache_seconds)
         if not math.isfinite(self.public_live_cache_seconds) or self.public_live_cache_seconds < 0:
             raise ValueError("public live cache TTL must be finite and nonnegative")
@@ -529,7 +530,8 @@ def main(argv=None):
     parser.add_argument("--token", default=os.environ.get("PROOFMESH_TOKEN"))
     parser.add_argument("--tokens-file", default=os.getenv("PROOFMESH_TOKENS_FILE"))
     parser.add_argument("--model-tiers-file", default=os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
-    parser.add_argument("--public-live-cache-seconds", type=float, help="TTL for serialized anonymous snapshots")
+    parser.add_argument("--public-live-cache-seconds", type=float,
+                        help="TTL for serialized anonymous snapshots (default 2, 0 disables caching)")
     parser.add_argument("--public-dashboard", action="store_true", default=os.getenv("PROOFMESH_PUBLIC_DASHBOARD") == "1",
                         help="allow anonymous access to the sanitized live snapshot")
     parser.add_argument("--metacognition", action="store_true",
