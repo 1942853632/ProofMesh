@@ -1451,6 +1451,9 @@ const VERIFICATION_JOB_PRIVATE_DENIAL: &str = "verification job belongs to anoth
     quoted in a shared record is not necessarily readable: rely on the record's \\
     own summary, or ask its author to re-verify or export reusable checkpoint code";
 
+const EMPTY_CHECKPOINT_NOTE: &str = "no reusable checkpoint code saved for this node; \
+    re-derive from statement/guidance or request an export from the previous prover";
+
 const EMPTY_CHECKPOINT_WARNING: &str =
     "No new checkpoint code was supplied. Any existing code is retained.";
 
@@ -1614,7 +1617,7 @@ fn project_job_refs(
     (refs, truncated)
 }
 
-fn annotate_checkpoint_status(payload: &mut Value) {
+fn annotate_empty_checkpoint(payload: &mut Value) {
     // The compatibility Host stores note/partial_code/helpers as JSON.
     // A nonempty serialized note is not a reusable proof prefix.
     let raw = payload
@@ -1627,14 +1630,8 @@ fn annotate_checkpoint_status(payload: &mut Value) {
         .and_then(|v| v.get("partial_code"))
         .and_then(Value::as_str)
         .unwrap_or(raw);
-    let empty = code.trim().is_empty();
-    if empty {
-        payload["checkpoint_status"] = json!("empty");
-        payload["checkpoint_warning"] = json!(
-            "No reusable Lean code was saved in the checkpoint; do not assume a prior prefix can be recovered."
-        );
-    } else {
-        payload["checkpoint_status"] = json!("saved");
+    if code.trim().is_empty() {
+        payload["checkpoint_note"] = json!(EMPTY_CHECKPOINT_NOTE);
     }
 }
 
@@ -2218,7 +2215,7 @@ impl<R: NodeWriteRepository> McpService<R> {
                     .await
                     .map_err(DataError::into_domain)?;
                 let mut payload = json!(lease);
-                annotate_checkpoint_status(&mut payload);
+                annotate_empty_checkpoint(&mut payload);
                 self.annotate_handoffs(session, std::slice::from_mut(&mut payload))
                     .await;
                 Ok(payload)
@@ -2265,7 +2262,7 @@ impl<R: NodeWriteRepository> McpService<R> {
                 Ok(match lease {
                     Some(lease) => {
                         let mut reply = json!(lease);
-                        annotate_checkpoint_status(&mut reply);
+                        annotate_empty_checkpoint(&mut reply);
                         self.annotate_handoffs(session, std::slice::from_mut(&mut reply))
                             .await;
                         reply["dispatched"] = json!(true);
@@ -3032,7 +3029,8 @@ mod handoff_tests {
     fn structured_note_does_not_count_as_proof_code() {
         let mut lease =
             json!({"draft_checkpoint":json!({"partial_code":" ","note":"next"}).to_string()});
-        annotate_checkpoint_status(&mut lease);
-        assert_eq!(lease["checkpoint_status"], "empty");
+        annotate_empty_checkpoint(&mut lease);
+        assert!(lease["checkpoint_note"].as_str().is_some());
+        assert!(lease.get("checkpoint_status").is_none());
     }
 }

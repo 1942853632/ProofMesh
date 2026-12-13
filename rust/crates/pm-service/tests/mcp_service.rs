@@ -468,7 +468,7 @@ async fn native_mcp_proof_lifecycle_and_disconnect_replay() {
     ));
     assert_eq!(reclaimed["lease_epoch"], 2);
     assert_eq!(reclaimed["draft_checkpoint"], "by trivial");
-    assert_eq!(reclaimed["checkpoint_status"], "saved");
+    assert!(reclaimed.get("checkpoint_note").is_none());
     assert!(reclaimed.get("checkpoint_warning").is_none());
 
     let fail_out = tool_json(&unwrap_reply(
@@ -762,11 +762,12 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
         .await,
     ));
     let epoch = claimed["lease_epoch"].as_i64().unwrap();
-    assert_eq!(claimed["checkpoint_status"], "empty");
-    assert!(claimed["checkpoint_warning"]
+    assert!(claimed["checkpoint_note"]
         .as_str()
         .unwrap()
-        .contains("No reusable Lean code"));
+        .contains("no reusable checkpoint code"));
+    assert!(claimed.get("checkpoint_status").is_none());
+    assert!(claimed.get("checkpoint_warning").is_none());
 
     let draft_job = tool_json(&unwrap_reply(
         svc.dispatch(
@@ -2656,7 +2657,8 @@ async fn claim_and_checkpoint_annotate_missing_reusable_code() {
         open["nodes"][0]["verification_job_refs"]
     );
     assert_eq!(leased["lease_epoch"], 1);
-    assert!(leased["checkpoint_warning"].as_str().is_some());
+    assert!(leased["checkpoint_note"].as_str().is_some());
+    assert!(leased.get("checkpoint_warning").is_none());
 
     // claim_node on a node WITH code: no annotation, code untouched.
     let clean = call("claim_node", json!({"node_id": "n2"})).await;
@@ -2664,6 +2666,7 @@ async fn claim_and_checkpoint_annotate_missing_reusable_code() {
         clean["draft_checkpoint"],
         "theorem goal2 := by exact trivial"
     );
+    assert!(clean.get("checkpoint_note").is_none());
     assert!(clean.get("checkpoint_warning").is_none());
     let blank = call(
         "save_checkpoint",
@@ -2676,7 +2679,7 @@ async fn claim_and_checkpoint_annotate_missing_reusable_code() {
         .contains("retained"));
     let resumed = call("claim_node", json!({"node_id":"n2"})).await;
     assert_eq!(resumed["draft_checkpoint"], clean["draft_checkpoint"]);
-    assert_eq!(resumed["checkpoint_status"], "saved");
+    assert!(resumed.get("checkpoint_note").is_none());
 
     // save_checkpoint without code warns the saver. (lease_epoch pairs with
     // submission_id on this tool; omit both here.)
@@ -2698,7 +2701,8 @@ async fn claim_and_checkpoint_annotate_missing_reusable_code() {
     let next = call("claim_next_node", json!({})).await;
     assert_eq!(next["dispatched"], true);
     assert_eq!(next["node_id"], "n3");
-    assert!(next["checkpoint_warning"].as_str().is_some());
+    assert!(next["checkpoint_note"].as_str().is_some());
+    assert!(next.get("checkpoint_warning").is_none());
 }
 
 #[tokio::test]

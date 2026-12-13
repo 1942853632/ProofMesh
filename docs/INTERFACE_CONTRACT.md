@@ -137,9 +137,9 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
 - `submission_id`：显式提交标识；仅显式提交（explicit_submission）时返回，否则从响应中省略。
 - `job_id`：`public_verification_jobs` 的异步验证作业标识；作业持有判定用
   job_id＋runner＋`runner_expires_at > now`；`wait_seconds=0` 时入队即返 job。
-- `claim_node` / `claim_next_node` 的 `checkpoint_status` 为 `saved` 或 `empty`；空 checkpoint 附
-  `checkpoint_warning`，表示没有可复用的 Lean 前缀，调用方不应假定能恢复此前证明。
-- 原生 `save_checkpoint` 的空白输入会保留已有代码。兼容服务收到仅含备注的结构化保存时，提示新检查点没有可复用的代码。
+- `claim_node` / `claim_next_node` 在空 checkpoint 时附 `checkpoint_note`，表示没有可复用的 Lean 前缀；
+  调用方应从命题/指引重推或向前任 Prover 索要导出。该字段与 `save_checkpoint` 的 `checkpoint_warning` 对齐。
+- 原生 `save_checkpoint` 的空白输入会保留已有代码，并返回 `checkpoint_warning`；兼容服务收到仅含备注的结构化保存时，同样提示新检查点没有可复用的代码。
 - `list_open_nodes`、`claim_node`、`claim_next_node` 与兼容服务 `list_failure_history` 的交接记录，
   以及 `get_task_overview` 的 `failure_history` 与节点 `negative_cache`，在文本引用 `vj_*` 作业时返回
   `verification_job_refs`；其中 `caller_readable` 表示当前会话调用 `get_verification_job` 是否能通过
