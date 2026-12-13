@@ -132,7 +132,8 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
 }
 
 /// Read-only repository boundary for Phase 4 MCP read tools (`get_task_overview`,
-/// `get_allowed_import_signatures`, `search_task_imports`, `search_toolkit_catalog`).
+/// `get_allowed_import_signatures`, `search_task_imports`, `search_toolkit_catalog`,
+/// `search_verified_lemmas`).
 #[async_trait]
 pub trait McpReadRepository: Send + Sync {
     /// Fetch frozen import scope for a single task (read-only).
@@ -144,6 +145,13 @@ pub trait McpReadRepository: Send + Sync {
         task_id: &str,
         now: f64,
     ) -> Result<Option<TaskOverviewBundle>, DataError>;
+
+    /// Search Lean-verified nodes across non-archived tasks so Provers and Planners
+    /// can discover and reuse cluster-verified lemmas and `tool-kit` artifacts.
+    async fn search_verified_lemmas(
+        &self,
+        query: &SearchVerifiedLemmasQuery,
+    ) -> Result<Vec<VerifiedLemmaRecord>, DataError>;
 }
 
 #[async_trait]
@@ -299,6 +307,13 @@ impl McpReadRepository for PgRepositories {
         now: f64,
     ) -> Result<Option<TaskOverviewBundle>, DataError> {
         overview::get_task_overview_bundle(self, task_id, now).await
+    }
+
+    async fn search_verified_lemmas(
+        &self,
+        query: &SearchVerifiedLemmasQuery,
+    ) -> Result<Vec<VerifiedLemmaRecord>, DataError> {
+        overview::search_verified_lemmas(self, query).await
     }
 }
 

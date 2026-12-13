@@ -87,6 +87,8 @@ pub struct MockProofNode {
     pub hypothesis_changes: Option<String>,
     pub has_assembly_body: Option<bool>,
     pub has_glue: Option<bool>,
+    pub contributor: Option<String>,
+    pub verified_body: Option<String>,
 }
 
 impl Default for MockProofNode {
@@ -117,6 +119,8 @@ impl Default for MockProofNode {
             hypothesis_changes: None,
             has_assembly_body: None,
             has_glue: None,
+            contributor: None,
+            verified_body: None,
         }
     }
 }
@@ -1586,7 +1590,7 @@ impl McpReadRepository for MockNodeWriteRepo {
                         preferred_tier: n.preferred_tier.clone(),
                         claimed_by: n.claimed_by.clone(),
                         lease_expires_at: n.lease_expires_at,
-                        contributor: None,
+                        contributor: n.contributor.clone(),
                         model_id: "unknown".into(),
                         model_family: None,
                         harness: None,
@@ -1693,6 +1697,53 @@ impl McpReadRepository for MockNodeWriteRepo {
                 focus_paused,
                 exploration: state.exploration_settings.get(task_id).cloned(),
             }))
+        })
+    }
+
+    async fn search_verified_lemmas(
+        &self,
+        query: &SearchVerifiedLemmasQuery,
+    ) -> Result<Vec<VerifiedLemmaRecord>, DataError> {
+        self.with_state(|state| {
+            let mut items = Vec::new();
+            for node in state.nodes.values() {
+                if node.status != "VERIFIED" {
+                    continue;
+                }
+                if let Some(ref tid) = query.task_id {
+                    if node.task_id != *tid {
+                        continue;
+                    }
+                }
+                let Some(task) = state.tasks.get(&node.task_id) else {
+                    continue;
+                };
+                if task.status == "ARCHIVED" {
+                    continue;
+                }
+                if query.only_merged && task.status != "MERGED" {
+                    continue;
+                }
+                let module_name = if task.module_name.is_empty() {
+                    format!("Task_{}", task.task_id)
+                } else {
+                    task.module_name.clone()
+                };
+                items.push(VerifiedLemmaRecord {
+                    task_id: task.task_id.clone(),
+                    module_name,
+                    task_status: task.status.clone(),
+                    tags: task.tags.clone(),
+                    node_id: node.node_id.clone(),
+                    is_root: node.parent_node_id.is_none(),
+                    statement: node.statement.clone(),
+                    imports: node.imports.clone(),
+                    contributor: node.contributor.clone(),
+                    verified_body: node.verified_body.clone().unwrap_or_default(),
+                });
+            }
+            items.sort_by(|a, b| (&a.task_id, &a.node_id).cmp(&(&b.task_id, &b.node_id)));
+            Ok(items)
         })
     }
 }

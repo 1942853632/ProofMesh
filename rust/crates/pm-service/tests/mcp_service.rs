@@ -41,7 +41,7 @@ fn tool_json(reply: &Value) -> Value {
 
 #[test]
 fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
-    assert_eq!(PROVER_TOOLS.len(), 26);
+    assert_eq!(PROVER_TOOLS.len(), 27);
     assert_eq!(PLANNER_TOOLS.len(), 21);
     assert_eq!(RESEARCH_TOOLS.len(), 10);
     assert_eq!(RESEARCH_PLANNER_TOOLS.len(), 5);
@@ -49,13 +49,14 @@ fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
     assert_eq!(ADMIN_TOOLS.len(), 2);
 
     let prover = tools_for_role("prover", false, ExplorationDiscovery::Disabled, true);
-    assert_eq!(prover.len(), 26);
+    assert_eq!(prover.len(), 27);
+    assert!(prover.contains(&"search_verified_lemmas"));
     assert!(!prover.contains(&"create_task"));
     assert!(!prover.contains(&"publish_global_notice"));
 
     // Planner without allow_agent_approve_replan hides review_replan_proposal.
     let planner = tools_for_role("planner", false, ExplorationDiscovery::Disabled, true);
-    assert_eq!(planner.len(), 26 + 21 - 1);
+    assert_eq!(planner.len(), 27 + 21 - 1);
     assert!(!planner.contains(&"review_replan_proposal"));
     assert!(planner.contains(&"create_task"));
 
@@ -67,7 +68,7 @@ fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
 
     // Admin sees prover + planner + admin tools.
     let admin = tools_for_role("admin", true, ExplorationDiscovery::Disabled, true);
-    assert_eq!(admin.len(), 26 + 21 + 2);
+    assert_eq!(admin.len(), 27 + 21 + 2);
     assert!(admin.contains(&"publish_global_notice"));
 
     // Research session sees SCOPED_TOOLS (8) + get_decomposition_guide = 9.
@@ -124,7 +125,7 @@ fn cold_domains_always_route_to_python_fallback() {
         default_policy.route("submit_refinement"),
         McpToolRoute::FallbackPython
     );
-    assert_eq!(DEFAULT_NATIVE_RUST_TOOLS.len(), 18);
+    assert_eq!(DEFAULT_NATIVE_RUST_TOOLS.len(), 19);
 }
 
 #[tokio::test]
@@ -2724,4 +2725,172 @@ async fn prover_handoff_uses_one_bounded_owner_query_and_preserves_unavailable_r
     svc.annotate_handoffs(&prover, &mut rows[..1]).await;
     assert_eq!(rows[0]["verification_job_refs_truncated"], true);
     assert_eq!(rows[0]["verification_job_refs"], json!([]));
+}
+
+#[tokio::test]
+async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "L-tool-kloosterman".into(),
+            MockProofTask {
+                task_id: "L-tool-kloosterman".into(),
+                module_name: "Conjectures.Tools.KloostermanWeil".into(),
+                status: "MERGED".into(),
+                tags: vec!["tool-kit".into(), "sieve-parity".into()],
+                ..Default::default()
+            },
+        );
+        s.tasks.insert(
+            "L-active-dispersion".into(),
+            MockProofTask {
+                task_id: "L-active-dispersion".into(),
+                module_name: "Conjectures.Goldbach.Dispersion".into(),
+                status: "ACTIVE".into(),
+                tags: vec!["sieve-parity".into()],
+                ..Default::default()
+            },
+        );
+        s.tasks.insert(
+            "L-archived-old".into(),
+            MockProofTask {
+                task_id: "L-archived-old".into(),
+                module_name: "Conjectures.Old.Archived".into(),
+                status: "ARCHIVED".into(),
+                tags: vec!["tool-kit".into()],
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "tool_weil_root".into(),
+            MockProofNode {
+                node_id: "tool_weil_root".into(),
+                task_id: "L-tool-kloosterman".into(),
+                parent_node_id: None,
+                statement: "∀ p : ℕ, p.Prime → kloostermanBound p ≤ 2 * Real.sqrt p".into(),
+                imports: vec!["Mathlib".into()],
+                status: "VERIFIED".into(),
+                contributor: Some("alice".into()),
+                verified_body: Some("by exact stepanov_bombieri_bound".into()),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "disp_leaf_verified".into(),
+            MockProofNode {
+                node_id: "disp_leaf_verified".into(),
+                task_id: "L-active-dispersion".into(),
+                parent_node_id: Some("disp_root".into()),
+                statement: "∀ p : ℕ, kloostermanBound p ≤ p".into(),
+                imports: vec!["Mathlib".into()],
+                status: "VERIFIED".into(),
+                contributor: Some("bob".into()),
+                verified_body: Some("by simp".into()),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "disp_leaf_open".into(),
+            MockProofNode {
+                node_id: "disp_leaf_open".into(),
+                task_id: "L-active-dispersion".into(),
+                parent_node_id: Some("disp_root".into()),
+                statement: "∀ p : ℕ, kloostermanBound p ≤ 1".into(),
+                imports: vec!["Mathlib".into()],
+                status: "OPEN".into(),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "archived_verified".into(),
+            MockProofNode {
+                node_id: "archived_verified".into(),
+                task_id: "L-archived-old".into(),
+                parent_node_id: None,
+                statement: "∀ p : ℕ, kloostermanBound p ≤ 2".into(),
+                imports: vec!["Mathlib".into()],
+                status: "VERIFIED".into(),
+                ..Default::default()
+            },
+        );
+    });
+
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 1_000.0;
+
+    // Cross-task search ranks tool-kit + MERGED root first, ignores OPEN & ARCHIVED nodes.
+    let res = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": {
+                        "query": "kloostermanBound",
+                        "include_proof": true
+                    }
+                }
+            }),
+            now,
+        )
+        .await,
+    ));
+    assert_eq!(res["total_matches"], 2);
+    assert_eq!(res["returned"], 2);
+    assert_eq!(res["results"][0]["node_id"], "tool_weil_root");
+    assert_eq!(res["results"][0]["task_status"], "MERGED");
+    assert_eq!(res["results"][0]["contributor"], "alice");
+    assert_eq!(
+        res["results"][0]["proof_snippet"],
+        "by exact stepanov_bombieri_bound"
+    );
+    assert_eq!(res["results"][1]["node_id"], "disp_leaf_verified");
+
+    // Tag & only_merged filters narrow down to reusable merged tool-kit lemmas.
+    let filtered = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": {
+                        "query": "kloostermanBound sqrt",
+                        "tag": "tool-kit",
+                        "only_merged": true
+                    }
+                }
+            }),
+            now,
+        )
+        .await,
+    ));
+    assert_eq!(filtered["total_matches"], 1);
+    assert_eq!(filtered["results"][0]["task_id"], "L-tool-kloosterman");
+    assert!(filtered["results"][0].get("proof_snippet").is_none());
+
+    // Credential token in query is rejected.
+    let cred = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": { "query": "pmi_aaaaaaaaaaaaaaaaaaaaaaaa" }
+                }
+            }),
+            now,
+        )
+        .await,
+    );
+    assert_eq!(cred["result"]["isError"], true);
 }

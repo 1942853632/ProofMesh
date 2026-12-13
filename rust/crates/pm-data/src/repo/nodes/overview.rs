@@ -38,6 +38,65 @@ pub(super) async fn get_task_scope(
     }))
 }
 
+pub(super) async fn search_verified_lemmas(
+    repo: &PgRepositories,
+    query: &SearchVerifiedLemmasQuery,
+) -> Result<Vec<VerifiedLemmaRecord>, DataError> {
+    let mut tx = repo.pool.begin_read_only().await?;
+    let primary_like = query.tokens.first().map(|tok| {
+        let escaped = tok
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        format!("%{escaped}%")
+    });
+    let rows = sqlx::query(
+        "SELECT n.task_id, t.module_name, t.status AS task_status, t.tags,
+                n.node_id, (n.parent_node_id IS NULL) AS is_root,
+                n.statement, n.imports, n.contributor,
+                COALESCE(n.verified_body, '') AS verified_body
+         FROM nodes n
+         JOIN tasks t ON t.task_id = n.task_id
+         WHERE n.status = 'VERIFIED'
+           AND t.status <> 'ARCHIVED'
+           AND ($1::text IS NULL OR n.task_id = $1)
+           AND ($2::boolean = FALSE OR t.status = 'MERGED')
+           AND ($3::text IS NULL
+                OR n.statement ILIKE $3 ESCAPE '\\'
+                OR n.node_id ILIKE $3 ESCAPE '\\'
+                OR n.task_id ILIKE $3 ESCAPE '\\'
+                OR t.module_name ILIKE $3 ESCAPE '\\'
+                OR t.tags ILIKE $3 ESCAPE '\\')
+         ORDER BY n.task_id ASC, n.seq ASC
+         LIMIT 500",
+    )
+    .bind(query.task_id.as_deref())
+    .bind(query.only_merged)
+    .bind(primary_like.as_deref())
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let tags_raw: String = row.try_get("tags")?;
+        let imports_raw: String = row.try_get("imports")?;
+        items.push(VerifiedLemmaRecord {
+            task_id: row.try_get("task_id")?,
+            module_name: row.try_get("module_name")?,
+            task_status: row.try_get("task_status")?,
+            tags: decode_json_vec(&tags_raw)?,
+            node_id: row.try_get("node_id")?,
+            is_root: row.try_get("is_root")?,
+            statement: row.try_get("statement")?,
+            imports: decode_json_vec(&imports_raw)?,
+            contributor: row.try_get("contributor")?,
+            verified_body: row.try_get("verified_body")?,
+        });
+    }
+    Ok(items)
+}
+
 pub(super) async fn get_task_overview_bundle(
     repo: &PgRepositories,
     task_id: &str,
