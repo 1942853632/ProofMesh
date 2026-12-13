@@ -103,6 +103,7 @@ def preflight(path):
             ["pg_dump", "-Fc", database], stdout=subprocess.PIPE
         ) as dump:
             try:
+                os.fchmod(output.fileno(), 0o600)
                 while chunk := dump.stdout.read(4 * 1024**2):
                     require_space(backups, len(chunk))
                     output.write(chunk)
@@ -111,6 +112,8 @@ def preflight(path):
                 raise
             if dump.wait():
                 raise subprocess.CalledProcessError(dump.returncode, dump.args)
+            output.flush()
+            os.fsync(output.fileno())
         subprocess.run(["pg_restore", "--list", pending], stdout=subprocess.DEVNULL, check=True)
         require_space(backups)
         pending.rename(snapshot)

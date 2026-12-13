@@ -133,7 +133,7 @@ def test_low_space_blocks_archive_before_reading(monkeypatch, tmp_path):
 
 
 @linux
-@pytest.mark.parametrize("failure", ["space", "dump", "catalog", None])
+@pytest.mark.parametrize("failure", ["space", "dump", "sync", "catalog", None])
 def test_only_complete_backups_are_published(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
 
@@ -161,15 +161,21 @@ def test_only_complete_backups_are_published(tmp_path, monkeypatch, failure):
         if failure == "catalog":
             raise subprocess.CalledProcessError(1, args)
 
+    if failure == "sync":
+        def fail_sync(fd):
+            raise OSError("backup sync failed")
+        monkeypatch.setattr(os, "fsync", fail_sync)
+
     monkeypatch.setattr(subprocess, "Popen", dump)
     monkeypatch.setattr(subprocess, "run", catalog)
     if failure:
-        with pytest.raises((RuntimeError, subprocess.CalledProcessError)):
+        with pytest.raises((RuntimeError, subprocess.CalledProcessError, OSError)):
             receive.preflight(stage)
         assert not list((tmp_path / "backups").iterdir())
     else:
         receive.preflight(stage)
         snapshot, = (tmp_path / "backups").glob("*.dump")
+        assert snapshot.stat().st_mode & 0o777 == 0o600
         assert snapshot.read_text() == "fixture\n"
 
 
