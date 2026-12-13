@@ -1,19 +1,5 @@
 name: ProofMesh Rust CI
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'rust/**'
-      - 'docs/499-baseline.tsv'
-      - 'docs/505-python-residual.tsv'
-      - '**/*.py'
-      - 'deploy/pm-host*'
-      - '**/Dockerfile*'
-      - 'scripts/run_native_pg_tests.sh'
-      - '.github/workflows/ci-rust.yml'
-      - 'proofmesh/schema/**'
-      - 'pyproject.toml'
-      - '.gitattributes'
   pull_request:
     paths:
       - 'rust/**'

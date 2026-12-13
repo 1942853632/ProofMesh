@@ -9,6 +9,7 @@ on:
   pull_request:
     paths:
       - 'deploy/verifier/**'
+      - 'deploy/production/release.json'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
       - 'rust/tools/pm-tools/src/bin/build-worker.rs'
@@ -17,9 +18,10 @@ on:
       - 'proofmesh/**/*.py'
       - 'rust/crates/pm-service/src/verifier/**'
   push:
-    branches: [dev, main]
+    branches: [dev]
     paths:
       - 'deploy/verifier/**'
+      - 'deploy/production/release.json'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
       - 'rust/tools/pm-tools/src/bin/build-worker.rs'
@@ -50,12 +52,15 @@ jobs:
           ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
           path: fallback
           persist-credentials: false
+      - id: client
+        run: |
+          sha=$(jq -er '.client | select(test("^[0-9a-f]{40}$"))' deploy/production/release.json)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
         with:
           repository: ProofMesh-org/proofmesh-client
-          # Test the Client PR before either main release. See docs/IMAGE_RELEASE.md.
-          ref: c0ba8773acba7e5eab4d4118bfca996b9e15af7f
+          ref: ${{ steps.client.outputs.sha }}
           path: client
           persist-credentials: false
       - uses: actions/setup-python@v5
