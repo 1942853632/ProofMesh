@@ -154,6 +154,7 @@ def test_diagnostic_path_redaction_preserves_lean_header():
     assert "<project>\\lakefile.lean:1:1: info" in redacted
     assert "Alice" not in redacted
     assert "tmpabcd" not in redacted
+    assert Verifier._redact_diagnostic_paths("/tmp/Proof.lean", (("/", "<root>"),)) == "/tmp/Proof.lean"
 
 
 def test_lean_verify_redacts_worker_paths_from_all_public_fields(tmp_path, monkeypatch):

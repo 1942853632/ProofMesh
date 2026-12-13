@@ -1517,6 +1517,8 @@ class Verifier(VerificationChecks):
             reverse=True,
         ):
             raw = str(item[0])
+            if len(raw) < 4:
+                continue
             replacement = item[1]
             for variant in {raw, raw.replace("\\", "/"), raw.replace("/", "\\")}:
                 if variant:
