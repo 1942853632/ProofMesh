@@ -469,9 +469,15 @@ scope, `verifier_ready` reports current authoritative Worker/build coverage, and
 `signature_index_ready` uses the loaded signature catalogue. `reuse_mode` is
 `direct_import` only when the module is both allowed and verifier-ready;
 otherwise kits are `reference_or_request_import`. Barriers are always
-`barrier_warning`. `only_importable=true` filters to modules allowed by the task
+`barrier_warning`. Literature entries (`kind="literature"`, carrying audited
+classic/frontier method digests) are annotated as `literature_reference` or,
+when `unrefereed=true` / `audit_status="VERIFIED_WITH_CAVEATS"` /
+`provenance_tier="HIGH_RISK_PREPRINT_OR_AI"`, as `literature_caveated`, so
+agents can study frontier techniques without treating unverified preprints as
+Lean axioms. `only_importable=true` filters to modules allowed by the task
 when a task is supplied. If a large result entry is compacted to fit the page
-budget, its task-scope and verifier annotations and `reuse_mode` are preserved.
+budget, its task-scope, provenance, and verifier annotations and `reuse_mode`
+are preserved.
 The standalone Rust Host reads the frozen task scope from PostgreSQL. Without an authoritative
 coverage observer it returns `verifier_ready_observed=false`, `verifier_ready=false` and
 `reference_or_request_import` for kits. A task pin whose signature index is unavailable does
