@@ -1305,6 +1305,286 @@ mod tests {
         });
     }
 
+    /// #515 review: closed registration stays invite-only for first-time
+    /// members — the automatic low-tier grant never bypasses
+    /// PROOFMESH_OPEN_REGISTRATION=0.
+    #[tokio::test]
+    async fn closed_registration_first_join_without_invite_rejected() {
+        let repo = MockAccountRepo::new();
+        let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
+        let svc = InviteTokenService::new(repo.clone());
+        let bearer = github
+            .create_web_session(46, "closed-gh", 500.0)
+            .await
+            .unwrap();
+        let err = svc
+            .join_github(
+                &bearer,
+                GitHubJoinInput {
+                    member_id: "closed".into(),
+                    roles: vec!["prover".into()],
+                    code: String::new(),
+                },
+                false,
+                &[],
+                510.0,
+            )
+            .await
+            .err()
+            .expect("closed registration must reject an uninvited first-time join");
+        assert!(matches!(err, DomainError::Forbidden(_)));
+        repo.inspect(|s| {
+            assert!(!s.github_members.contains_key(&46));
+        });
+    }
+
+    /// #515 review: a removed member (roles stripped) stays rejected and is
+    /// never re-granted the default low-tier grants.
+    #[tokio::test]
+    async fn removed_member_join_is_rejected_and_never_regranted() {
+        let repo = MockAccountRepo::new();
+        let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
+        let svc = InviteTokenService::new(repo.clone());
+        let bearer = github
+            .create_web_session(47, "removed-gh", 500.0)
+            .await
+            .unwrap();
+        repo.seed(|s| {
+            s.github_members.insert(
+                47,
+                pm_domain::GitHubMemberRecord {
+                    github_id: 47,
+                    login: "removed-gh".into(),
+                    member_id: "removed".into(),
+                    roles: vec![],
+                    joined_at: 400.0,
+                    legacy_blocked: false,
+                },
+            );
+        });
+        let err = svc
+            .join_github(
+                &bearer,
+                GitHubJoinInput {
+                    member_id: "removed".into(),
+                    roles: vec!["prover".into()],
+                    code: String::new(),
+                },
+                true,
+                &[],
+                510.0,
+            )
+            .await
+            .err()
+            .expect("a removed member must stay rejected");
+        assert!(matches!(err, DomainError::Forbidden(_)));
+        repo.inspect(|s| {
+            assert_eq!(s.github_members[&47].roles, Vec::<String>::new());
+        });
+    }
+
+    /// #515 review: an admin-demoted member re-joining with the same low-tier
+    /// request keeps exactly that set and does not silently regain
+    /// draft_verifier.
+    #[tokio::test]
+    async fn demoted_member_does_not_regain_stripped_role() {
+        let repo = MockAccountRepo::new();
+        let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
+        let svc = InviteTokenService::new(repo.clone());
+        let bearer = github
+            .create_web_session(48, "demoted-gh", 500.0)
+            .await
+            .unwrap();
+        repo.seed(|s| {
+            s.github_members.insert(
+                48,
+                pm_domain::GitHubMemberRecord {
+                    github_id: 48,
+                    login: "demoted-gh".into(),
+                    member_id: "demoted".into(),
+                    roles: vec!["prover".into()],
+                    joined_at: 400.0,
+                    legacy_blocked: false,
+                },
+            );
+        });
+        let member = svc
+            .join_github(
+                &bearer,
+                GitHubJoinInput {
+                    member_id: "demoted".into(),
+                    roles: vec!["prover".into()],
+                    code: String::new(),
+                },
+                true,
+                &[],
+                510.0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(member.roles, vec!["prover".to_string()]);
+        repo.inspect(|s| {
+            assert_eq!(s.github_members[&48].roles, vec!["prover".to_string()]);
+        });
+    }
+
+    /// #515 review: a first-time join cannot request higher tiers directly.
+    #[tokio::test]
+    async fn first_time_high_tier_requests_are_rejected() {
+        let repo = MockAccountRepo::new();
+        let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
+        let svc = InviteTokenService::new(repo.clone());
+        let bearer = github
+            .create_web_session(49, "high-gh", 500.0)
+            .await
+            .unwrap();
+        for role in ["trusted_verifier", "admin"] {
+            let err = svc
+                .join_github(
+                    &bearer,
+                    GitHubJoinInput {
+                        member_id: "high".into(),
+                        roles: vec![role.into()],
+                        code: String::new(),
+                    },
+                    true,
+                    &[],
+                    510.0,
+                )
+                .await
+                .err()
+                .expect("high-tier requests must be rejected on first join");
+            assert!(matches!(err, DomainError::Forbidden(_)));
+        }
+        repo.inspect(|s| {
+            assert!(!s.github_members.contains_key(&49));
+        });
+    }
+
+    /// #515: on an open-registration Host a first-time registration receives
+    /// prover + draft_verifier automatically with no invite code; the grant
+    /// never includes a higher tier, and re-login is idempotent.
+    #[tokio::test]
+    async fn first_join_grants_default_low_tier_without_invite() {
+        let repo = MockAccountRepo::new();
+        let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
+        let svc = InviteTokenService::new(repo.clone());
+        let bearer = github
+            .create_web_session(42, "ada-gh", 500.0)
+            .await
+            .unwrap();
+        let input = || GitHubJoinInput {
+            member_id: "ada".into(),
+            roles: vec!["prover".into()],
+            code: String::new(),
+        };
+
+        let member = svc
+            .join_github(&bearer, input(), true, &[], 510.0)
+            .await
+            .unwrap();
+        let mut granted = member.roles.clone();
+        granted.sort();
+        assert_eq!(
+            granted,
+            vec!["draft_verifier".to_string(), "prover".to_string()]
+        );
+
+        repo.inspect(|s| {
+            let row = &s.github_members[&42];
+            assert_eq!(row.roles.len(), 2);
+            assert!(!row.roles.iter().any(|r| {
+                matches!(
+                    r.as_str(),
+                    "planner" | "verifier" | "trusted_verifier" | "admin"
+                )
+            }));
+        });
+
+        let again = svc
+            .join_github(&bearer, input(), false, &[], 520.0)
+            .await
+            .unwrap();
+        assert_eq!(again.roles, member.roles);
+        repo.inspect(|s| assert_eq!(s.github_members.len(), 1));
+    }
+
+    /// #515: planner keeps its invite gate even for a first-time member.
+    #[tokio::test]
+    async fn planner_request_still_requires_invite_for_new_member() {
+        let repo = MockAccountRepo::new();
+        let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
+        let svc = InviteTokenService::new(repo.clone());
+        let bearer = github
+            .create_web_session(43, "grace-gh", 500.0)
+            .await
+            .unwrap();
+        match svc
+            .join_github(
+                &bearer,
+                GitHubJoinInput {
+                    member_id: "grace".into(),
+                    roles: vec!["planner".into()],
+                    code: String::new(),
+                },
+                true,
+                &[],
+                510.0,
+            )
+            .await
+        {
+            Ok(_) => panic!("planner without an invite must be denied"),
+            Err(err) => assert!(matches!(err, DomainError::Forbidden(_))),
+        }
+        repo.inspect(|s| assert!(s.github_members.is_empty()));
+    }
+
+    /// #515: an existing member's roles are additive, never overwritten by
+    /// the default grant (planner survives a later verifier request).
+    #[tokio::test]
+    async fn existing_member_roles_are_additive_not_overwritten() {
+        let repo = MockAccountRepo::new();
+        let github = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
+        let svc = InviteTokenService::new(repo.clone());
+        let bearer = github
+            .create_web_session(44, "linus-gh", 500.0)
+            .await
+            .unwrap();
+        repo.seed(|s| {
+            s.github_members.insert(
+                44,
+                pm_domain::GitHubMemberRecord {
+                    github_id: 44,
+                    login: "linus-gh".into(),
+                    member_id: "linus".into(),
+                    roles: vec!["planner".into()],
+                    joined_at: 400.0,
+                    legacy_blocked: false,
+                },
+            );
+        });
+        let member = svc
+            .join_github(
+                &bearer,
+                GitHubJoinInput {
+                    member_id: "linus".into(),
+                    roles: vec!["verifier".into()],
+                    code: String::new(),
+                },
+                true,
+                &[],
+                510.0,
+            )
+            .await
+            .unwrap();
+        let mut granted = member.roles.clone();
+        granted.sort();
+        assert_eq!(
+            granted,
+            vec!["draft_verifier".to_string(), "planner".to_string()]
+        );
+    }
+
     #[tokio::test]
     async fn admin_notices_maintenance_and_runtime_settings_cas() {
         let repo = MockAccountRepo::new();
