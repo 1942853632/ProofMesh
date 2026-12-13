@@ -15,10 +15,10 @@ Docker Compose 与真实 Lean 的正反例验收。测试分别验证本人草�
 
 预发验收直接使用 Client PR 的候选提交。若先等 Client 合入 main，Client 的正式分发又要等 Engine main 发布镜像，两边就会互相等待。
 
-1. 在 Engine PR 的 [Participant v3 工作流](../.github/workflows/participant-v3.yml) 中，将 `proofmesh-client` 的 `ref` 固定为已审查的 Client PR 完整提交号。核对两仓 Compose 配置，在 amd64 和 arm64 上用本次构建的镜像及 DEV 客户端跑通正反例。
+1. 在 Engine 的 [发布清单](../deploy/production/release.json) 中，将 `client` 固定为已审查的 Client 提交号。核对两仓 Compose 配置，在 amd64 和 arm64 上用本次构建的镜像及 DEV 客户端跑通正反例。
 2. 合入 Engine dev 前按下文启用 DEV 通道，合入后核对公开安装包和双架构镜像。用 [DEV 安装脚本](MEMBER_ONBOARDING.md#dev-预发测试) 在对应预发 Host 实测设备登录、Worker 注册与自检、MCP 认领、正确和错误草稿回执及租约释放。CI 使用临时登录会话，真实 GitHub 授权需在预发站验证。
-3. 在发版记录中留下 Engine 和 Client 的完整提交号、双架构运行链接与预发结果。DEV 包的 `client-bundle.json` 记录了 `engine_commit`，可从该提交的工作流核对 Client 的 `ref`。若 Client 候选提交变化，先更新引用并重新验收。
-4. 验收通过后再将 Engine dev 合入 main。确认正式镜像可匿名拉取且生产 Host 已支持相应协议，再合入 Client main。核对 `v3-dist` 公开下载后更新正式 Web 入口。
+3. 在发版记录中留下 Engine 和 Client 的完整提交号、双架构运行链接与预发结果。DEV 包的 `client-bundle.json` 记录了 `engine_commit`，可从该提交的发布清单核对 Client 的提交号。若 Client 候选提交变化，先更新引用并重新验收。
+4. 验收通过后再将 Engine dev 合入 main。由[正式发布流程](../deploy/production/README.md)核对正式镜像、切换生产 Host、发布 `v3-dist` 并更新 Web。Client 合入 main 不再承担分发。
 
 ### DEV 测试通道
 
@@ -34,7 +34,7 @@ DEV 通道默认只验收。维护者确认预发发布窗口后，可将仓库 
 ### 正式通道
 
 发布版本随 `deploy/verifier/release-tag` 一同审查。
-仅当该文件变更进入默认分支 main 时自动请求发布，普通代码合入不触发发布。
+Production 只在该文件变更进入 main 时自动发布新镜像。其他版本复用已发布镜像，继续执行双架构验收。
 手动重试也限定在默认分支，`version_tag` 必须与文件一致。两种入口均须匹配 Compose 版本，
 通过本次双架构验收且确认标签尚不存在才会发布镜像并
 验证匿名拉取，不移动 participant-v1。更换镜像时同步更新 Client 安装资源中的 Compose 版本。
