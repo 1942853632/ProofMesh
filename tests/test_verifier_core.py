@@ -135,6 +135,61 @@ def test_lean_memory_limit_requires_a_runtime_abort(
         assert result.compiler_checked and result.counts_toward_job_outcome
 
 
+def test_diagnostic_path_redaction_preserves_lean_header():
+    source = r"C:\Users\Alice\AppData\Local\Temp\tmpabcd\Proof.lean"
+    project = r"C:\Users\Alice\proofmesh-project"
+    diagnostic = (
+        f"{source}:2:5: error: type mismatch\n"
+        f"{project}\\lakefile.lean:1:1: info: local project\n"
+    )
+    redacted = Verifier._redact_diagnostic_paths(
+        diagnostic,
+        (
+            (source, "Proof.lean"),
+            (project, "<project>"),
+            (r"C:\Users\Alice", "<home>"),
+        ),
+    )
+    assert "Proof.lean:2:5: error: type mismatch" in redacted
+    assert "<project>\\lakefile.lean:1:1: info" in redacted
+    assert "Alice" not in redacted
+    assert "tmpabcd" not in redacted
+
+
+def test_lean_verify_redacts_worker_paths_from_all_public_fields(tmp_path, monkeypatch):
+    captured = {}
+
+    def compile_fixture(command, *, output, **_options):
+        source = str(command[-1])
+        captured["source"] = source
+        output.write(
+            (
+                f"{source}:2:5: error: type mismatch\n"
+                f"{tmp_path}/lakefile.lean:1:1: info: local project\n"
+            ).encode("utf-8")
+        )
+        return 1, None
+
+    monkeypatch.setattr(verifier_module, "run_compiler", compile_fixture)
+    monkeypatch.setattr(verifier_module, "cgroup_v2_memory", lambda: None)
+    verifier = Verifier(
+        "lean",
+        project_dir=tmp_path,
+        l1_sandbox="none",
+        unsafe_host_l1=True,
+        compile_lock_path=tmp_path / "compiler.lock",
+    )
+    sig = "theorem demo : True"
+    result = verifier.verify(f"{sig} := by\n  trivial\n", sig, allow_sorry=True)
+
+    public_text = "\n".join([result.diagnostic, result.lean_error_digest, *result.errors])
+    assert captured["source"] not in public_text
+    assert str(tmp_path) not in public_text
+    assert "Proof.lean:2:5: error: type mismatch" in public_text
+    assert "<project>/lakefile.lean:1:1: info" in public_text
+    assert result.compiler_checked
+
+
 def test_admission_url_tier_and_digest_contracts():
     validate_host_url("https://host.example/api", secure_for="admission")
     validate_host_url("http://127.0.0.1:8765", secure_for="admission")

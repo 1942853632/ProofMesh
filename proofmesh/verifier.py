@@ -1314,6 +1314,17 @@ class Verifier(VerificationChecks):
             diagnostic = ""
             if code or version_info is not None:
                 diagnostic, _ = self._read_bounded_output(output, keep_tail=True)
+                diagnostic = self._redact_diagnostic_paths(
+                    diagnostic,
+                    (
+                        (str(path), "Proof.lean"),
+                        (str(home_dir), "<home>"),
+                        (str(Path(tmp)), "<tmp>"),
+                        (str(self.project_dir), "<project>") if self.project_dir else None,
+                        (tempfile.gettempdir(), "<tmp>"),
+                        (str(Path.home()), "<home>"),
+                    ),
+                )
             if version_info is not None:
                 match = re.search(r"^ProofMeshSelfcheckLean:([0-9A-Za-z.+-]{1,80})$", diagnostic, re.M)
                 if match:
@@ -1496,6 +1507,21 @@ class Verifier(VerificationChecks):
             return
         observed.update(compiler_invoked=True, launcher_invoked=True,
                         compiler_invocation_evidence=evidence)
+
+    @staticmethod
+    def _redact_diagnostic_paths(diagnostic, replacements):
+        """Replace worker-local paths while preserving Lean's file/line/column header."""
+        for item in sorted(
+            (entry for entry in replacements if entry and entry[0]),
+            key=lambda entry: len(str(entry[0])),
+            reverse=True,
+        ):
+            raw = str(item[0])
+            replacement = item[1]
+            for variant in {raw, raw.replace("\\", "/"), raw.replace("/", "\\")}:
+                if variant:
+                    diagnostic = re.sub(re.escape(variant), replacement, diagnostic, flags=re.I)
+        return diagnostic
 
     @staticmethod
     def _read_bounded_output(output, limit=None, *, keep_tail=False):
