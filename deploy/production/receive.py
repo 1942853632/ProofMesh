@@ -17,6 +17,7 @@ from urllib.request import urlopen
 
 BASE = Path("/opt/proofmesh/production")
 PUBLIC = "https://proofmesh.goldbach.tech"
+SMOKE_TOKEN = Path("/etc/proofmesh-smoke/prover.token")
 SHA = re.compile("[a-f0-9]{40}")
 MAX_RELEASE_BYTES = 512 * 1024**2
 RESERVE_BYTES = 4 * 1024**3
@@ -190,6 +191,14 @@ def check_legacy_client():
     check_client_files("", legacy)
 
 
+def check_smoke_identity():
+    # A missing file or a non-traversable parent must stop the release before restart.
+    if not SMOKE_TOKEN.is_file() or not SMOKE_TOKEN.stat().st_size or SMOKE_TOKEN.stat().st_mode & 0o077:
+        raise RuntimeError("missing or insecure production smoke token")
+    subprocess.run(["runuser", "-u", "proofmesh-smoke", "--", "/usr/bin/test", "-r", SMOKE_TOKEN],
+                   cwd="/", check=True)
+
+
 def check_mcp(target):
     messages = [
         {"jsonrpc": "2.0", "id": i, "method": method, "params": {}}
@@ -198,7 +207,7 @@ def check_mcp(target):
     proxy = subprocess.run(
         ["runuser", "-u", "proofmesh-smoke", "--", "/usr/bin/python3", "-I",
          target / "client/client.pyz", "mcp", "--url", PUBLIC + "/mcp",
-         "--token-file", "/etc/proofmesh/production-smoke.token"],
+         "--token-file", SMOKE_TOKEN],
         cwd="/", env={"PATH": "/usr/bin:/usr/sbin"}, text=True, capture_output=True,
         input="".join(json.dumps(message) + "\n" for message in messages), timeout=30, check=True,
     )
@@ -318,6 +327,7 @@ def receive(command, stream):
                 raise RuntimeError("different files for existing release")
         # A failed schema check or incomplete backup must not leave a new release.
         if current != sha:
+            check_smoke_identity()
             preflight(stage)
             require_space(target.parent)
         if not target.exists():

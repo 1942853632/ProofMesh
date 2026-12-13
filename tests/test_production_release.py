@@ -219,6 +219,11 @@ def test_preflight_failure_leaves_no_release_or_switched_links(tmp_path, monkeyp
         assert not (tmp_path / "releases" / new).exists()
         raise RuntimeError("backup interrupted")
 
+    with pytest.raises(RuntimeError, match="smoke token"):
+        monkeypatch.setattr(receive, "SMOKE_TOKEN", tmp_path / "missing.token")
+        receive.receive(f"host {old} {new}", io.BytesIO())
+    assert not list((tmp_path / "releases").iterdir())
+    monkeypatch.setattr(receive, "check_smoke_identity", lambda: None)
     monkeypatch.setattr(receive, "preflight", fail)
     with pytest.raises(RuntimeError, match="backup interrupted"):
         receive.receive(f"host {old} {new}", io.BytesIO())
