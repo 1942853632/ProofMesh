@@ -349,23 +349,25 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 .cloned()
                 .ok_or_else(|| DataError::NotFound(format!("task {}", node.task_id)))?;
 
-            if !Self::schedule_permits(state, &task.task_id) {
+            if !req.planner_override && !Self::schedule_permits(state, &task.task_id) {
                 return Err(DataError::Conflict(
                     "dispatch restricted by schedule".into(),
                 ));
             }
             if task.status != "ACTIVE"
-                || !task.dispatch_enabled
-                || task.tags.iter().any(|t| t == PAUSED_TAG)
+                || (!req.planner_override
+                    && (!task.dispatch_enabled || task.tags.iter().any(|t| t == PAUSED_TAG)))
             {
                 return Err(DataError::Conflict("task dispatch disabled".into()));
             }
-            if node.dispatch_paused {
+            if !req.planner_override && node.dispatch_paused {
                 return Err(DataError::Conflict("node dispatch paused".into()));
             }
             let expired =
                 node.status == "LEASED" && node.lease_expires_at.is_some_and(|e| e <= req.now);
-            if node.status != "OPEN" && !expired {
+            let active_takeover =
+                req.force_takeover && req.planner_override && node.status == "LEASED" && !expired;
+            if node.status != "OPEN" && !expired && !active_takeover {
                 return Err(DataError::Conflict("node already leased or closed".into()));
             }
             if Self::has_active_child(state, &node.node_id)
@@ -376,7 +378,11 @@ impl NodeWriteRepository for MockNodeWriteRepo {
 
             let entry = state.nodes.get_mut(&req.node_id).unwrap();
             let expiry = req.now + req.lease_ttl_seconds;
-            let init_dl = (req.now + req.initial_activity_ttl_seconds).min(expiry);
+            let init_dl = if req.planner_override {
+                expiry
+            } else {
+                (req.now + req.initial_activity_ttl_seconds).min(expiry)
+            };
             entry.status = "LEASED".into();
             entry.claimed_by = Some(req.agent_id.clone());
             entry.lease_expires_at = Some(expiry);
@@ -466,8 +472,10 @@ impl NodeWriteRepository for MockNodeWriteRepo {
                 return Err(DataError::Conflict("stale or expired node lease".into()));
             }
             let mut next = req.now + req.lease_ttl_seconds;
-            if let Some(init_dl) = entry.initial_activity_deadline_at {
-                next = next.min(init_dl);
+            if !req.planner_override {
+                if let Some(init_dl) = entry.initial_activity_deadline_at {
+                    next = next.min(init_dl);
+                }
             }
             entry.lease_expires_at = Some(next);
             Ok(LeaseStatusRecord {

@@ -2475,27 +2475,17 @@ mod tests {
             .set(setting, 0, &false.into())
             .await
             .unwrap();
-        assert_eq!(
-            call(app.clone(), create_req()).await.0,
-            StatusCode::FORBIDDEN
-        );
         let mcp_create = || {
             Request::post("/mcp")
             .header(header::AUTHORIZATION, "Bearer tok-plan")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(serde_json::json!({"jsonrpc":"2.0", "id":7, "method":"tools/call", "params":{"name":"create_task","arguments":{}}}).to_string())).unwrap()
         };
-        let (status, _, body) = call(app.clone(), mcp_create()).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"],
-            -32003
-        );
+        assert_eq!(call(app.clone(), mcp_create()).await.0, StatusCode::OK);
         operator_settings
             .set(setting, 1, &serde_json::Value::Null)
             .await
             .unwrap();
-        assert_eq!(call(app.clone(), mcp_create()).await.0, StatusCode::OK);
         let (status, _, body) = call(app.clone(), create_req()).await;
         assert_eq!(status, StatusCode::CREATED);
         let created: serde_json::Value = serde_json::from_slice(&body).expect("created json");
@@ -2580,7 +2570,6 @@ mod tests {
         for (token, expected) in [
             (None, StatusCode::UNAUTHORIZED),
             (Some("invalid"), StatusCode::UNAUTHORIZED),
-            (Some("tok-plan"), StatusCode::FORBIDDEN),
             (Some("tok-ada"), StatusCode::FORBIDDEN),
         ] {
             let (status, _, body) = call(app.clone(), catalogue_get(token)).await;
@@ -2589,7 +2578,7 @@ mod tests {
             assert!(error.get("L-test").is_none());
         }
 
-        for token in ["tok-admin", "tok-host"] {
+        for token in ["tok-admin", "tok-host", "tok-plan"] {
             let (status, headers, body) = call(app.clone(), catalogue_get(Some(token))).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(headers[header::CACHE_CONTROL], "no-store");

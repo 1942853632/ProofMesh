@@ -37,6 +37,13 @@ pub struct ClaimNodeRequest {
     pub lease_ttl_seconds: f64,
     pub initial_activity_ttl_seconds: f64,
     pub now: f64,
+    /// Planner/Admin override: atomically take over an active lease in the same transaction.
+    #[serde(default)]
+    pub force_takeover: bool,
+    /// Planner/Admin privilege: bypass dispatch pause/schedule gates, schedule expiry caps,
+    /// and the short initial-activity reclaim deadline.
+    #[serde(default)]
+    pub planner_override: bool,
 }
 
 /// Request to claim the next ranked eligible open node via `FOR UPDATE SKIP LOCKED`.
@@ -64,6 +71,9 @@ pub struct RenewLeaseRequest {
     pub lease_epoch: Option<i32>,
     pub lease_ttl_seconds: f64,
     pub now: f64,
+    /// Planner/Admin privilege: bypass schedule expiry caps and initial-activity clamping.
+    #[serde(default)]
+    pub planner_override: bool,
 }
 
 /// Projection returned by `renew_lease` and `get_lease_status`.

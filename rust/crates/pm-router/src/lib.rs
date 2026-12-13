@@ -4007,8 +4007,19 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body)["released"], true);
 
-        // Goldbach catalogue endpoints admit admin AND Host token ("planner", None), reject named planner.
+        // Goldbach catalogue endpoints admit admin, Host token, and named planner; reject prover.
         let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/goldbach/catalogue/L-test",
+                Some("member"),
+                json!({"catalogue_paused": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, body) = call(
             app.clone(),
             post_json(
                 "/api/admin/goldbach/catalogue/L-test",
@@ -4017,7 +4028,8 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["catalogue_paused"], true);
 
         let (status, _, body) = call(
             app.clone(),

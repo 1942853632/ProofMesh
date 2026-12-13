@@ -73,7 +73,7 @@ impl McpSession {
     }
 
     fn can_create_tasks(&self) -> bool {
-        self.discovery_role() != "planner"
+        matches!(self.discovery_role(), "planner" | "admin")
             || self.auth.member_id.is_none()
             || self.planner_can_create_tasks
     }
@@ -128,6 +128,9 @@ pub enum ToolkitSearchOutcome {
     Local(Value),
     RequiresUpstream,
 }
+
+/// Default countdown-free lease TTL for Planner/Admin sessions (30 days).
+pub const PLANNER_DEFAULT_LEASE_TTL_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
 
 /// Configuration knobs for Phase 3 MCP proof state machine.
 #[derive(Clone)]
@@ -332,6 +335,24 @@ fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, DomainError> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
         Some(_) => Err(DomainError::BadRequest(format!("{key} must be a boolean"))),
+    }
+}
+
+fn optional_positive_f64(args: &Value, key: &str) -> Result<Option<f64>, DomainError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            let v = n
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| {
+                    DomainError::BadRequest(format!("{key} must be a positive finite number"))
+                })?;
+            Ok(Some(v))
+        }
+        Some(_) => Err(DomainError::BadRequest(format!(
+            "{key} must be a positive finite number"
+        ))),
     }
 }
 
@@ -2153,7 +2174,10 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         if tool_name == "create_task" && !session.can_create_tasks() {
             return rpc_error(rpc_id, -32003, "planner task creation disabled by host");
         }
-        if tool_name == "review_replan_proposal" && !session.allow_agent_approve_replan {
+        if tool_name == "review_replan_proposal"
+            && !session.allow_agent_approve_replan
+            && !matches!(primary_role, "planner" | "admin")
+        {
             return rpc_error(
                 rpc_id,
                 -32003,
@@ -2237,6 +2261,24 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .member_id
                     .clone()
                     .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
+                let is_planner = session.auth.planner() && !session.is_instance();
+                let force_takeover = optional_bool(args, "force_takeover")?.unwrap_or(false);
+                if force_takeover && !is_planner {
+                    return Err(NativeToolError::Domain(DomainError::Forbidden(
+                        "planner role required for force_takeover".into(),
+                    )));
+                }
+                let custom_ttl = optional_positive_f64(args, "lease_ttl_seconds")?;
+                let lease_ttl_seconds = if is_planner {
+                    custom_ttl.unwrap_or(PLANNER_DEFAULT_LEASE_TTL_SECONDS)
+                } else {
+                    self.config.default_lease_ttl_seconds
+                };
+                let initial_activity_ttl_seconds = if is_planner {
+                    lease_ttl_seconds
+                } else {
+                    self.config.initial_activity_ttl_seconds
+                };
                 let lease = self
                     .repo
                     .claim_node(&ClaimNodeRequest {
@@ -2251,9 +2293,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         harness_version: optional_str(args, "harness_version")
                             .unwrap_or("unknown")
                             .into(),
-                        lease_ttl_seconds: self.config.default_lease_ttl_seconds,
-                        initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
+                        lease_ttl_seconds,
+                        initial_activity_ttl_seconds,
                         now,
+                        force_takeover,
+                        planner_override: is_planner,
                     })
                     .await
                     .map_err(DataError::into_domain)?;
@@ -2323,14 +2367,22 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let node_id = required_str(args, "node_id")?;
                 let agent_id = resolve_agent_id(session, args)?;
                 let lease_epoch = optional_i32(args, "lease_epoch")?;
+                let is_planner = session.auth.planner() && !session.is_instance();
+                let custom_ttl = optional_positive_f64(args, "lease_ttl_seconds")?;
+                let lease_ttl_seconds = if is_planner {
+                    custom_ttl.unwrap_or(PLANNER_DEFAULT_LEASE_TTL_SECONDS)
+                } else {
+                    self.config.default_lease_ttl_seconds
+                };
                 let status = self
                     .repo
                     .renew_lease(&RenewLeaseRequest {
                         node_id: node_id.to_string(),
                         agent_id,
                         lease_epoch,
-                        lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                        lease_ttl_seconds,
                         now,
+                        planner_override: is_planner,
                     })
                     .await
                     .map_err(DataError::into_domain)?;

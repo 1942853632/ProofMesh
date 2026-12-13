@@ -324,10 +324,10 @@ pub fn tools_for_role(
             }
         }
     }
-    if !can_create_tasks {
+    if !can_create_tasks && !matches!(role, "planner" | "admin") {
         names.retain(|n| *n != "create_task");
     }
-    if !allow_agent_approve_replan {
+    if !allow_agent_approve_replan && !matches!(role, "planner" | "admin") {
         names.retain(|n| *n != "review_replan_proposal");
     }
     names

@@ -55,17 +55,17 @@ fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
     assert!(!prover.contains(&"create_task"));
     assert!(!prover.contains(&"publish_global_notice"));
 
-    // Planner without allow_agent_approve_replan hides review_replan_proposal.
+    // Planner always has full mathematical & proposal adjudication tools regardless of flags.
     let planner = tools_for_role("planner", false, ExplorationDiscovery::Disabled, true);
-    assert_eq!(planner.len(), 27 + 21 - 1);
-    assert!(!planner.contains(&"review_replan_proposal"));
+    assert_eq!(planner.len(), 27 + 21);
+    assert!(planner.contains(&"review_replan_proposal"));
     assert!(planner.contains(&"create_task"));
 
-    // Planner with can_create_tasks=false hides create_task.
-    let planner_no_create = tools_for_role("planner", true, ExplorationDiscovery::Enabled, false);
-    assert!(!planner_no_create.contains(&"create_task"));
-    assert!(planner_no_create.contains(&"review_replan_proposal"));
-    assert!(planner_no_create.contains(&"delegate_exploration"));
+    // Planner keeps create_task and review_replan_proposal even when legacy flags are false.
+    let planner_all = tools_for_role("planner", true, ExplorationDiscovery::Enabled, false);
+    assert!(planner_all.contains(&"create_task"));
+    assert!(planner_all.contains(&"review_replan_proposal"));
+    assert!(planner_all.contains(&"delegate_exploration"));
 
     // Admin sees prover + planner + admin tools.
     let admin = tools_for_role("admin", true, ExplorationDiscovery::Disabled, true);
@@ -3124,4 +3124,127 @@ fn literature_flag_alone_survives_validation_and_compaction() {
     }
     payload["entries"][0]["unrefereed"] = json!("yes");
     assert!(ToolkitCatalog::from_json_str(&payload.to_string()).is_err());
+}
+
+#[tokio::test]
+async fn planner_atomic_takeover_and_countdown_free_lease() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t-plan".into(),
+            MockProofTask {
+                task_id: "t-plan".into(),
+                priority: 80,
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n-live".into(),
+            MockProofNode {
+                node_id: "n-live".into(),
+                task_id: "t-plan".into(),
+                statement: "True".into(),
+                seq: 1,
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n-paused".into(),
+            MockProofNode {
+                node_id: "n-paused".into(),
+                task_id: "t-plan".into(),
+                dispatch_paused: true,
+                statement: "True".into(),
+                seq: 2,
+                ..Default::default()
+            },
+        );
+    });
+
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let other_prover = McpSession::from_auth(auth_for("bob", "prover"));
+    let planner = McpSession::from_auth(auth_for("plan", "planner"));
+    let now = 1_700_000_000.0;
+
+    // 1. Prover claims n-live with normal short lease.
+    let p_lease = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n-live", "agent_id": "ada:1"}
+            }}),
+            now,
+        )
+        .await,
+    ));
+    assert_eq!(p_lease["lease_epoch"], 1);
+    assert_eq!(p_lease["claimed_by"], "ada:1");
+
+    // 2. Non-planner force_takeover is forbidden.
+    let denied = unwrap_reply(
+        svc.dispatch(
+            &other_prover,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n-live", "agent_id": "bob:1", "force_takeover": true}
+            }}),
+            now + 10.0,
+        )
+        .await,
+    );
+    assert_eq!(denied["result"]["isError"], true);
+
+    // 3. Planner atomically takes over n-live with countdown-free long lease.
+    let taken = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &planner,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n-live", "agent_id": "plan:1", "force_takeover": true}
+            }}),
+            now + 20.0,
+        )
+        .await,
+    ));
+    assert_eq!(taken["lease_epoch"], 2);
+    assert_eq!(taken["claimed_by"], "plan:1");
+    let exp = taken["lease_expires_at"].as_f64().unwrap();
+    assert!(exp >= now + 20.0 + pm_service::mcp::PLANNER_DEFAULT_LEASE_TTL_SECONDS - 1.0);
+    assert_eq!(taken["initial_activity_deadline_at"].as_f64(), Some(exp));
+
+    // 4. Planner claims dispatch_paused node directly.
+    let paused_lease = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &planner,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n-paused", "agent_id": "plan:1"}
+            }}),
+            now + 30.0,
+        )
+        .await,
+    ));
+    assert_eq!(paused_lease["claimed_by"], "plan:1");
+    assert_eq!(paused_lease["lease_epoch"], 1);
+
+    // 5. Planner renew_lease keeps countdown-free TTL (supports custom lease_ttl_seconds).
+    let renewed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &planner,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "renew_lease",
+                "arguments": {
+                    "node_id": "n-live",
+                    "agent_id": "plan:1",
+                    "lease_epoch": 2,
+                    "lease_ttl_seconds": 86400.0
+                }
+            }}),
+            now + 40.0,
+        )
+        .await,
+    ));
+    assert!(renewed["remaining_seconds"].as_f64().unwrap() >= 86399.0);
 }
