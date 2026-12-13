@@ -34,7 +34,7 @@ fn wait_until(mut predicate: impl FnMut() -> bool) {
 }
 fn alive(pid: &str) -> bool {
     fs::read_to_string(format!("/proc/{pid}/stat"))
-        .is_ok_and(|s| !s.split_once(") ").unwrap().1.starts_with('Z'))
+        .is_ok_and(|s| !s.rsplit_once(") ").unwrap().1.starts_with('Z'))
 }
 
 #[test]
@@ -258,6 +258,8 @@ fn probe_outcomes_preserve_python_execution_contract() {
 fn successful_launcher_stops_redirected_child() {
     let dir = tempfile::tempdir().unwrap();
     let script = r#"
+        echo $$ > leader
+        /bin/cat >/dev/null
         /bin/sh -c 'echo $$ > child.tmp && /bin/mv child.tmp child.pid && exec /bin/sleep 30' >/dev/null 2>&1 &
         while [ ! -f child.pid ]; do /bin/sleep 0.01; done
         echo 'parent done'
@@ -266,8 +268,11 @@ fn successful_launcher_stops_redirected_child() {
         Path::new("/bin/sh"),
         &shell(script),
         dir.path(),
-        b"",
-        limits(),
+        b"anonymous compiler input",
+        Limits {
+            output_bytes: b"parent done\n".len(),
+            ..limits()
+        },
         &AtomicBool::new(false),
     )
     .unwrap();
@@ -277,4 +282,12 @@ fn successful_launcher_stops_redirected_child() {
     let pid = child.trim().parse::<u32>().unwrap();
     assert!(pid > 0);
     wait_until(|| !alive(child.trim()));
+    let leader = fs::read_to_string(dir.path().join("leader")).unwrap();
+    assert!(!Path::new(&format!("/proc/{}", leader.trim())).exists());
+    let mut files: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|f| f.unwrap().file_name())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["child.pid", "leader"]);
 }

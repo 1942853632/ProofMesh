@@ -526,6 +526,53 @@ mod tests {
     }
 
     #[test]
+    fn changed_build_refreshes_identity_and_all_admitted_lanes() {
+        // Golden snapshots from test_verifier_inventory.py before and after
+        // replacing Toy.Other.olean. Only the scanner supplies artifact hashes.
+        let names = ["Lean".into(), "Toy.Base".into(), "Toy.Other".into()];
+        let mut builds = [
+            "Lean@688a15b8a78dd5a95e50a2918ed19871cfe9acfc498b93d160a6a4763e13fb6b".to_owned(),
+            "Toy.Base@e6c7be0ee6896b6bcd4bfdcbb9ff2ea2baa6bd960fcd8dd26c038ae98d9a9d4b".to_owned(),
+            "Toy.Other@e9e741a21b962820c75d87cac642006eb70e2682d2ae544046ce3ec58f700c40".to_owned(),
+        ];
+        for (other, identity) in [
+            (
+                "Toy.Other@e9e741a21b962820c75d87cac642006eb70e2682d2ae544046ce3ec58f700c40",
+                "sha256:669311b3ec9bc52630442d1452a2a4e62631b17e713baf10592ddefc0c97ee5f",
+            ),
+            (
+                "Toy.Other@9b7d5efe822edd61ed23cd20b078061d634681e6a8f6969cc31582bb6124ac6a",
+                "sha256:98826b36d006664a9bf2a0c09c90f438c7f878dc1271ce1e13ca333c76ade8b5",
+            ),
+        ] {
+            builds[2] = other.into();
+            let hb = Heartbeat {
+                image_tier: "heavy",
+                admission: true,
+                inventory: Some(LocalInventory {
+                    toolchain: Some(TOOLCHAIN),
+                    mathlib_rev: Some(REV),
+                    mathlib_available: Some(true),
+                    modules: Some(&names),
+                    module_builds: Some(&builds),
+                }),
+                ..Heartbeat::new("fixture")
+            };
+            let caps = &hb.pages(BATCH).unwrap().next().unwrap()["capabilities"];
+            assert_eq!(caps["local_environment_id"], identity);
+            assert_eq!(caps["mathlib_available"], true);
+            assert_eq!(caps["modules"], json!(names));
+            for key in [
+                "module_builds",
+                "l2_module_builds",
+                "certificate_module_builds",
+            ] {
+                assert_eq!(caps[key], json!(builds), "{key}");
+            }
+        }
+    }
+
+    #[test]
     fn single_page_preserves_name_only_inventory_and_capacity() {
         let status = json!({"paused":true,"available_bytes":42,"recovery_samples":1});
         let hardware = pm_domain::sanitize_hardware(
