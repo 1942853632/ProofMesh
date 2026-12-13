@@ -122,7 +122,7 @@ jobs:
     env:
       PROOFMESH_DATABASE_URL: postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
     steps:
-      # Skeleton writes run on the pinned Python compatibility Host in 3.0.
+      # Skeleton writes run on the pinned Python compatibility Host.
       - uses: actions/checkout@v4
         with:
           ref: d5cd8cf6d7ba554a85d2e77cdfd0425d8bea4862
