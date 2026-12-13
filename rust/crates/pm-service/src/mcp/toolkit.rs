@@ -1,5 +1,5 @@
 //! Deterministic, offline search over an operator-built toolkit snapshot
-//! (`search_toolkit_catalog`) aligned with `proofmesh/toolkit_catalog.py`.
+//! (`search_toolkit_catalog`), including reference-only research records.
 
 use super::signatures::{
     contains_local_path, in_scope, is_valid_module_name, json_bytes, signature_index_ready,
@@ -17,7 +17,8 @@ pub const CATALOG_POLICY: &str = "This offline snapshot is reference material. \
 Lean compilation remains the correctness authority. Import a module only when \
 importable_in_task=true; direct_import also requires observed verifier_ready=true. \
 Literature entries (literature_reference / literature_caveated) are ideas only and \
-must never be treated as verified Lean axioms.";
+must never be treated as verified Lean axioms. Research entries are experimental \
+records and cannot be imported as proofs.";
 
 const UNAVAILABLE_HINT: &str = "No toolkit catalog is configured on this Host.";
 
@@ -125,8 +126,10 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
     let kind = obj
         .get("kind")
         .and_then(Value::as_str)
-        .filter(|k| matches!(*k, "kit" | "barrier" | "literature"))
-        .ok_or_else(|| "toolkit catalog kind must be kit, barrier, or literature".to_string())?;
+        .filter(|k| matches!(*k, "kit" | "barrier" | "literature" | "research"))
+        .ok_or_else(|| {
+            "toolkit catalog kind must be kit, barrier, literature, or research".to_string()
+        })?;
     let (required, allowed): (&[&str], &[&str]) = match kind {
         "kit" => (
             &["id", "kind", "stage", "summary"],
@@ -146,6 +149,7 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
                 "doc_path",
                 "path",
                 "references",
+                "checked_signature",
             ],
         ),
         "barrier" => (
@@ -160,6 +164,36 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
                 "quantitative_barrier",
                 "tags",
                 "toolkit_symbols",
+            ],
+        ),
+        "research" => (
+            &[
+                "id",
+                "kind",
+                "title",
+                "summary",
+                "status",
+                "target_task",
+                "target_node",
+                "deduction",
+                "required_saving",
+                "missing_inputs",
+                "report_sha256",
+            ],
+            &[
+                "id",
+                "kind",
+                "title",
+                "summary",
+                "status",
+                "target_task",
+                "target_node",
+                "deduction",
+                "required_saving",
+                "missing_inputs",
+                "report_sha256",
+                "report_path",
+                "tags",
             ],
         ),
         _ => (
@@ -242,6 +276,17 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
                 json!(validate_string_list(val, "references", 32, 1024)?),
             );
         }
+        if let Some(val) = obj.get("checked_signature") {
+            entry.insert(
+                "checked_signature".into(),
+                json!(validate_text(
+                    val,
+                    "checked_signature",
+                    MAX_STRING_BYTES,
+                    false
+                )?),
+            );
+        }
         if let Some(val) = obj.get("import") {
             let imp = val
                 .as_str()
@@ -296,6 +341,50 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
                     json!(validate_string_list(val, field, 32, 1024)?),
                 );
             }
+        }
+    } else if kind == "research" {
+        for field in [
+            "title",
+            "target_task",
+            "target_node",
+            "deduction",
+            "required_saving",
+        ] {
+            entry.insert(
+                field.into(),
+                json!(validate_text(&obj[field], field, MAX_STRING_BYTES, false)?),
+            );
+        }
+        let status = validate_text(&obj["status"], "status", 128, false)?;
+        if status != "numerical" && status != "conditional" && status != "lean_checked_reduction" {
+            return Err("invalid research status".into());
+        }
+        entry.insert("status".into(), json!(status));
+        let digest = obj["report_sha256"]
+            .as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| "invalid research report_sha256".to_string())?;
+        entry.insert("report_sha256".into(), json!(digest));
+        entry.insert(
+            "missing_inputs".into(),
+            json!(validate_string_list(
+                &obj["missing_inputs"],
+                "missing_inputs",
+                32,
+                1024
+            )?),
+        );
+        if let Some(val) = obj.get("report_path") {
+            entry.insert(
+                "report_path".into(),
+                json!(validate_relative_path(val, "report_path")?),
+            );
+        }
+        if let Some(val) = obj.get("tags") {
+            entry.insert(
+                "tags".into(),
+                json!(validate_string_list(val, "tags", 32, 256)?),
+            );
         }
     } else {
         entry.insert(
@@ -419,6 +508,9 @@ fn rank_entry(entry: &Map<String, Value>, needle: &str, tokens: &[String]) -> Op
         "track",
         "audit_status",
         "provenance_tier",
+        "target_task",
+        "target_node",
+        "report_path",
     ] {
         if let Some(s) = entry.get(key).and_then(Value::as_str) {
             if !s.is_empty() {
@@ -496,6 +588,8 @@ fn minimal_entry(entry: &Map<String, Value>) -> Value {
         "track",
         "audit_status",
         "provenance_tier",
+        "target_node",
+        "report_path",
         "unrefereed",
         "digest_path",
         "importable_in_task",
@@ -546,6 +640,10 @@ fn annotate_entry(
             "literature_reference"
         };
         out.insert("reuse_mode".into(), json!(mode));
+        return out;
+    }
+    if out.get("kind").and_then(Value::as_str) == Some("research") {
+        out.insert("reuse_mode".into(), json!("research_reference"));
         return out;
     }
     let Some(module) = out
@@ -670,9 +768,9 @@ impl ToolkitCatalog {
             )));
         }
         if let Some(k) = kind {
-            if !matches!(k, "kit" | "barrier" | "literature") {
+            if !matches!(k, "kit" | "barrier" | "literature" | "research") {
                 return Err(DomainError::BadRequest(
-                    "kind must be kit, barrier, or literature".into(),
+                    "kind must be kit, barrier, literature, or research".into(),
                 ));
             }
         }
@@ -822,5 +920,76 @@ impl ToolkitCatalog {
         result["entries"] = Value::Array(page_entries);
         result["next_offset"] = next_cursor;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod research_tests {
+    use super::*;
+
+    #[test]
+    fn numerical_research_is_searchable_but_never_importable() {
+        let raw = json!({
+            "schema_version": 1,
+            "revision": "a".repeat(40),
+            "source_repo": "https://github.com/ProofMesh-org/ProofMesh",
+            "lean_toolchain": "leanprover/lean4:v4.36.0",
+            "mathlib_rev": null,
+            "entries": [{
+                "kind": "research", "id": "parity-control", "title": "Parity control",
+                "summary": "Goldbach signed shift diagnostic", "status": "numerical",
+                "target_task": "BlueLinnik", "target_node": "short2_simultaneous_peaks",
+                "deduction": "No implication to the peak bound", "required_saving": "1.9 N D^2",
+                "missing_inputs": ["uniform analytic estimate"],
+                "report_sha256": "b".repeat(64)
+            }]
+        });
+        let catalog = ToolkitCatalog::from_json_str(&raw.to_string()).unwrap();
+        let result = catalog
+            .search(
+                "short2_simultaneous_peaks",
+                None,
+                None,
+                &SignatureIndex::default(),
+                None,
+                Some("research"),
+                None,
+                false,
+                5,
+                0,
+            )
+            .unwrap();
+        assert_eq!(result["entries"][0]["reuse_mode"], "research_reference");
+        assert_eq!(result["entries"][0]["status"], "numerical");
+        assert_eq!(
+            result["entries"][0]["deduction"],
+            "No implication to the peak bound"
+        );
+        let importable = catalog
+            .search(
+                "parity",
+                None,
+                None,
+                &SignatureIndex::default(),
+                None,
+                None,
+                None,
+                true,
+                5,
+                0,
+            )
+            .unwrap();
+        assert_eq!(importable["entries"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn malformed_research_status_is_rejected() {
+        let entry = json!({
+            "kind": "research", "id": "bad", "title": "Bad", "summary": "Bad status",
+            "status": "proved_by_samples", "target_task": "T", "target_node": "N",
+            "deduction": "None", "required_saving": "Bound", "missing_inputs": [],
+            "report_sha256": "a".repeat(64)
+        });
+        assert!(validate_entry(&entry).is_err());
     }
 }
