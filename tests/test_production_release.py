@@ -1,6 +1,7 @@
 """Production invariants, with a disposable filesystem and no deployment access."""
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -94,7 +95,8 @@ def test_reject_stale_host_and_assets(tmp_path, monkeypatch):
 
 @linux
 @pytest.mark.parametrize("name", ["../outside", "/outside", "web/link"])
-def test_reject_archive_escape(tmp_path, name):
+def test_reject_archive_escape(tmp_path, name, monkeypatch):
+    monkeypatch.setattr(receive, "require_space", lambda *_: None)
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w:gz") as archive:
         item = tarfile.TarInfo(name)
@@ -117,3 +119,102 @@ def test_mcp_gate_demands_draft_tools_without_claiming(monkeypatch, tmp_path):
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(RuntimeError, match="public MCP"):
         receive.check_mcp(tmp_path)
+
+
+@linux
+def test_low_space_blocks_archive_before_reading(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    free = receive.RESERVE_BYTES + receive.MAX_RELEASE_BYTES - 1
+    monkeypatch.setattr(receive.shutil, "disk_usage", lambda _: SimpleNamespace(free=free))
+    with pytest.raises(RuntimeError, match="insufficient space"):
+        receive.unpack(io.BytesIO(), tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+@linux
+@pytest.mark.parametrize("failure", ["space", "dump", "catalog", None])
+def test_only_complete_backups_are_published(tmp_path, monkeypatch, failure):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    stage = tmp_path / ("a" * 40)
+    stage.mkdir()
+    (stage / "manifest.json").write_text(json.dumps({
+        "baseline": {"version": 0, "name": "base-ddl", "checksum": ""}, "migrations": []
+    }))
+    results = iter(["0|base-ddl|\n", "1024\n"])
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: next(results))
+    free = [receive.RESERVE_BYTES + 2048]
+    monkeypatch.setattr(receive.shutil, "disk_usage", lambda _: SimpleNamespace(free=free[0]))
+    popen = subprocess.Popen
+
+    def dump(args, **kwargs):
+        assert args[0] == "pg_dump"
+        if failure == "space":
+            free[0] = receive.RESERVE_BYTES
+        code = "print('fixture')" + ("; raise SystemExit(1)" if failure == "dump" else "")
+        return popen([sys.executable, "-c", code], **kwargs)
+
+    def catalog(args, **kwargs):
+        assert args[:2] == ["pg_restore", "--list"]
+        if failure == "catalog":
+            raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(subprocess, "Popen", dump)
+    monkeypatch.setattr(subprocess, "run", catalog)
+    if failure:
+        with pytest.raises((RuntimeError, subprocess.CalledProcessError)):
+            receive.preflight(stage)
+        assert not list((tmp_path / "backups").iterdir())
+    else:
+        receive.preflight(stage)
+        snapshot, = (tmp_path / "backups").glob("*.dump")
+        assert snapshot.read_text() == "fixture\n"
+
+
+@linux
+def test_retention_report_keeps_separate_rollback_targets_and_newest_three(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    releases = tmp_path / "releases"
+    backups = tmp_path / "backups"
+    releases.mkdir()
+    backups.mkdir()
+    for index in range(8):
+        sha = f"{index:040x}"
+        directory = releases / sha
+        directory.mkdir()
+        os.utime(directory, (index, index))
+        (backups / f"{index}-{sha}.dump").touch()
+    for index, name in enumerate(("host", "assets", "host-previous", "assets-previous")):
+        (tmp_path / name).symlink_to(releases / f"{index:040x}")
+    (releases / ("f" * 40)).symlink_to(tmp_path)
+    (backups / "manual.dump").touch()
+    report = receive.retention_report()
+    assert report["review_releases"] == [f"{4:040x}"]
+    assert len(report["review_backups"]) == 5
+    assert len(list(backups.iterdir())) == 9
+    assert len(list(releases.iterdir())) == 9
+
+
+@linux
+def test_preflight_failure_leaves_no_release_or_switched_links(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    old = "a" * 40
+    new = "b" * 40
+    (tmp_path / "host").mkdir()
+    (tmp_path / "host/release.json").write_text(json.dumps({"engine": old}))
+    (tmp_path / "releases").mkdir()
+    monkeypatch.setattr(receive, "unpack", lambda *_: None)
+    monkeypatch.setattr(receive, "check_release", lambda *_: None)
+
+    def fail(stage):
+        assert stage.name == new
+        assert not (tmp_path / "releases" / new).exists()
+        raise RuntimeError("backup interrupted")
+
+    monkeypatch.setattr(receive, "preflight", fail)
+    with pytest.raises(RuntimeError, match="backup interrupted"):
+        receive.receive(f"host {old} {new}", io.BytesIO())
+    assert not list((tmp_path / "releases").iterdir())
+    assert receive.read(tmp_path / "host/release.json")["engine"] == old
