@@ -16,6 +16,17 @@ from urllib.request import urlopen
 BASE = Path("/opt/proofmesh/production")
 PUBLIC = "https://proofmesh.goldbach.tech"
 SHA = re.compile("[a-f0-9]{40}")
+MAX_RELEASE_BYTES = 512 * 1024**2
+RESERVE_BYTES = 4 * 1024**3
+
+
+def require_space(directory, additional=0):
+    available = shutil.disk_usage(directory).free
+    if available < RESERVE_BYTES + additional:
+        raise RuntimeError(
+            f"insufficient space on {directory}: {available} bytes available, "
+            f"need {additional} bytes plus {RESERVE_BYTES} reserved"
+        )
 
 
 def read(path):
@@ -24,9 +35,12 @@ def read(path):
 
 def unpack(stream, dest):
     """Accept regular files only. Never extract links, metadata or absolute paths."""
-    remaining = 512 * 1024 * 1024
+    require_space(dest, MAX_RELEASE_BYTES)
+    remaining = MAX_RELEASE_BYTES
     with tarfile.open(fileobj=stream, mode="r|gz") as archive:
-        for item in archive:
+        for count, item in enumerate(archive, 1):
+            if count > 10000:
+                raise ValueError("too many release entries")
             name = Path(item.name)
             if name.is_absolute() or ".." in name.parts:
                 raise ValueError("unsafe archive path")
@@ -39,6 +53,7 @@ def unpack(stream, dest):
                 "bin/pm-host", "release.json", "manifest.json"
             }:
                 raise ValueError("unexpected release entry")
+            require_space(dest, item.size)
             path = dest / name
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("xb") as out:
@@ -74,9 +89,34 @@ def preflight(path):
         raise RuntimeError("schema mismatch: require an approved migration before cutover")
     backups = BASE / "backups"
     backups.mkdir(mode=0o700, exist_ok=True)
+    size = subprocess.check_output(
+        ["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", database,
+         "-c", "SELECT pg_database_size(current_database())"], text=True
+    )
+    require_space(backups, int(size))
     snapshot = backups / f"{time.time_ns()}-{path.name}.dump"
-    subprocess.run(["pg_dump", "-Fc", "-f", snapshot, database], check=True)
-    subprocess.run(["pg_restore", "--list", snapshot], stdout=subprocess.DEVNULL, check=True)
+    # pg_database_size is a planning estimate. Bound actual writes too, including
+    # when PostgreSQL or another service consumes space during the dump.
+    with tempfile.TemporaryDirectory(dir=backups) as tmp:
+        pending = Path(tmp) / "pending.dump"
+        with pending.open("xb") as output, subprocess.Popen(
+            ["pg_dump", "-Fc", database], stdout=subprocess.PIPE
+        ) as dump:
+            try:
+                os.fchmod(output.fileno(), 0o600)
+                while chunk := dump.stdout.read(4 * 1024**2):
+                    require_space(backups, len(chunk))
+                    output.write(chunk)
+            except BaseException:
+                dump.kill()
+                raise
+            if dump.wait():
+                raise subprocess.CalledProcessError(dump.returncode, dump.args)
+            output.flush()
+            os.fsync(output.fileno())
+        subprocess.run(["pg_restore", "--list", pending], stdout=subprocess.DEVNULL, check=True)
+        require_space(backups)
+        pending.rename(snapshot)
 
 
 def switch(link, target):
@@ -164,6 +204,32 @@ def activate(component, target):
         raise
 
 
+def retention_report():
+    """Report only. Neither the SSH key nor the deployment job can request deletion."""
+    protected = set()
+    for link in ("host", "assets", "host-previous", "assets-previous"):
+        path = BASE / link
+        if path.is_symlink():
+            protected.add(path.resolve(strict=True))
+        elif path.exists() or link in ("host", "assets"):
+            raise RuntimeError(f"expected a symlink: {link}")
+
+    releases = [p for p in (BASE / "releases").iterdir()
+                if SHA.fullmatch(p.name) and not p.is_symlink() and p.is_dir()]
+    backups = [p for p in (BASE / "backups").glob("*.dump")
+               if re.fullmatch(r"[0-9]+-[a-f0-9]{40}\.dump", p.name)
+               and not p.is_symlink() and p.is_file()]
+    # Always retain the three newest of each, even if rollback links are older.
+    old = sorted(releases, key=lambda p: p.stat().st_mtime_ns, reverse=True)[3:]
+    dumps = sorted(backups, key=lambda p: int(p.name.split("-")[0]), reverse=True)[3:]
+    return {
+        "free_bytes": shutil.disk_usage(BASE).free,
+        "reserve_bytes": RESERVE_BYTES,
+        "review_releases": [p.name for p in old if p.resolve() not in protected],
+        "review_backups": [p.name for p in dumps],
+    }
+
+
 def receive(command, stream):
     host = BASE / "host"
     current = read(host / "release.json")["engine"]
@@ -183,7 +249,7 @@ def receive(command, stream):
     if action != "host" or previous != current:
         raise RuntimeError("unexpected command or production has advanced")
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
-        stage = Path(tmp) / "content"
+        stage = Path(tmp) / sha
         stage.mkdir()
         unpack(stream, stage)
         check_release(stage, sha)
@@ -193,10 +259,12 @@ def receive(command, stream):
             existing = {p.relative_to(target) for p in target.rglob("*") if p.is_file()}
             if files != existing or any((stage / p).read_bytes() != (target / p).read_bytes() for p in files):
                 raise RuntimeError("different files for existing release")
-        else:
+        # A failed schema check or incomplete backup must not leave a new release.
+        if current != sha:
+            preflight(stage)
+            require_space(target.parent)
+        if not target.exists():
             stage.rename(target)
-    if current != sha:
-        preflight(target)
     activate("host", target)
 
 
@@ -204,4 +272,7 @@ if __name__ == "__main__":
     os.umask(0o022)
     with (BASE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        receive(os.environ["SSH_ORIGINAL_COMMAND"], sys.stdin.buffer)
+        if sys.argv[1:] == ["--retention-report"] and "SSH_ORIGINAL_COMMAND" not in os.environ:
+            print(json.dumps(retention_report(), indent=2))
+        else:
+            receive(os.environ["SSH_ORIGINAL_COMMAND"], sys.stdin.buffer)
