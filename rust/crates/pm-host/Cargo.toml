@@ -19,7 +19,12 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+pm-worker = { path = "../pm-worker" }
 http-body-util.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tower.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+httpdate = "1"

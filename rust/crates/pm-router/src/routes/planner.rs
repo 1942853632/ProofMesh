@@ -26,10 +26,11 @@ use serde_json::{json, Map, Value};
 use std::time::Instant;
 
 use crate::error::ApiError;
-use crate::extract::{credentials, now_seconds};
+use crate::extract::{credentials, now_seconds, parse_pairs};
 use crate::routes::json_response;
 use crate::service::PlannerControlService;
 use crate::AppState;
+use std::collections::BTreeSet;
 
 const MAX_PLANNER_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -451,8 +452,13 @@ pub async fn update_task_policy(
     if let Err(err) = reject_unknown_keys(&map, UPDATE_POLICY_ALLOWED_KEYS) {
         return err.into_response();
     }
-    let needs_py_fallback = update_policy_needs_python_fallback(&map);
-    if needs_py_fallback && state.fallback().is_some() {
+    if update_policy_needs_python_fallback(&map) {
+        // Reject the entire update before applying any accompanying native fields.
+        if state.fallback().is_none() {
+            return ApiError::not_implemented("exploration_policy_unsupported")
+                .with_message("Exploration settings require a configured Python Host fallback")
+                .into_response();
+        }
         if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
             let ev =
                 CheckpointEvent::new("router", "planner_policy", "planner.policy_or_notice.done")
@@ -527,7 +533,6 @@ pub async fn update_task_policy(
                 .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
                 .task_id(Some(task_id_for_log.as_str()))
                 .member_id(actor.member_id.as_deref())
-                .anomaly_if(needs_py_fallback, "silent_drop_exploration_fields")
                 .detail_kv("action", json!("update_task_policy"))
                 .detail_kv("route", json!("native"));
                 tracing::info!(
@@ -806,6 +811,187 @@ pub async fn force_release_node(
         .await
     {
         Ok(res) => json_response(&json!(res)),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+/// `GET /api/admin/goldbach` -> `200 OK` (admin or Host token; #416 A).
+///
+/// Submission-gateway plan view: the goldbach operator controls plus the lean
+/// tasks eligible for submission, mirroring the retired `server.py` route.
+pub async fn gateway_plan(State(state): State<AppState>, request: Request) -> Response {
+    let planner = match require_planner_service(&state) {
+        Ok(svc) => svc,
+        Err(err) => return err.into_response(),
+    };
+    let auth = match planner
+        .authenticate(credentials(request.headers()), now_seconds())
+        .await
+    {
+        Ok(auth) => auth,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
+    if auth.instance_enabled.is_some() || !auth.is_host_admin() {
+        return ApiError::forbidden("admin role required").into_response();
+    }
+    match planner.goldbach_plan().await {
+        Ok(payload) => json_response(&payload),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+/// `GET /api/admin/goldbach/{gap}` -> `200 OK` (admin or Host token; #416 A).
+///
+/// Submission-gateway detail view. Query validation mirrors the retired
+/// `server.py` route: no query is fine, anything else must be exactly one
+/// `submit_format` in the known set, otherwise 400.
+pub async fn gateway_gap(
+    State(state): State<AppState>,
+    Path(gap): Path<String>,
+    request: Request,
+) -> Response {
+    if !pm_domain::is_goldbach_gap_id(&gap) {
+        return ApiError::bad_request("invalid gap id").into_response();
+    }
+    let submit_format = match parse_pairs(request.uri()) {
+        Ok(pairs) if pairs.is_empty() => None,
+        Ok(pairs) => {
+            let keys: BTreeSet<&str> = pairs.iter().map(|(key, _)| key.as_str()).collect();
+            let formats: Vec<String> = pairs
+                .iter()
+                .filter(|(key, _)| key == "submit_format")
+                .map(|(_, value)| value.clone())
+                .collect();
+            if keys.len() != 1
+                || !keys.contains("submit_format")
+                || formats.len() != 1
+                || !matches!(formats[0].as_str(), "source" | "kproof")
+            {
+                return ApiError::bad_request("invalid Goldbach submission format query")
+                    .into_response();
+            }
+            Some(formats.into_iter().next().expect("single format"))
+        }
+        Err(err) => return err.into_response(),
+    };
+    let planner = match require_planner_service(&state) {
+        Ok(svc) => svc,
+        Err(err) => return err.into_response(),
+    };
+    let auth = match planner
+        .authenticate(credentials(request.headers()), now_seconds())
+        .await
+    {
+        Ok(auth) => auth,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
+    if auth.instance_enabled.is_some() || !auth.is_host_admin() {
+        return ApiError::forbidden("admin role required").into_response();
+    }
+    match planner.goldbach_gap(&gap, submit_format.as_deref()).await {
+        Ok(payload) => json_response(&payload),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+/// `POST /api/admin/goldbach/report` -> `200 OK` (admin or Host token; #416 A).
+///
+/// Submission-gateway report intake: validates the payload against the retired
+/// `goldbach_host.gateway_report` contract and keeps the normalized report,
+/// mirroring the retired Host's `admin_settings.gateway_report` slot.
+pub async fn gateway_report(State(state): State<AppState>, request: Request) -> Response {
+    let planner = match require_planner_service(&state) {
+        Ok(svc) => svc,
+        Err(err) => return err.into_response(),
+    };
+    let auth = match planner
+        .authenticate(credentials(request.headers()), now_seconds())
+        .await
+    {
+        Ok(auth) => auth,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
+    if auth.instance_enabled.is_some() || !auth.is_host_admin() {
+        return ApiError::forbidden("admin role required").into_response();
+    }
+    let (_parts, _bytes, map) = match read_buffered_object(request).await {
+        Ok(tuple) => tuple,
+        Err(err) => return err.into_response(),
+    };
+    match planner.goldbach_report(Value::Object(map)).await {
+        Ok(payload) => json_response(&payload),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+/// `GET /api/tasks/{task_id}/credits` -> `200 OK` (any authenticated role; #416 A).
+///
+/// Submission-gateway credits view: the retired route admitted every
+/// authenticated role, so anonymous is the only rejection at this layer.
+pub async fn task_credits(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    request: Request,
+) -> Response {
+    let planner = match require_planner_service(&state) {
+        Ok(svc) => svc,
+        Err(err) => return err.into_response(),
+    };
+    if let Err(err) = planner
+        .authenticate(credentials(request.headers()), now_seconds())
+        .await
+    {
+        return ApiError::from(err).into_response();
+    }
+    match planner.goldbach_credits(&task_id).await {
+        Ok(payload) => json_response(&payload),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+/// `GET /api/tasks/{task_id}/certificate` -> `200 OK` (admin or planner; #416 A).
+///
+/// Certificate queue view. Query parity with the retired route: no query at
+/// all, or exactly one `download=1`; anything else is 400. Role and named
+/// planner membership are enforced inside the service (retired `_task`).
+pub async fn task_certificate(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    request: Request,
+) -> Response {
+    let planner = match require_planner_service(&state) {
+        Ok(svc) => svc,
+        Err(err) => return err.into_response(),
+    };
+    let auth = match planner
+        .authenticate(credentials(request.headers()), now_seconds())
+        .await
+    {
+        Ok(auth) => auth,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
+    if auth.instance_enabled.is_some() {
+        return ApiError::forbidden("planner role required").into_response();
+    }
+    let download = match parse_pairs(request.uri()) {
+        Ok(pairs) if pairs.is_empty() => false,
+        Ok(pairs) if pairs.len() == 1 && pairs[0].0 == "download" && pairs[0].1 == "1" => true,
+        Ok(_) => return ApiError::bad_request("invalid certificate query").into_response(),
+        Err(err) => return err.into_response(),
+    };
+    let viewer = pm_domain::CertificateViewer {
+        role_allowed: matches!(
+            auth.primary_role.as_deref(),
+            Some("admin") | Some("planner")
+        ),
+        is_admin: auth.primary_role.as_deref() == Some("admin"),
+        member_id: auth.member_id.clone(),
+    };
+    match planner
+        .goldbach_certificate(&task_id, download, &viewer)
+        .await
+    {
+        Ok(payload) => json_response(&payload),
         Err(err) => ApiError::from(err).into_response(),
     }
 }

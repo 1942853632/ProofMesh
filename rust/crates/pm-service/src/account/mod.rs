@@ -2,7 +2,11 @@
 //! and schema migration handover services.
 //!
 //! Strictly free of SQL and HTTP dependencies; orchestrates domain rules exclusively
-//! through `pm-data` repository traits.
+//! through `pm-data` repository traits. The [`device`] and [`web`] submodules use
+//! injected clients to talk to GitHub over HTTP.
+
+pub mod device;
+pub mod web;
 
 use pm_data::{AccountAdminRepository, DataError, SchemaMigrationRepository};
 use pm_domain::*;
@@ -302,6 +306,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         }
 
         Ok(ProverInstancesSnapshot {
+            goldbach_points: raw.goldbach_points,
             desired_count,
             max_instances: PROVER_MAX_INSTANCES,
             lease_limit: self.lease_limit,
@@ -355,7 +360,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
     pub async fn attach(
         &self,
         member_id: &str,
-        issuer_hash: &str,
+        issuer: ProverIssuer<'_>,
         slot: i32,
         now: f64,
     ) -> Result<ProverAttachResult, DomainError> {
@@ -365,14 +370,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         let default_agent = self.make_agent_id(member_id, 1)?;
         let agent_id = self
             .repo
-            .prover_attach(
-                member_id,
-                issuer_hash,
-                slot,
-                &default_agent,
-                &session_hash,
-                now,
-            )
+            .prover_attach(member_id, issuer, slot, &default_agent, &session_hash, now)
             .await
             .map_err(DataError::into_domain)?;
         Ok(ProverAttachResult { agent_id, token })
@@ -536,6 +534,70 @@ impl<R: AccountAdminRepository> InviteTokenService<R> {
             .map_err(DataError::into_domain)
     }
 
+    pub async fn join_github(
+        &self,
+        secret: &str,
+        input: GitHubJoinInput,
+        open_registration: bool,
+        reserved_members: &[String],
+        now: f64,
+    ) -> Result<GitHubMembership, DomainError> {
+        self.join(
+            secret,
+            input,
+            open_registration,
+            reserved_members,
+            now,
+            false,
+        )
+        .await
+    }
+
+    async fn join(
+        &self,
+        secret: &str,
+        input: GitHubJoinInput,
+        open_registration: bool,
+        reserved_members: &[String],
+        now: f64,
+        bind_only: bool,
+    ) -> Result<GitHubMembership, DomainError> {
+        if !secret.starts_with(GITHUB_WEB_TOKEN_PREFIX) && !secret.starts_with("pm_setup_") {
+            return Err(DomainError::Unauthorized("GitHub login required".into()));
+        }
+        let member_id = validate_member_id(&input.member_id)?;
+        if contains_proofmesh_secret(&member_id) {
+            return Err(DomainError::BadRequest(
+                "member_id cannot contain credentials".into(),
+            ));
+        }
+        // Normalize the requested subset only. The repository checks the grant
+        // against the existing membership and invitation in a single transaction.
+        let roles = if bind_only {
+            // Account requests are resolved against the actual invitation under lock.
+            input.roles
+        } else {
+            resolve_redeemed_roles("planner", Some(&input.roles))?.1
+        };
+        let code = input.code.trim();
+        let params = GitHubJoinParams {
+            bind_only,
+            session_hash: sha256_hex(secret),
+            code_hash: (!code.is_empty()).then(|| sha256_hex(code)),
+            open_registration,
+            member_id,
+            roles,
+            now,
+        };
+        self.repo
+            .join_github(&params, reserved_members)
+            .await
+            .map_err(|e| match e {
+                DataError::NotFound(msg) => DomainError::Forbidden(msg),
+                e => e.into_domain(),
+            })
+    }
+
     pub async fn redeem_invite(
         &self,
         input: RedeemInviteInput,
@@ -682,12 +744,24 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
         self
     }
 
-    pub async fn begin_oauth_flow(&self, now: f64) -> Result<StartedGitHubFlow, DomainError> {
+    pub async fn begin_oauth_flow(
+        &self,
+        next: &str,
+        now: f64,
+    ) -> Result<StartedGitHubFlow, DomainError> {
+        web::validate_next(next)?;
         let state = self.secrets.token_urlsafe(32)?;
         let verifier = self.secrets.token_urlsafe(48)?;
         let state_hash = sha256_hex(&state);
         self.repo
-            .create_github_flow(&state_hash, &verifier, now, now + GITHUB_FLOW_TTL_SECS)
+            // The verifier alphabet excludes newlines. Keep the return path
+            // in the same single-use TEXT record, never in GitHub's URL.
+            .create_github_flow(
+                &state_hash,
+                &format!("{verifier}\n{next}"),
+                now,
+                now + GITHUB_FLOW_TTL_SECS,
+            )
             .await
             .map_err(DataError::into_domain)?;
         let code_challenge = base64url_no_pad(&Sha256::digest(verifier.as_bytes()));
@@ -703,7 +777,7 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
         cookie_state: &str,
         code: &str,
         now: f64,
-    ) -> Result<String, DomainError> {
+    ) -> Result<(String, String), DomainError> {
         if state.is_empty()
             || cookie_state.is_empty()
             || !constant_time_eq(state, cookie_state)
@@ -716,8 +790,12 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
             .consume_github_flow(&sha256_hex(state), now)
             .await
             .map_err(DataError::into_domain)?;
-        verifier
-            .ok_or_else(|| DomainError::Forbidden("GitHub login expired or already used".into()))
+        let record = verifier
+            .ok_or_else(|| DomainError::Forbidden("GitHub login expired or already used".into()))?;
+        // Legacy flows stored only a verifier.
+        let (verifier, next) = record.split_once('\n').unwrap_or((&record, "/"));
+        web::validate_next(next)?;
+        Ok((verifier.into(), next.into()))
     }
 
     pub async fn create_web_session(
@@ -774,7 +852,7 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
         now: f64,
     ) -> Result<(), DomainError> {
         self.repo
-            .revoke_github_device(github_id, device_id, member_id, member_id, now)
+            .revoke_github_device(None, github_id, device_id, member_id, member_id, now)
             .await
             .map_err(DataError::into_domain)
     }
@@ -792,6 +870,21 @@ pub struct AdminControlService<R> {
 impl<R: AccountAdminRepository> AdminControlService<R> {
     pub fn new(repo: R) -> Self {
         Self { repo }
+    }
+
+    pub async fn promote_github_verifier(
+        &self,
+        actor: &str,
+        input: &PromoteGitHubVerifier,
+        now: f64,
+    ) -> Result<u64, DomainError> {
+        if input.github_id <= 0 || input.member_id.is_empty() {
+            return Err(DomainError::BadRequest("invalid GitHub membership".into()));
+        }
+        self.repo
+            .promote_github_verifier(actor, input, now)
+            .await
+            .map_err(DataError::into_domain)
     }
 
     pub async fn set_maintenance(
@@ -1026,12 +1119,15 @@ mod tests {
         assert_eq!(snap2.agents.len(), 2);
 
         // Attach slot 1
-        let attached = svc.attach("Ada", "issuer_hash_1", 1, 102.0).await.unwrap();
+        let attached = svc
+            .attach("Ada", ProverIssuer::Other("issuer_hash_1"), 1, 102.0)
+            .await
+            .unwrap();
         assert!(attached.token.starts_with(PROVER_SESSION_PREFIX));
 
         // Double attach while online -> Conflict
         let conflict = svc
-            .attach("Ada", "issuer_hash_2", 1, 110.0)
+            .attach("Ada", ProverIssuer::Other("issuer_hash_2"), 1, 110.0)
             .await
             .unwrap_err();
         assert!(matches!(conflict, DomainError::Conflict(_)));
@@ -1147,22 +1243,29 @@ mod tests {
         let repo = MockAccountRepo::new();
         let svc = GitHubAccountService::new(repo.clone()).with_secrets(FixedSecrets::new());
 
-        let started = svc.begin_oauth_flow(500.0).await.unwrap();
+        let started = svc.begin_oauth_flow("/", 500.0).await.unwrap();
+        // Reconstruct what the browser returns from an independent copy of
+        // the fixture. This also checks the state and PKCE verifier lengths.
+        let browser = FixedSecrets::new();
+        let callback_state = browser.token_urlsafe(32).unwrap();
+        let expected_verifier = browser.token_urlsafe(48).unwrap();
+        assert_eq!(started.state, callback_state);
         // State mismatch rejected
         assert!(matches!(
-            svc.consume_oauth_flow(&started.state, "wrong", "code123", 510.0)
+            svc.consume_oauth_flow(&callback_state, "wrong", "code123", 510.0)
                 .await
                 .unwrap_err(),
             DomainError::Forbidden(_)
         ));
         // Single-use consume succeeds once, second attempt fails
-        let verifier = svc
-            .consume_oauth_flow(&started.state, &started.state, "code123", 510.0)
+        let (verifier, next) = svc
+            .consume_oauth_flow(&callback_state, &started.state, "code123", 510.0)
             .await
             .unwrap();
-        assert!(!verifier.is_empty());
+        assert_eq!(verifier, expected_verifier);
+        assert_eq!(next, "/");
         assert!(matches!(
-            svc.consume_oauth_flow(&started.state, &started.state, "code123", 511.0)
+            svc.consume_oauth_flow(&callback_state, &started.state, "code123", 511.0)
                 .await
                 .unwrap_err(),
             DomainError::Forbidden(_)

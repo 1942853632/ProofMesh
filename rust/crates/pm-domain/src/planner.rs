@@ -10,6 +10,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const CATALOGUE_PAUSE_TAG: &str = "goldbach:catalogue-paused";
 
+/// Task-scoped viewer for the certificate queue read
+/// (`GET /api/tasks/<id>/certificate`, #416 A), mirroring the retired
+/// `certificates.py::_task` authorization: only `admin`/`planner` primary
+/// roles pass, and a named planner must own or co-plan the task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateViewer {
+    /// True when the primary role may read certificates at all.
+    pub role_allowed: bool,
+    /// True for the `admin` primary role: the membership check is skipped.
+    pub is_admin: bool,
+    /// Named planner identity for the owner/co-planner membership check.
+    pub member_id: Option<String>,
+}
+
 /// Gateway catalogue keyed by the Host task ID.
 pub type GoldbachCatalogue = BTreeMap<String, GoldbachCatalogueEntry>;
 
@@ -60,6 +74,15 @@ pub const MODEL_TIERS: &[&str] = &["S", "A", "B", "C"];
 pub struct RuntimeSettingRecord {
     pub name: String,
     pub value_json: String,
+    pub version: i64,
+}
+
+/// An operator-owned boolean setting, including its durable edit version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSetting {
+    pub value: bool,
+    pub startup: bool,
+    pub overridden: bool,
     pub version: i64,
 }
 
@@ -286,6 +309,15 @@ pub struct ForceReleaseNodeResult {
     pub status: String,
     pub released: bool,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveFailureAggregateResult {
+    pub aggregate_id: i64,
+    pub status: String,
+    pub reason: String,
+    pub resumed_node_ids: Vec<String>,
+    pub skipped_manual_pause_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

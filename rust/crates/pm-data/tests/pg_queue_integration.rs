@@ -6,6 +6,8 @@
 //! - Rust `db-load` namespace protection (existing `pm_bench_*` untouched) + real benchmark run
 
 use pm_data::bench::run_db_load;
+#[path = "common/bootstrap.rs"]
+mod bootstrap;
 use pm_data::{
     queue_channel_for_schema, DataError, DbLoadConfig, DbLoadWorkload, LeaseReclaimer,
     PgPoolConfig, PgPoolHandle, PgQueueNotifier, PgRepositories, VerifierQueueRepository,
@@ -14,29 +16,8 @@ use pm_domain::*;
 use sqlx::Row;
 use std::collections::HashSet;
 use std::env;
-use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
-
-fn bootstrap_schema(dsn: &str, schema: &str) {
-    const BOOTSTRAP: &str = "
-import os, sys
-from proofmesh.db import ProofMeshDB
-ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
-";
-    let status =
-        Command::new(env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("PROOFMESH_DATABASE_URL", dsn)
-            .arg("-c")
-            .arg(BOOTSTRAP)
-            .arg(schema)
-            .status()
-            .expect("launch Python schema bootstrapper");
-    assert!(status.success(), "canonical schema bootstrap failed");
-}
 
 // Hold the worker's job write open at the lease boundary. The reclaimer sees the
 // old committed expiry, while the worker began before the lease expired.
@@ -1467,15 +1448,18 @@ async fn postgres_phase2_queue_and_bench_contract() {
 
     let dsn_for_task = dsn.clone();
     let schema_for_task = schema.clone();
-    let result = tokio::spawn(async move {
-        bootstrap_schema(&dsn_for_task, &schema_for_task);
-        exercise_pg_phase2(&dsn_for_task, &schema_for_task).await;
-        exercise_db_load(&dsn_for_task).await;
-        eprintln!(
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task))
+                .await;
+            exercise_pg_phase2(&dsn_for_task, &schema_for_task).await;
+            exercise_db_load(&dsn_for_task).await;
+            eprintln!(
             "Verified PostgreSQL 16 Phase 2 queue, NOTIFY, reclaim, and db-load ({schema_for_task})"
         );
-    })
-    .await;
+        }))
+        .await;
 
     sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
         .execute(admin.pool())
@@ -1510,12 +1494,115 @@ async fn postgres_claim_respects_trust_tier() {
 
     let dsn_for_task = dsn.clone();
     let schema_for_task = schema.clone();
-    let result = tokio::spawn(async move {
-        bootstrap_schema(&dsn_for_task, &schema_for_task);
-        exercise_trust_tier_claim(&dsn_for_task, &schema_for_task).await;
-        eprintln!("Verified trust-tier claim gating ({schema_for_task})");
-    })
-    .await;
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task))
+                .await;
+            exercise_trust_tier_claim(&dsn_for_task, &schema_for_task).await;
+            eprintln!("Verified trust-tier claim gating ({schema_for_task})");
+        }))
+        .await;
+
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_claim_respects_worker_capacity_under_contention() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!("Skipping worker-capacity claim contract (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!("pm_cap_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+
+    let dsn_for_task = dsn.clone();
+    let schema_for_task = schema.clone();
+    let local = tokio::task::LocalSet::new();
+    let result = local.run_until(local.spawn_local(async move {
+        bootstrap::migrate(&PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task)).await;
+        let pool = PgPoolHandle::connect(&PgPoolConfig {
+            max_connections: 4,
+            acquire_timeout: Duration::from_secs(10),
+            statement_timeout: Some(Duration::from_secs(15)),
+            ..PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task)
+        })
+        .await
+        .unwrap();
+        let repo = PgRepositories::new(pool.clone())
+            .with_notify_channel(queue_channel_for_schema(Some(&schema_for_task)));
+
+        sqlx::query(
+            "INSERT INTO verifier_workers(worker_id, trusted, member_id, backend, max_concurrency, last_heartbeat_at)
+             VALUES ('worker-cap', 1, 'ada', 'lean', 1, 100.0)",
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at)
+             VALUES ('job-cap-1', 'L1', 'lean', 'QUEUED', 'first', 100.0),
+                    ('job-cap-2', 'L1', 'lean', 'QUEUED', 'second', 101.0)",
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        let mut req = ClaimVerificationJobRequest {
+            caller_trusted: true,
+            worker_id: "worker-cap".into(),
+            worker_member_id: Some("ada".into()),
+            backend: "lean".into(),
+            kinds: vec!["L1".into()],
+            lease_ttl_seconds: 60.0,
+            now: 200.0,
+            ..Default::default()
+        };
+        let (first, second) = tokio::join!(
+            repo.claim_verification_job(&req),
+            repo.claim_verification_job(&req),
+        );
+        assert_ne!(first.unwrap().is_some(), second.unwrap().is_some());
+        let (active_jobs, claimed_jobs, queued_jobs): (i32, i64, i64) = sqlx::query_as(
+            "SELECT w.active_jobs,
+                    (SELECT count(*) FROM verification_jobs WHERE status = 'CLAIMED'),
+                    (SELECT count(*) FROM verification_jobs WHERE status = 'QUEUED')
+             FROM verifier_workers w WHERE w.worker_id = 'worker-cap'",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        assert_eq!((active_jobs, claimed_jobs, queued_jobs), (1, 1, 1));
+
+        // A delayed heartbeat can report zero after a claim committed.
+        sqlx::query("UPDATE verifier_workers SET active_jobs = 0 WHERE worker_id = 'worker-cap'")
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        req.now = 259.0;
+        assert!(repo.claim_verification_job(&req).await.unwrap().is_none());
+        req.now = 260.0;
+        assert!(repo.claim_verification_job(&req).await.unwrap().is_some());
+        pool.close().await;
+    })).await;
 
     sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
         .execute(admin.pool())
@@ -1575,6 +1662,88 @@ async fn exercise_trust_tier_claim(dsn: &str, schema: &str) {
         tx.commit().await.unwrap();
     }
 
+    let mut participant = ClaimVerificationJobRequest {
+        worker_id: "w-draft".into(),
+        worker_member_id: Some("bob".into()),
+        backend: "lean".into(),
+        only_own: true,
+        drafts_only: true,
+        lease_ttl_seconds: 60.0,
+        now: 200.0,
+        ..Default::default()
+    };
+    sqlx::query(
+        "UPDATE verification_jobs SET preferred_member_id='ada', submission_member_id='ada',
+                 submission_operation='verify_draft' WHERE job_id='vj-draft'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    assert!(repo
+        .claim_verification_job(&participant)
+        .await
+        .unwrap()
+        .is_none());
+    participant.only_own = false;
+    participant.participant_shared_drafts = true;
+    assert!(repo
+        .claim_verification_job(&participant)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query(
+        "UPDATE verifier_workers SET selfcheck_interval=60, capabilities=$1, selfcheck_state=$2
+                 WHERE worker_id='w-draft'",
+    )
+    .bind(serde_json::json!({"participant_shared_drafts":true,"only_own":false}).to_string())
+    .bind(
+        serde_json::json!({"L1":{"ok":true,"due_at":300},"L1_MATHLIB":{"ok":true,"due_at":210}})
+            .to_string(),
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    participant.now = 211.0;
+    assert!(repo
+        .claim_verification_job(&participant)
+        .await
+        .unwrap()
+        .is_none());
+    participant.now = 200.0;
+    sqlx::query("UPDATE tasks SET dispatch_enabled=0 WHERE task_id='t-tt'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(repo
+        .claim_verification_job(&participant)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query("UPDATE tasks SET dispatch_enabled=1 WHERE task_id='t-tt'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.claim_verification_job(&participant)
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id,
+        "vj-draft"
+    );
+    assert!(repo
+        .claim_verification_job(&participant)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier)
+                 VALUES('vj-own','L1','lean','example : True := trivial',100.0,'DRAFT')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
     // Untrusted worker: only the DRAFT-tier job is claimable.
     let draft = repo
         .claim_verification_job(&ClaimVerificationJobRequest {
@@ -1589,7 +1758,7 @@ async fn exercise_trust_tier_claim(dsn: &str, schema: &str) {
         .await
         .unwrap()
         .expect("untrusted worker must still claim DRAFT-tier jobs");
-    assert_eq!(draft.job_id, "vj-draft");
+    assert_eq!(draft.job_id, "vj-own");
     assert!(
         repo.claim_verification_job(&ClaimVerificationJobRequest {
             caller_trusted: true,

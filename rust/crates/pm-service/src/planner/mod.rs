@@ -5,7 +5,7 @@
 
 use pm_data::{DataError, PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // ---------------------------------------------------------------------------
 // 1. Runtime settings & Goldbach policy service (#336 — goldbach_policy.py)
@@ -67,80 +67,7 @@ impl<R: RuntimeSettingsRepository> RuntimeSettingsService<R> {
             .await
             .map_err(DataError::into_domain)?;
 
-        let (registered, pool_version, focus_limit, candidates) = match rows.get("pool") {
-            Some(rec) => {
-                let val: serde_json::Value = serde_json::from_str(&rec.value_json)
-                    .map_err(|e| DomainError::Internal(format!("corrupt pool JSON: {e}")))?;
-                let limit = val
-                    .get("focus_limit")
-                    .and_then(|v| v.as_i64())
-                    .map_or(default_limit, |n| n as i32);
-                let ids = val
-                    .get("ids")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|item| item.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                (true, rec.version, limit, ids)
-            }
-            None => (false, 0, default_limit, Vec::new()),
-        };
-
-        let default_policy = GoldbachPolicyValue {
-            enabled: true,
-            focus_limit,
-            mode: "auto".into(),
-            task_ids: Vec::new(),
-        };
-
-        let (version, saved_obj) = match rows.get("policy") {
-            Some(rec) => {
-                let obj: serde_json::Map<String, serde_json::Value> =
-                    serde_json::from_str(&rec.value_json)
-                        .map_err(|e| DomainError::Internal(format!("corrupt policy JSON: {e}")))?;
-                (rec.version, obj)
-            }
-            None => (0, serde_json::Map::new()),
-        };
-
-        let overridden = !saved_obj.is_empty();
-        let value = GoldbachPolicyValue {
-            enabled: saved_obj
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(default_policy.enabled),
-            focus_limit: saved_obj
-                .get("focus_limit")
-                .and_then(|v| v.as_i64())
-                .map_or(default_policy.focus_limit, |n| n as i32),
-            mode: saved_obj
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .map_or_else(|| default_policy.mode.clone(), String::from),
-            task_ids: saved_obj
-                .get("task_ids")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| item.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_else(|| default_policy.task_ids.clone()),
-        };
-
-        Ok(GoldbachPolicySnapshot {
-            editable: true,
-            version,
-            pool_version,
-            registered,
-            candidates,
-            default: default_policy,
-            value,
-            overridden,
-        })
+        pm_domain::goldbach_policy::snapshot(&rows, default_limit)
     }
 
     /// Update Goldbach policy with optimistic version CAS, mirroring `goldbach_policy.py::update`.
@@ -150,58 +77,114 @@ impl<R: RuntimeSettingsRepository> RuntimeSettingsService<R> {
         expected_version: Option<i64>,
         new_value: Option<&GoldbachPolicyValue>,
     ) -> Result<GoldbachPolicySnapshot, DomainError> {
-        let current = self.goldbach_policy_snapshot(3).await?;
-        if expected != &current.value || expected_version.is_some_and(|v| v != current.version) {
-            return Err(DomainError::Conflict(
-                "攻关配置已更新，请重新载入后再保存".into(),
-            ));
-        }
-        let payload = match new_value {
-            None => "{}".to_string(),
-            Some(v) => {
-                if !matches!(v.mode.as_str(), "auto" | "manual") {
-                    return Err(DomainError::BadRequest("无效的攻关开关或选题方式".into()));
-                }
-                if !(1..=100).contains(&v.focus_limit) {
-                    return Err(DomainError::BadRequest(
-                        "同时攻关题数应为 1 到 100 的整数".into(),
-                    ));
-                }
-                let unique: BTreeSet<&str> = v.task_ids.iter().map(String::as_str).collect();
-                if unique.len() != v.task_ids.len() {
-                    return Err(DomainError::BadRequest("请填写不重复的候选题号".into()));
-                }
-                if !current.registered && v.task_ids.iter().any(|id| !is_goldbach_gap_id(id)) {
-                    return Err(DomainError::BadRequest("请填写有效的 Goldbach 题号".into()));
-                }
-                if current.registered {
-                    let allowed: BTreeSet<&str> = current
-                        .candidates
-                        .iter()
-                        .chain(current.value.task_ids.iter())
-                        .map(String::as_str)
-                        .collect();
-                    if v.task_ids.iter().any(|id| !allowed.contains(id.as_str())) {
-                        return Err(DomainError::BadRequest(
-                            "请选择候选池内的题号，每题只填一次".into(),
-                        ));
-                    }
-                }
-                if v.enabled && v.mode == "manual" && v.task_ids.is_empty() {
-                    return Err(DomainError::BadRequest(
-                        "启用手动选题时请至少选择一道题".into(),
-                    ));
-                }
-                serde_json::to_string(v)
-                    .map_err(|e| DomainError::Internal(format!("serialize policy: {e}")))?
-            }
-        };
+        use pm_domain::goldbach_policy::{validate_update, DEFAULT_FOCUS_LIMIT};
+        let current = self.goldbach_policy_snapshot(DEFAULT_FOCUS_LIMIT).await?;
+        let update = validate_update(
+            &current,
+            expected,
+            expected_version,
+            &serde_json::json!(new_value),
+        )?;
+        let payload = update.changes.to_string();
         self.repo
             .save_runtime_setting_cas("policy", current.version, &payload)
             .await
             .map_err(DataError::into_domain)?;
-        self.goldbach_policy_snapshot(3).await
+        self.goldbach_policy_snapshot(DEFAULT_FOCUS_LIMIT).await
     }
+}
+
+/// Operator controls are distinct from gateway-owned rows in `runtime_settings`.
+const PLANNER_CAN_CREATE_TASKS: &str = "planner_can_create_tasks";
+
+pub struct AdminSettingsService<R> {
+    repo: R,
+    startup: bool,
+}
+
+impl<R: RuntimeSettingsRepository> AdminSettingsService<R> {
+    pub fn new(repo: R, planner_can_create_tasks: bool) -> Self {
+        Self {
+            repo,
+            startup: planner_can_create_tasks,
+        }
+    }
+
+    pub async fn planner_permission(&self) -> Result<AdminSetting, DomainError> {
+        planner_permission(&self.repo, self.startup).await
+    }
+
+    pub async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError> {
+        Ok(BTreeMap::from([(
+            PLANNER_CAN_CREATE_TASKS.into(),
+            self.planner_permission().await?,
+        )]))
+    }
+
+    pub async fn set(
+        &self,
+        name: &str,
+        expected: i64,
+        value: &serde_json::Value,
+    ) -> Result<AdminSetting, DomainError> {
+        if name != PLANNER_CAN_CREATE_TASKS || expected < 0 {
+            return Err(DomainError::BadRequest(
+                "unknown operator setting or invalid version".into(),
+            ));
+        }
+        let override_value: Option<bool> = match value {
+            serde_json::Value::Bool(b) => Some(*b),
+            serde_json::Value::Null => None,
+            _ => {
+                return Err(DomainError::BadRequest(
+                    "planner_can_create_tasks requires a boolean".into(),
+                ))
+            }
+        };
+        if override_value.is_none() {
+            let current = self.planner_permission().await?;
+            if current.version == expected && !current.overridden {
+                return Ok(current);
+            }
+        }
+        // A JSON null restores the process startup value while retaining the CAS generation.
+        let record = self
+            .repo
+            .save_runtime_setting_cas(name, expected, &value.to_string())
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(AdminSetting {
+            value: override_value.unwrap_or(self.startup),
+            startup: self.startup,
+            overridden: override_value.is_some(),
+            version: record.version,
+        })
+    }
+}
+
+async fn planner_permission<R: RuntimeSettingsRepository>(
+    repo: &R,
+    startup: bool,
+) -> Result<AdminSetting, DomainError> {
+    let row = repo
+        .read_runtime_setting(PLANNER_CAN_CREATE_TASKS)
+        .await
+        .map_err(DataError::into_domain)?;
+    let (value, version) = match row {
+        Some(row) => (
+            serde_json::from_str::<Option<bool>>(&row.value_json).map_err(|_| {
+                DomainError::Internal("invalid stored planner_can_create_tasks".into())
+            })?,
+            row.version,
+        ),
+        None => (None, 0),
+    };
+    Ok(AdminSetting {
+        value: value.unwrap_or(startup),
+        startup,
+        overridden: value.is_some(),
+        version,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -244,14 +227,20 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         &self,
         actor: &PlannerActor,
         input: CreateTaskInput,
-    ) -> Result<TaskPolicyMetadata, DomainError> {
+    ) -> Result<TaskPolicyMetadata, DomainError>
+    where
+        R: RuntimeSettingsRepository,
+    {
         if !matches!(actor.role.as_str(), "planner" | "admin") {
             return Err(DomainError::Forbidden("planner role required".into()));
         }
         let mut owner_planner = input.owner_planner.clone();
         if actor.role == "planner" {
             if let Some(member) = actor.member_id.as_deref() {
-                if !self.planner_can_create_tasks {
+                if !planner_permission(&self.repo, self.planner_can_create_tasks)
+                    .await?
+                    .value
+                {
                     return Err(DomainError::Forbidden(
                         "planner task creation disabled by host".into(),
                     ));
@@ -502,6 +491,28 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .await
     }
 
+    pub async fn resolve_failure_aggregate(
+        &self,
+        actor: &PlannerActor,
+        aggregate_id: i64,
+        reason: &str,
+        now: f64,
+    ) -> Result<ResolveFailureAggregateResult, DomainError> {
+        if aggregate_id < 1 {
+            return Err(DomainError::BadRequest(
+                "aggregate_id must be positive".into(),
+            ));
+        }
+        if reason.len() > 512 {
+            return Err(DomainError::BadRequest(
+                "invalid reason (maximum 512 bytes)".into(),
+            ));
+        }
+        self.repo
+            .resolve_failure_aggregate(actor, aggregate_id, &clean_planner_text(reason), now)
+            .await
+    }
+
     pub async fn reject_replan_proposal(
         &self,
         actor: &PlannerActor,
@@ -637,6 +648,40 @@ mod tests {
         assert!(updated.overridden);
         assert_eq!(updated.value.mode, "manual");
         assert_eq!(updated.value.focus_limit, 4);
+    }
+
+    #[tokio::test]
+    async fn restored_admin_setting_retains_version_across_recreation() {
+        let repo = MockPlannerRepo::new();
+        let svc = AdminSettingsService::new(repo.clone(), true);
+        let key = PLANNER_CAN_CREATE_TASKS;
+        let initial = svc.set(key, 0, &serde_json::Value::Null).await.unwrap();
+        assert_eq!(initial.version, 0);
+        let first = svc.set(key, 0, &false.into()).await.unwrap();
+        let restored = svc
+            .set(key, first.version, &serde_json::Value::Null)
+            .await
+            .unwrap();
+        assert!(restored.value && !restored.overridden);
+        assert_eq!(
+            svc.set(key, restored.version, &serde_json::Value::Null)
+                .await
+                .unwrap(),
+            restored
+        );
+        let restarted = AdminSettingsService::new(repo, false);
+        assert!(!restarted.planner_permission().await.unwrap().value);
+        let replacement = restarted
+            .set(key, restored.version, &true.into())
+            .await
+            .unwrap();
+        for value in [false.into(), serde_json::Value::Null] {
+            assert!(matches!(
+                restarted.set(key, first.version, &value).await,
+                Err(DomainError::Conflict(_))
+            ));
+        }
+        assert_eq!(restarted.planner_permission().await.unwrap(), replacement);
     }
 
     #[tokio::test]

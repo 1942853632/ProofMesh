@@ -1,20 +1,12 @@
 //! Real PostgreSQL 16 integration contract for Phase 2 `VerifierWorkerRepository` (#347).
 
 use pm_data::{
-    queue_channel_for_schema, DataError, MetricsRepository, PgPoolConfig, PgPoolHandle,
-    PgRepositories, VerifierWorkerRepository,
+    queue_channel_for_schema, DataError, LeaseReclaimer, MetricsRepository, PgPoolConfig,
+    PgPoolHandle, PgRepositories, VerifierWorkerRepository,
 };
 use pm_domain::*;
 use serde_json::json;
-use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-const BOOTSTRAP: &str = "
-import os, sys
-from proofmesh.db import ProofMeshDB
-ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
-";
 
 fn test_dsn() -> Option<String> {
     let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
@@ -27,25 +19,6 @@ fn test_dsn() -> Option<String> {
     }
 }
 
-fn bootstrap_schema(dsn: &str, schema: &str) {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let python = std::env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());
-    let output = Command::new(python)
-        .current_dir(root)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PROOFMESH_DATABASE_URL", dsn)
-        .arg("-c")
-        .arg(BOOTSTRAP)
-        .arg(schema)
-        .output()
-        .expect("launch python canonical schema bootstrap");
-    assert!(
-        output.status.success(),
-        "bootstrap failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[tokio::test]
 async fn postgres_verifier_worker_repository_contract() {
     let Some(dsn) = test_dsn() else {
@@ -56,7 +29,13 @@ async fn postgres_verifier_worker_repository_contract() {
         .unwrap_or_default()
         .as_nanos();
     let schema = format!("pm_w2_{}_{}", std::process::id(), nanos % 1_000_000_000);
-    bootstrap_schema(&dsn, &schema);
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    admin.close().await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
@@ -66,6 +45,13 @@ async fn postgres_verifier_worker_repository_contract() {
     })
     .await
     .expect("connect test schema");
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
     let repo = PgRepositories::new(pool.clone())
         .with_notify_channel(queue_channel_for_schema(Some(&schema)));
 
@@ -96,6 +82,37 @@ async fn postgres_verifier_worker_repository_contract() {
     assert_eq!(rec.hardware.as_ref().unwrap()["cpu"]["model"], "EPYC");
     assert_eq!(rec.hardware_at, Some(now));
     assert!(rec.trusted);
+
+    // A reclaimer racing an upload must skip the owner's staging area. Once the
+    // heartbeat releases the lock, each tick removes at most 256 expired pages.
+    sqlx::query("INSERT INTO verifier_inventory_parts(worker_id,batch_id,part,total,backend,trusted,inventory,expires_at)
+        SELECT 'w-pg-1','abandoned',n,256,'lean',1,'{}',CASE WHEN n=257 THEN $1::double precision+10 ELSE $1 END
+        FROM generate_series(0,257) n")
+        .bind(now).execute(pool.pool()).await.unwrap();
+    let mut upload = pool.begin_read_write().await.unwrap();
+    sqlx::query("SELECT 1 FROM verifier_worker_owners WHERE worker_id='w-pg-1' FOR UPDATE")
+        .execute(&mut *upload)
+        .await
+        .unwrap();
+    let remaining = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM verifier_inventory_parts WHERE worker_id='w-pg-1'",
+        )
+        .fetch_one(pool.pool())
+    };
+    assert!(repo.reclaim_if_leader(now).await.unwrap().acquired_lock);
+    assert_eq!(remaining().await.unwrap(), 258);
+    upload.commit().await.unwrap();
+    assert!(repo.reclaim_if_leader(now).await.unwrap().acquired_lock);
+    assert_eq!(remaining().await.unwrap(), 2);
+    assert!(repo.reclaim_if_leader(now).await.unwrap().acquired_lock);
+    assert_eq!(remaining().await.unwrap(), 1);
+    let surviving: i32 =
+        sqlx::query_scalar("SELECT part FROM verifier_inventory_parts WHERE worker_id='w-pg-1'")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(surviving, 257);
 
     // The service sanitizer rejects a NUL in a whitelisted text field before
     // constructing the repository request, so JSONB never receives it.
@@ -291,6 +308,16 @@ async fn postgres_verifier_worker_repository_contract() {
         Some((2, 3))
     );
 
+    let job = repo
+        .get_verification_job_context("vj_budget")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.kind, "L1");
+    assert_eq!(job.backend, "lean");
+    assert_eq!(job.memory_tier, "8g");
+    assert_eq!(job.replica_count, 0);
+
     // 6. Read-only Prometheus metrics snapshot query against real PG 16 schema.
     sqlx::query(
         "INSERT INTO proofmesh_metrics(name, labels, value)
@@ -312,6 +339,8 @@ async fn postgres_verifier_worker_repository_contract() {
             && (c.value - 4.0).abs() < f64::EPSILON
     }));
 
+    inventory_final_page_is_retryable_after_rollback(&repo, now).await;
+
     // Clean teardown of disposable test schema.
     pool.close().await;
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
@@ -322,4 +351,56 @@ async fn postgres_verifier_worker_repository_contract() {
         .await
         .expect("drop test schema");
     admin.close().await;
+}
+
+async fn inventory_final_page_is_retryable_after_rollback(repo: &PgRepositories, now: f64) {
+    let batch = "ab".repeat(16);
+    let page = |index, module: &str| UpsertWorkerHeartbeat {
+        worker_id: "inventory-retry".into(),
+        member_id: Some("alice".into()),
+        trusted: true,
+        backend: "lean".into(),
+        worker_version: "3.0.0".into(),
+        max_concurrency: 1,
+        active_jobs: 0,
+        memory_tier: "8g".into(),
+        available_memory_bytes: None,
+        capabilities_json:
+            json!({"modules":[module], "inventory_batch": {"id":batch,"index":index,"total":2}})
+                .to_string(),
+        hardware: None,
+        hardware_at: None,
+        now,
+    };
+    let accepted = |_| Ok(pm_data::HeartbeatTransition::default());
+    let first = page(0, "A");
+    let last = page(1, "B");
+    let (pending, ack) = repo
+        .transition_worker_heartbeat(&first, Some("one"), &accepted)
+        .await
+        .unwrap();
+    assert_eq!(ack["inventory_batch"], batch);
+    assert_eq!(pending.last_heartbeat_at, 0.0);
+    assert!(matches!(
+        repo.transition_worker_heartbeat(&last, Some("two"), &accepted)
+            .await,
+        Err(DataError::Conflict(_))
+    ));
+    let fail = |_| Err(DataError::Unavailable("synthetic callback failure".into()));
+    assert!(matches!(
+        repo.transition_worker_heartbeat(&last, Some("one"), &fail)
+            .await,
+        Err(DataError::Unavailable(_))
+    ));
+    let (published, _) = repo
+        .transition_worker_heartbeat(&last, Some("one"), &accepted)
+        .await
+        .unwrap();
+    let caps: serde_json::Value = serde_json::from_str(&published.capabilities_json).unwrap();
+    assert_eq!(caps["modules"], json!(["A", "B"]));
+    assert!(matches!(
+        repo.transition_worker_heartbeat(&last, Some("one"), &accepted)
+            .await,
+        Err(DataError::Conflict(_))
+    ));
 }

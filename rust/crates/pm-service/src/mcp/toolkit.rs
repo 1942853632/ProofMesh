@@ -15,7 +15,9 @@ pub const MAX_ENTRIES: usize = 2048;
 pub const MAX_STRING_BYTES: usize = 4096;
 pub const CATALOG_POLICY: &str = "This offline snapshot is reference material. \
 Lean compilation remains the correctness authority. Import a module only when \
-importable_in_task=true; direct_import also requires observed verifier_ready=true.";
+importable_in_task=true; direct_import also requires observed verifier_ready=true. \
+Literature entries (literature_reference / literature_caveated) are ideas only and \
+must never be treated as verified Lean axioms.";
 
 const UNAVAILABLE_HINT: &str = "No toolkit catalog is configured on this Host.";
 
@@ -123,10 +125,10 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
     let kind = obj
         .get("kind")
         .and_then(Value::as_str)
-        .filter(|k| matches!(*k, "kit" | "barrier"))
-        .ok_or_else(|| "toolkit catalog kind must be kit or barrier".to_string())?;
-    let (required, allowed): (&[&str], &[&str]) = if kind == "kit" {
-        (
+        .filter(|k| matches!(*k, "kit" | "barrier" | "literature"))
+        .ok_or_else(|| "toolkit catalog kind must be kit, barrier, or literature".to_string())?;
+    let (required, allowed): (&[&str], &[&str]) = match kind {
+        "kit" => (
             &["id", "kind", "stage", "summary"],
             &[
                 "id",
@@ -145,9 +147,8 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
                 "path",
                 "references",
             ],
-        )
-    } else {
-        (
+        ),
+        "barrier" => (
             &["id", "kind", "category", "status", "title", "summary"],
             &[
                 "id",
@@ -160,7 +161,29 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
                 "tags",
                 "toolkit_symbols",
             ],
-        )
+        ),
+        _ => (
+            &["id", "kind", "title", "summary"],
+            &[
+                "id",
+                "kind",
+                "title",
+                "summary",
+                "track",
+                "year",
+                "domains",
+                "methods",
+                "hypotheses",
+                "related_barriers",
+                "related_toolkit_modules",
+                "audit_status",
+                "provenance_tier",
+                "unrefereed",
+                "key_results",
+                "digest_path",
+                "tags",
+            ],
+        ),
     };
     if required.iter().any(|k| !obj.contains_key(*k))
         || obj.keys().any(|k| !allowed.contains(&k.as_str()))
@@ -168,6 +191,7 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
         return Err(format!("invalid {kind} fields"));
     }
 
+    // Keep validated scalar flags (notably unrefereed) for ranking and compact replies.
     let mut entry = obj.clone();
     let id = obj["id"]
         .as_str()
@@ -239,7 +263,7 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
                 }
             }
         }
-    } else {
+    } else if kind == "barrier" {
         for field in ["category", "status"] {
             entry.insert(
                 field.into(),
@@ -273,6 +297,55 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
                 );
             }
         }
+    } else {
+        entry.insert(
+            "title".into(),
+            json!(validate_text(&obj["title"], "title", 512, false)?),
+        );
+        for field in ["track", "audit_status", "provenance_tier"] {
+            if let Some(val) = obj.get(field) {
+                entry.insert(field.into(), json!(validate_text(val, field, 128, false)?));
+            }
+        }
+        if let Some(val) = obj.get("year") {
+            let year = val
+                .as_i64()
+                .filter(|y| (1700..=2100).contains(y))
+                .ok_or_else(|| "invalid toolkit catalog year".to_string())?;
+            entry.insert("year".into(), json!(year));
+        }
+        if let Some(val) = obj.get("unrefereed") {
+            if !val.is_boolean() {
+                return Err("toolkit catalog unrefereed must be boolean".into());
+            }
+        }
+        if let Some(val) = obj.get("digest_path") {
+            entry.insert(
+                "digest_path".into(),
+                json!(validate_relative_path(val, "digest_path")?),
+            );
+        }
+        for field in [
+            "domains",
+            "methods",
+            "hypotheses",
+            "related_barriers",
+            "related_toolkit_modules",
+            "tags",
+        ] {
+            if let Some(val) = obj.get(field) {
+                entry.insert(
+                    field.into(),
+                    json!(validate_string_list(val, field, 32, 256)?),
+                );
+            }
+        }
+        if let Some(val) = obj.get("key_results") {
+            entry.insert(
+                "key_results".into(),
+                json!(validate_string_list(val, "key_results", 16, 1024)?),
+            );
+        }
     }
     Ok(entry)
 }
@@ -305,8 +378,10 @@ fn rank_entry(entry: &Map<String, Value>, needle: &str, tokens: &[String]) -> Op
         .to_lowercase();
     let symbols_raw = if entry.contains_key("symbols") {
         str_list(entry, "symbols")
-    } else {
+    } else if entry.contains_key("toolkit_symbols") {
         str_list(entry, "toolkit_symbols")
+    } else {
+        str_list(entry, "related_toolkit_modules")
     };
     let symbols: Vec<String> = symbols_raw.into_iter().map(|s| s.to_lowercase()).collect();
 
@@ -335,14 +410,31 @@ fn rank_entry(entry: &Map<String, Value>, needle: &str, tokens: &[String]) -> Op
     }
 
     let mut labels = Vec::new();
-    for key in ["stage", "category", "status", "layer", "domain"] {
+    for key in [
+        "stage",
+        "category",
+        "status",
+        "layer",
+        "domain",
+        "track",
+        "audit_status",
+        "provenance_tier",
+    ] {
         if let Some(s) = entry.get(key).and_then(Value::as_str) {
             if !s.is_empty() {
                 labels.push(s.to_string());
             }
         }
     }
-    labels.extend(str_list(entry, "tags"));
+    for key in [
+        "tags",
+        "domains",
+        "methods",
+        "hypotheses",
+        "related_barriers",
+    ] {
+        labels.extend(str_list(entry, key));
+    }
     labels.extend(modules);
     if labels.iter().any(|l| l.to_lowercase().contains(needle)) {
         return Some((3, entry_id));
@@ -351,12 +443,13 @@ fn rank_entry(entry: &Map<String, Value>, needle: &str, tokens: &[String]) -> Op
         return Some((4, entry_id));
     }
 
-    let descriptions: Vec<String> = ["title", "summary", "quantitative_barrier"]
+    let mut descriptions: Vec<String> = ["title", "summary", "quantitative_barrier"]
         .iter()
         .filter_map(|k| entry.get(*k).and_then(Value::as_str))
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
+    descriptions.extend(str_list(entry, "key_results"));
     if descriptions
         .iter()
         .any(|d| d.to_lowercase().contains(needle))
@@ -366,6 +459,7 @@ fn rank_entry(entry: &Map<String, Value>, needle: &str, tokens: &[String]) -> Op
 
     let mut haystack_parts = vec![entry_id.clone()];
     haystack_parts.extend(symbols);
+    haystack_parts.extend(labels);
     haystack_parts.extend(descriptions);
     let haystack = haystack_parts.join(" ").to_lowercase();
     if !tokens.is_empty() && tokens.iter().all(|t| haystack.contains(t.as_str())) {
@@ -398,6 +492,12 @@ fn minimal_entry(entry: &Map<String, Value>) -> Value {
         "category",
         "status",
         "stage",
+        "title",
+        "track",
+        "audit_status",
+        "provenance_tier",
+        "unrefereed",
+        "digest_path",
         "importable_in_task",
         "signature_index_ready",
         "verifier_ready_observed",
@@ -405,8 +505,17 @@ fn minimal_entry(entry: &Map<String, Value>) -> Value {
         "reuse_mode",
     ] {
         if let Some(v) = entry.get(key) {
-            if !matches!(key, "category" | "status" | "stage")
-                || v.as_str().is_some_and(|s| !s.is_empty())
+            if !matches!(
+                key,
+                "category"
+                    | "status"
+                    | "stage"
+                    | "title"
+                    | "track"
+                    | "audit_status"
+                    | "provenance_tier"
+                    | "digest_path"
+            ) || v.as_str().is_some_and(|s| !s.is_empty())
             {
                 out.insert(key.into(), v.clone());
             }
@@ -424,6 +533,19 @@ fn annotate_entry(
     let mut out = entry.clone();
     if out.get("kind").and_then(Value::as_str) == Some("barrier") {
         out.insert("reuse_mode".into(), json!("barrier_warning"));
+        return out;
+    }
+    if out.get("kind").and_then(Value::as_str) == Some("literature") {
+        let caveated = out.get("unrefereed").and_then(Value::as_bool) == Some(true)
+            || out.get("audit_status").and_then(Value::as_str) == Some("VERIFIED_WITH_CAVEATS")
+            || out.get("provenance_tier").and_then(Value::as_str)
+                == Some("HIGH_RISK_PREPRINT_OR_AI");
+        let mode = if caveated {
+            "literature_caveated"
+        } else {
+            "literature_reference"
+        };
+        out.insert("reuse_mode".into(), json!(mode));
         return out;
     }
     let Some(module) = out
@@ -535,32 +657,22 @@ impl ToolkitCatalog {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn search(
-        &self,
+    pub(super) fn validate_search(
         query: &str,
-        task_id: Option<&str>,
-        task_scope: Option<&TaskScopeRecord>,
-        sig_index: &SignatureIndex,
-        verifier_ready: Option<&dyn Fn(&str) -> bool>,
         kind: Option<&str>,
         stage: Option<&str>,
-        only_importable: bool,
         limit: i64,
         offset: i64,
-    ) -> Result<Value, DomainError> {
-        if !self.available {
-            return Ok(self.unavailable(task_id));
-        }
+    ) -> Result<(), DomainError> {
         if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES {
             return Err(DomainError::BadRequest(format!(
                 "query must be 1 to {MAX_QUERY_BYTES} UTF-8 bytes"
             )));
         }
         if let Some(k) = kind {
-            if !matches!(k, "kit" | "barrier") {
+            if !matches!(k, "kit" | "barrier" | "literature") {
                 return Err(DomainError::BadRequest(
-                    "kind must be kit or barrier".into(),
+                    "kind must be kit, barrier, or literature".into(),
                 ));
             }
         }
@@ -580,6 +692,27 @@ impl ToolkitCatalog {
             ));
         }
 
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search(
+        &self,
+        query: &str,
+        task_id: Option<&str>,
+        task_scope: Option<&TaskScopeRecord>,
+        sig_index: &SignatureIndex,
+        verifier_ready: Option<&dyn Fn(&str) -> bool>,
+        kind: Option<&str>,
+        stage: Option<&str>,
+        only_importable: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Value, DomainError> {
+        if !self.available {
+            return Ok(self.unavailable(task_id));
+        }
+        Self::validate_search(query, kind, stage, limit, offset)?;
         let needle = collapse_lower(query);
         let tokens = tokenize_needle(&needle);
         let mut matches: Vec<(u8, String, &Map<String, Value>)> = Vec::new();

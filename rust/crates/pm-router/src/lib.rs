@@ -15,6 +15,8 @@ mod fallback;
 mod middleware;
 mod routes;
 mod service;
+mod traffic;
+pub use traffic::{TrafficConfig, TrafficMode};
 
 pub use error::ApiError;
 pub use extract::{
@@ -23,10 +25,12 @@ pub use extract::{
 };
 pub use fallback::{proxy, FallbackHandler};
 pub use middleware::RouterTelemetry;
+pub use pm_service::oauth::OAuthManager;
 pub use routes::endpoint_directory;
 pub use service::{
-    AccountControlService, McpAuthOutcome, McpControlService, MetricsService,
-    PlannerControlService, ReadService, UnwiredAccountControlService, VerifierControlService,
+    AccountControlService, DeviceFlowControlService, McpAuthOutcome, McpControlService,
+    MetricsService, PlannerControlService, ReadService, SettingsControlService,
+    UnwiredAccountControlService, UnwiredDeviceFlowService, VerifierControlService,
 };
 
 use std::collections::BTreeSet;
@@ -54,6 +58,8 @@ pub const DEFAULT_ONLINE_WINDOW_SECONDS: f64 = 300.0;
 pub struct RuntimeFlags {
     pub metacognition: bool,
     pub client_artifacts_hosted: bool,
+    /// None means that GitHub sessions are not supported by this Host.
+    pub open_registration: Option<bool>,
 }
 
 /// Route groups the Rust Host can take over from the Python Host.
@@ -69,8 +75,10 @@ pub enum RouteGroup {
     Invites,
     /// Phase 4 opt-in: `/api/me/agents` and sub-routes.
     ProverAgents,
-    /// Phase 4 opt-in: `/api/admin/{invites,tokens,notices,maintenance}`.
+    /// Phase 4 opt-in: `/api/admin/{invites,tokens,notices,maintenance,settings}`.
     AdminControl,
+    /// Phase 4 opt-in (#416 E): GitHub device flow — `/auth/github/device/*`.
+    GitHubDevice,
     Metrics,
     Verifiers,
     Mcp,
@@ -91,7 +99,7 @@ impl RouteGroup {
 
     /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
     /// verifiers, Phase 3 `/mcp` & verification jobs, and Phase 4 Planner writes).
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -105,6 +113,7 @@ impl RouteGroup {
         Self::Invites,
         Self::ProverAgents,
         Self::AdminControl,
+        Self::GitHubDevice,
     ];
 
     pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
@@ -121,6 +130,7 @@ impl RouteGroup {
             Self::Invites => "/api/invites/redeem",
             Self::ProverAgents => "/api/me/agents",
             Self::AdminControl => "/api/admin/invites",
+            Self::GitHubDevice => "/auth/github/device/start",
             Self::Metrics => "/metrics",
             Self::Verifiers => "/api/verifiers/heartbeat",
             Self::Mcp => "/mcp",
@@ -141,6 +151,7 @@ impl RouteGroup {
             Self::Invites => "invites",
             Self::ProverAgents => "agents",
             Self::AdminControl => "admin-control",
+            Self::GitHubDevice => "github-device",
             Self::Metrics => "metrics",
             Self::Verifiers => "verifiers",
             Self::Mcp => "mcp",
@@ -160,6 +171,7 @@ impl RouteGroup {
             "invites" => Ok(Self::Invites),
             "agents" | "me-agents" => Ok(Self::ProverAgents),
             "admin-control" | "admin" => Ok(Self::AdminControl),
+            "github-device" | "auth-device" | "device" => Ok(Self::GitHubDevice),
             "metrics" => Ok(Self::Metrics),
             "verifiers" => Ok(Self::Verifiers),
             "mcp" => Ok(Self::Mcp),
@@ -187,19 +199,22 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 13] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 14] = RouteGroup::ALL;
 
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
 pub struct AppState {
     service: Arc<dyn ReadService>,
     account_service: Arc<dyn AccountControlService>,
+    device_flow: Arc<dyn DeviceFlowControlService>,
     trust_proxy_hops: usize,
     invite_attempts: Arc<std::sync::Mutex<routes::account::InviteAttempts>>,
     metrics: Option<Arc<dyn MetricsService>>,
     verifier: Option<Arc<dyn VerifierControlService>>,
     mcp: Option<Arc<dyn McpControlService>>,
     planner: Option<Arc<dyn PlannerControlService>>,
+    settings: Option<Arc<dyn SettingsControlService>>,
+    traffic: Arc<traffic::Traffic>,
     telemetry: Arc<RouterTelemetry>,
     fallback: Option<Arc<dyn FallbackHandler>>,
     routes: BTreeSet<RouteGroup>,
@@ -208,19 +223,37 @@ pub struct AppState {
     flags: RuntimeFlags,
     host_started_at: Option<f64>,
     online_window_seconds: f64,
+    web: Option<Arc<dyn pm_service::account::web::WebFlow>>,
+    oauth: Arc<OAuthManager>,
 }
 
 impl AppState {
+    pub fn with_github_web(
+        mut self,
+        web: Option<Arc<dyn pm_service::account::web::WebFlow>>,
+    ) -> Self {
+        self.web = web;
+        self
+    }
+
+    pub fn with_traffic(mut self, config: TrafficConfig) -> Self {
+        self.traffic = Arc::new(traffic::Traffic::new(config));
+        self
+    }
+
     pub fn new(service: Arc<dyn ReadService>) -> Self {
         Self {
             service,
             account_service: Arc::new(UnwiredAccountControlService),
+            device_flow: Arc::new(UnwiredDeviceFlowService),
             invite_attempts: Default::default(),
             trust_proxy_hops: 0,
             metrics: None,
             verifier: None,
             mcp: None,
             planner: None,
+            settings: None,
+            traffic: Arc::new(traffic::Traffic::new(TrafficConfig::default())),
             telemetry: Arc::new(RouterTelemetry::new()),
             fallback: None,
             routes: RouteGroup::PHASE_ONE.into_iter().collect(),
@@ -229,12 +262,23 @@ impl AppState {
             flags: RuntimeFlags::default(),
             host_started_at: None,
             online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
+            web: None,
+            oauth: Arc::new(OAuthManager::new()),
         }
     }
 
     /// Attaches the Phase 4 account/admin service boundary.
     pub fn with_account_service(mut self, account_service: Arc<dyn AccountControlService>) -> Self {
         self.account_service = account_service;
+        self
+    }
+
+    /// Attaches the Phase 4 GitHub device-flow boundary (`/auth/github/device/*`).
+    pub fn with_device_flow_service(
+        mut self,
+        device_flow: Arc<dyn DeviceFlowControlService>,
+    ) -> Self {
+        self.device_flow = device_flow;
         self
     }
 
@@ -264,10 +308,23 @@ impl AppState {
         self.mcp = mcp;
         self
     }
+    pub fn with_oauth(mut self, oauth: Arc<OAuthManager>) -> Self {
+        self.oauth = oauth;
+        self
+    }
 
     /// Wires the Phase 4 Planner write control-plane service.
     pub fn with_planner_service(mut self, planner: Option<Arc<dyn PlannerControlService>>) -> Self {
         self.planner = planner;
+        self
+    }
+
+    /// Wires the Phase 4 admin runtime-settings service (`/api/admin/settings`).
+    pub fn with_settings_service(
+        mut self,
+        settings: Option<Arc<dyn SettingsControlService>>,
+    ) -> Self {
+        self.settings = settings;
         self
     }
 
@@ -331,6 +388,10 @@ impl AppState {
         self.account_service.as_ref()
     }
 
+    pub fn device_flow(&self) -> &dyn DeviceFlowControlService {
+        self.device_flow.as_ref()
+    }
+
     pub fn metrics(&self) -> Option<&dyn MetricsService> {
         self.metrics.as_deref()
     }
@@ -342,9 +403,16 @@ impl AppState {
     pub fn mcp(&self) -> Option<&dyn McpControlService> {
         self.mcp.as_deref()
     }
+    pub fn oauth(&self) -> &OAuthManager {
+        self.oauth.as_ref()
+    }
 
     pub fn planner(&self) -> Option<&dyn PlannerControlService> {
         self.planner.as_deref()
+    }
+
+    pub fn settings(&self) -> Option<&dyn SettingsControlService> {
+        self.settings.as_deref()
     }
 
     pub fn telemetry(&self) -> &RouterTelemetry {
@@ -374,6 +442,19 @@ impl AppState {
     /// reach a native Rust handler; every other method or route falls back.
     pub fn serves_natively(&self, method: &axum::http::Method, path: &str) -> bool {
         let is_read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
+        if (is_read
+            && matches!(
+                path,
+                "/auth/github/start"
+                    | "/auth/github/callback"
+                    | "/auth/github/session"
+                    | "/auth/github/account"
+            ))
+            || (method == axum::http::Method::POST
+                && matches!(path, "/auth/github/logout" | "/auth/github/account"))
+        {
+            return true;
+        }
         if is_read {
             if self.routes.iter().any(|group| {
                 !matches!(
@@ -391,10 +472,24 @@ impl AppState {
             if self.routes.contains(&RouteGroup::SiteNotices) && path == "/api/notices" {
                 return true;
             }
-            if self.routes.contains(&RouteGroup::Tasks)
-                && is_single_segment_suffix(path, "/api/tasks/")
-            {
+            if self.routes.contains(&RouteGroup::ClusterLive) && path == "/api/leaderboard" {
                 return true;
+            }
+            if self.routes.contains(&RouteGroup::ClusterLive) && path == "/api/dispatch/queue" {
+                return true;
+            }
+            if self.routes.contains(&RouteGroup::Tasks) {
+                if is_single_segment_suffix(path, "/api/tasks/") {
+                    return true;
+                }
+                // Task note feed (#416 E): one action segment under the id.
+                if let Some(rest) = path.strip_prefix("/api/tasks/") {
+                    if let Some((id, "notes")) = rest.split_once('/') {
+                        if !id.is_empty() && !id.contains('/') {
+                            return true;
+                        }
+                    }
+                }
             }
         }
         if self.routes.contains(&RouteGroup::Verifiers) && is_verifier_native_route(method, path) {
@@ -406,9 +501,26 @@ impl AppState {
         if self.routes.contains(&RouteGroup::Planner) && is_planner_native_route(method, path) {
             return true;
         }
+        if self.flags.open_registration.is_some()
+            && matches!(*method, axum::http::Method::GET | axum::http::Method::POST)
+            && path == "/api/github/join"
+        {
+            return true;
+        }
         if self.routes.contains(&RouteGroup::Invites)
             && method == axum::http::Method::POST
             && path == "/api/invites/redeem"
+        {
+            return true;
+        }
+        if self.routes.contains(&RouteGroup::GitHubDevice)
+            && method == axum::http::Method::POST
+            && matches!(
+                path,
+                "/auth/github/device/start"
+                    | "/auth/github/device/poll"
+                    | "/auth/github/device/activate"
+            )
         {
             return true;
         }
@@ -436,13 +548,22 @@ impl AppState {
             {
                 return true;
             }
+            if path == "/api/admin/settings"
+                && (method == axum::http::Method::GET || method == axum::http::Method::POST)
+            {
+                return true;
+            }
             if path == "/api/admin/tokens" && method == axum::http::Method::GET {
                 return true;
             }
             if method == axum::http::Method::POST
                 && (matches!(
                     path,
-                    "/api/admin/notices" | "/api/admin/notices/revoke" | "/api/admin/maintenance"
+                    "/api/admin/github"
+                        | "/api/admin/github/promote-verifier"
+                        | "/api/admin/notices"
+                        | "/api/admin/notices/revoke"
+                        | "/api/admin/maintenance"
                 ) || is_single_segment_suffix(
                     path.strip_suffix("/revoke").unwrap_or(""),
                     "/api/admin/invites/",
@@ -514,7 +635,39 @@ fn is_mcp_native_route(method: &axum::http::Method, path: &str) -> bool {
     if path == "/mcp" {
         return is_read || method == axum::http::Method::POST;
     }
+    if is_read
+        && matches!(
+            path,
+            "/.well-known/oauth-protected-resource"
+                | "/.well-known/oauth-protected-resource/mcp"
+                | "/.well-known/oauth-authorization-server"
+        )
+    {
+        return true;
+    }
+    if method == axum::http::Method::POST
+        && matches!(
+            path,
+            "/oauth/register" | "/oauth/authorize" | "/oauth/token" | "/oauth/revoke"
+        )
+    {
+        return true;
+    }
+    if is_read && path == "/oauth/authorize" {
+        return true;
+    }
     if method == axum::http::Method::POST && path == "/api/verification-jobs" {
+        return true;
+    }
+    if is_read && path == "/api/toolkit/search" {
+        return true;
+    }
+    if is_read && path == "/api/me/oauth-tokens" {
+        return true;
+    }
+    if method == axum::http::Method::DELETE
+        && is_single_segment_suffix(path, "/api/me/oauth-tokens/")
+    {
         return true;
     }
     is_read && is_single_segment_suffix(path, "/api/verification-jobs/")
@@ -524,8 +677,36 @@ fn is_planner_native_route(method: &axum::http::Method, path: &str) -> bool {
     if path == "/api/admin/goldbach/catalogue" {
         return matches!(*method, axum::http::Method::GET | axum::http::Method::POST);
     }
+    // Submission-gateway read surface (#416 A): the literal catalogue route
+    // above wins over the gap parameter, so `catalogue` stays excluded here.
+    if matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD) {
+        if path == "/api/admin/goldbach" {
+            return true;
+        }
+        if let Some(rest) = path.strip_prefix("/api/admin/goldbach/") {
+            if rest != "catalogue" && !rest.contains('/') && pm_domain::is_goldbach_gap_id(rest) {
+                return true;
+            }
+        }
+        // Gateway evidence reads (#416 A second cut): credits aggregation and
+        // the certificate queue view under the task routes.
+        if let Some(rest) = path.strip_prefix("/api/tasks/") {
+            if let Some((task_id, action)) = rest.split_once('/') {
+                if !task_id.is_empty()
+                    && !task_id.contains('/')
+                    && matches!(action, "credits" | "certificate")
+                {
+                    return true;
+                }
+            }
+        }
+    }
     if method != axum::http::Method::POST {
         return false;
+    }
+    // Gateway report intake (#416 A second cut): admin or Host token only.
+    if path == "/api/admin/goldbach/report" {
+        return true;
     }
     if path == "/api/tasks" || is_single_segment_suffix(path, "/api/admin/goldbach/catalogue/") {
         return true;
@@ -636,7 +817,33 @@ macro_rules! post_route_with_pair {
 /// Builds the router for the configured route set.
 pub fn build_router(state: AppState) -> Router {
     let routes = state.routes().clone();
-    let mut app = Router::new();
+    let mut app = Router::new()
+        .route(
+            "/auth/github/start",
+            axum::routing::get(routes::github::start),
+        )
+        .route(
+            "/auth/github/callback",
+            axum::routing::get(routes::github::callback),
+        )
+        .route(
+            "/auth/github/session",
+            axum::routing::get(routes::github::session),
+        )
+        .route(
+            "/auth/github/logout",
+            axum::routing::post(routes::github::logout),
+        );
+    app = app.route(
+        "/auth/github/account",
+        axum::routing::get(routes::github::session).post(routes::auth::account),
+    );
+    if state.flags.open_registration.is_some() {
+        app = app.route(
+            "/api/github/join",
+            axum::routing::get(routes::account::join_policy).post(routes::account::join_github),
+        );
+    }
     if routes.contains(&RouteGroup::Health) {
         app = app.route(
             RouteGroup::Health.path(),
@@ -650,10 +857,13 @@ pub fn build_router(state: AppState) -> Router {
         );
     }
     if routes.contains(&RouteGroup::ClusterLive) {
-        app = app.route(
-            RouteGroup::ClusterLive.path(),
-            read_route!(routes::live::cluster_live),
-        );
+        app = app
+            .route(
+                RouteGroup::ClusterLive.path(),
+                read_route!(routes::live::cluster_live),
+            )
+            .route("/api/leaderboard", read_route!(routes::live::leaderboard))
+            .route("/api/dispatch/queue", read_route!(routes::dispatch::queue));
     }
     if routes.contains(&RouteGroup::ModelsTiers) {
         app = app.route(
@@ -694,10 +904,15 @@ pub fn build_router(state: AppState) -> Router {
         app = app.route("/api/tasks", post_route!(routes::planner::create_task));
     }
     if has_tasks_read {
-        app = app.route(
-            "/api/tasks/{task_id}",
-            read_route_with_path!(routes::tasks::overview),
-        );
+        app = app
+            .route(
+                "/api/tasks/{task_id}",
+                read_route_with_path!(routes::tasks::overview),
+            )
+            .route(
+                "/api/tasks/{task_id}/notes",
+                read_route_with_path!(routes::tasks::notes),
+            );
     }
     if routes.contains(&RouteGroup::Metrics) {
         app = app.route(
@@ -760,12 +975,46 @@ pub fn build_router(state: AppState) -> Router {
         app = app
             .route("/mcp", any(routes::mcp::mcp_handler))
             .route(
+                "/.well-known/oauth-protected-resource",
+                axum::routing::get(routes::oauth::protected_resource),
+            )
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                axum::routing::get(routes::oauth::protected_resource),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                axum::routing::get(routes::oauth::authorization_server),
+            )
+            .route(
+                "/oauth/register",
+                axum::routing::post(routes::oauth::register),
+            )
+            .route(
+                "/oauth/authorize",
+                axum::routing::get(routes::oauth::authorize).post(routes::oauth::authorize_post),
+            )
+            .route("/oauth/token", axum::routing::post(routes::oauth::token))
+            .route("/oauth/revoke", axum::routing::post(routes::oauth::revoke))
+            .route(
+                "/api/me/oauth-tokens",
+                axum::routing::get(routes::oauth::list_tokens),
+            )
+            .route(
+                "/api/me/oauth-tokens/{id}",
+                axum::routing::delete(routes::oauth::delete_token),
+            )
+            .route(
                 "/api/verification-jobs",
                 post_route!(routes::mcp::enqueue_verification_job),
             )
             .route(
                 "/api/verification-jobs/{job_id}",
                 read_route_with_path!(routes::mcp::get_verification_job),
+            )
+            .route(
+                "/api/toolkit/search",
+                read_route!(routes::mcp::toolkit_search),
             );
     }
     if has_planner {
@@ -799,6 +1048,26 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/admin/goldbach/catalogue/{task_id}",
                 post_route_with_path!(routes::planner::catalogue_policy),
+            )
+            .route(
+                "/api/admin/goldbach",
+                read_route!(routes::planner::gateway_plan),
+            )
+            .route(
+                "/api/admin/goldbach/{gap}",
+                read_route_with_path!(routes::planner::gateway_gap),
+            )
+            .route(
+                "/api/admin/goldbach/report",
+                post_route!(routes::planner::gateway_report),
+            )
+            .route(
+                "/api/tasks/{task_id}/credits",
+                read_route_with_path!(routes::planner::task_credits),
+            )
+            .route(
+                "/api/tasks/{task_id}/certificate",
+                read_route_with_path!(routes::planner::task_certificate),
             );
     }
     if routes.contains(&RouteGroup::Invites) {
@@ -826,10 +1095,18 @@ pub fn build_router(state: AppState) -> Router {
     }
     if routes.contains(&RouteGroup::AdminControl) {
         app = app
+            .route(
+                "/api/admin/github",
+                axum::routing::post(routes::auth::manage),
+            )
             .route("/api/admin/invites", any(routes::account::admin_invites))
             .route(
                 "/api/admin/invites/{invite_id}/revoke",
                 any(routes::account::admin_invite_revoke),
+            )
+            .route(
+                "/api/admin/github/promote-verifier",
+                any(routes::account::promote_github_verifier),
             )
             .route("/api/admin/tokens", any(routes::account::admin_tokens))
             .route(
@@ -848,6 +1125,22 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/admin/maintenance",
                 any(routes::account::admin_maintenance),
+            )
+            .route("/api/admin/settings", any(routes::account::admin_settings));
+    }
+    if routes.contains(&RouteGroup::GitHubDevice) {
+        app = app
+            .route(
+                "/auth/github/device/start",
+                post_route!(routes::auth::device_start),
+            )
+            .route(
+                "/auth/github/device/poll",
+                post_route!(routes::auth::device_poll),
+            )
+            .route(
+                "/auth/github/device/activate",
+                post_route!(routes::auth::device_activate),
             );
     }
 
@@ -862,23 +1155,34 @@ pub fn build_router(state: AppState) -> Router {
 
 #[cfg(test)]
 mod tests {
+    mod oauth;
     use super::*;
     use axum::body::Body;
     use axum::http::{header, HeaderMap, Request, StatusCode};
     use axum::response::Response;
     use http_body_util::BodyExt;
     use pm_domain::{
-        DomainError, RuntimeEndpoints, RuntimeInfo, TaskQuery, HOST_VERSION, SERVICE_NAME,
+        DeviceActivateSpec, DevicePollOutcome, DeviceStartOutcome, DomainError, GitHubAccountRead,
+        IssuedDevice, RuntimeEndpoints, RuntimeInfo, TaskQuery, HOST_VERSION, SERVICE_NAME,
     };
     use pm_service::auth::{AuthContext, Credentials, ReadRoute};
     use pm_service::live::LiveSnapshot;
     use serde_json::{json, Value};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
     use tower::ServiceExt;
+
+    enum WorkerFeed {
+        Empty,
+        Notice(Value),
+        Error,
+        Stalled,
+    }
 
     struct StubService {
         runtime_result: Result<RuntimeInfo, DomainError>,
         live_error: Option<DomainError>,
+        worker_feed: WorkerFeed,
     }
 
     fn context(member: Option<&str>, role: &str) -> AuthContext {
@@ -905,8 +1209,13 @@ mod tests {
         ) -> Result<AuthContext, DomainError> {
             let auth = match credentials {
                 Credentials::Bearer("member") => context(Some("Ada"), "prover"),
+                Credentials::Bearer("prover-instance") => AuthContext {
+                    instance_enabled: Some(true),
+                    ..context(Some("Ada"), "prover")
+                },
                 Credentials::Bearer("verifier") => context(Some("Vera"), "draft_verifier"),
                 Credentials::Bearer("planner") => context(None, "planner"),
+                Credentials::Bearer("named-planner") => context(Some("PlanA"), "planner"),
                 Credentials::Bearer("admin") => context(Some("Ops"), "admin"),
                 _ => AuthContext::default(),
             };
@@ -968,6 +1277,22 @@ mod tests {
             })
         }
 
+        async fn leaderboard(
+            &self,
+            _now: f64,
+            _online_window_seconds: f64,
+        ) -> Result<Value, DomainError> {
+            Ok(json!({
+                "tasks_total": 2,
+                "tasks_merged": 1,
+                "members": [],
+                "models": [],
+                "harnesses": [],
+                "scoring_formula": "fixture-formula",
+                "leaderboard_markdown": "### ProofMesh leaderboard\n\nNo contributions yet.",
+            }))
+        }
+
         async fn site_notices(
             &self,
             _auth: &AuthContext,
@@ -996,6 +1321,27 @@ mod tests {
                     "audience": "agent"
                 })),
                 _ => Err(DomainError::BadRequest("unread must be 0 or 1".into())),
+            }
+        }
+
+        async fn worker_broadcasts(
+            &self,
+            recipient: Option<&str>,
+            _now: f64,
+        ) -> Result<Option<Value>, DomainError> {
+            match &self.worker_feed {
+                WorkerFeed::Empty => Ok(None),
+                WorkerFeed::Notice(feed) => {
+                    assert_eq!(recipient, Some("agent-Vera-1"));
+                    Ok(Some(feed.clone()))
+                }
+                WorkerFeed::Error => {
+                    assert_eq!(recipient, Some("Vera"));
+                    Err(DomainError::ServiceUnavailable(
+                        "broadcast query failed".into(),
+                    ))
+                }
+                WorkerFeed::Stalled => std::future::pending().await,
             }
         }
 
@@ -1028,6 +1374,44 @@ mod tests {
                 "module_name": "Conjectures.Test.Demo",
                 "status": "ACTIVE",
                 "nodes": [],
+            }))
+        }
+
+        async fn task_notes(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            task_id: &str,
+            _query: &pm_domain::TaskNoteQuery,
+        ) -> Result<Value, DomainError> {
+            if task_id == "missing" {
+                return Err(DomainError::NotFound(task_id.to_string()));
+            }
+            Ok(json!({
+                "task_id": task_id,
+                "peer_policy": "UNTRUSTED_PEER_DATA: fixture policy",
+                "latest_note_id": 7,
+                "notes": [],
+                "untrusted_data_delimiter": "PM_UNTRUSTED_fixture",
+            }))
+        }
+
+        async fn dispatch_queue(
+            &self,
+            _auth: &AuthContext,
+            _now: f64,
+            _query: &pm_service::dispatch::DispatchQuery,
+        ) -> Result<Value, DomainError> {
+            Ok(json!({
+                "backend": "lean",
+                "active_tasks": [],
+                "queue": [],
+                "unavailable_nodes": {},
+                "paused_count": 0,
+                "caller_tier": "B",
+                "blocked_by_min_tier": 0,
+                "blocked_by_skeleton_scope": 0,
+                "blocked_by_hard_skeleton": 0,
             }))
         }
     }
@@ -1064,6 +1448,7 @@ mod tests {
         let service: Arc<dyn ReadService> = Arc::new(StubService {
             runtime_result: Ok(runtime_info()),
             live_error: None,
+            worker_feed: WorkerFeed::Empty,
         });
         AppState::new(service)
     }
@@ -1183,6 +1568,7 @@ mod tests {
             .with_runtime_flags(RuntimeFlags {
                 metacognition: true,
                 client_artifacts_hosted: true,
+                open_registration: Some(true),
             });
         let (_, _, body) = call(build_router(state), request("/api/runtime")).await;
         let payload = json(&body);
@@ -1207,6 +1593,107 @@ mod tests {
         assert_eq!(payload["member_id"], "Ada");
         assert_eq!(payload["version"], HOST_VERSION);
         assert_eq!(payload["backend"], "lean");
+    }
+
+    #[tokio::test]
+    async fn health_reads_only_current_policy_flags_for_the_same_member() {
+        struct PolicyFallback(Value);
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for PolicyFallback {
+            async fn forward(&self, request: Request<Body>) -> Response {
+                assert_eq!(request.uri(), "/api/health");
+                assert_eq!(
+                    request.headers()[header::AUTHORIZATION],
+                    "Bearer named-planner"
+                );
+                assert!(!request.headers().contains_key(header::COOKIE));
+                routes::json_response(&self.0)
+            }
+        }
+
+        let mut upstream = json!({
+            "ok": true, "role": "planner", "member_id": "PlanA",
+            "version": "legacy", "roles": ["admin"],
+            "planner_configures_exploration": true,
+            "allow_planner_adopt": true,
+            "allow_agent_approve_replan": true,
+        });
+        let router = |value: Value| {
+            build_router(
+                state_with(&[RouteGroup::Health])
+                    .with_fallback(Some(Arc::new(PolicyFallback(value)))),
+            )
+        };
+        let app = router(upstream.clone());
+        let (status, _, _) = call(app.clone(), request("/api/health")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let mut req = request_with_token("/api/health?ignored=1", "named-planner");
+        req.headers_mut()
+            .insert(header::COOKIE, "other=value".parse().unwrap());
+        let (status, _, body) = call(app, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["version"], HOST_VERSION);
+        assert!(payload.get("roles").is_none());
+        assert_eq!(payload["planner_configures_exploration"], true);
+        assert_eq!(payload["allow_planner_adopt"], true);
+        assert_eq!(payload["allow_agent_approve_replan"], true);
+
+        let native = build_router(
+            state_with(&[RouteGroup::Health, RouteGroup::Mcp])
+                .with_fallback(Some(Arc::new(PolicyFallback(upstream.clone())))),
+        );
+        let (_, _, body) = call(native, request_with_token("/api/health", "named-planner")).await;
+        let payload = json(&body);
+        assert!(payload.get("allow_agent_approve_replan").is_none());
+        assert_eq!(payload["planner_configures_exploration"], true);
+        assert_eq!(payload["allow_planner_adopt"], true);
+
+        upstream["planner_configures_exploration"] = json!("true");
+        upstream["allow_planner_adopt"] = json!(false);
+        let req = || request_with_token("/api/health", "named-planner");
+        let (_, _, body) = call(router(upstream.clone()), req()).await;
+        let payload = json(&body);
+        assert!(payload.get("planner_configures_exploration").is_none());
+        assert!(payload.get("allow_planner_adopt").is_none());
+        assert_eq!(payload["allow_agent_approve_replan"], true);
+
+        upstream["member_id"] = json!("PlanB");
+        let (_, _, body) = call(router(upstream), req()).await;
+        assert!(json(&body).get("allow_agent_approve_replan").is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_policy_lookup_keeps_the_native_health_deadline() {
+        struct Stalled;
+        #[async_trait::async_trait]
+        impl FallbackHandler for Stalled {
+            async fn forward(&self, _: Request<Body>) -> Response {
+                std::future::pending().await
+            }
+        }
+        let app = build_router(
+            state_with(&[RouteGroup::Health])
+                .with_timeout(Duration::from_secs(1))
+                .with_fallback(Some(Arc::new(Stalled))),
+        );
+        let (status, _, body) = call(app, request_with_token("/api/health", "named-planner")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["member_id"], "PlanA");
+    }
+
+    #[tokio::test]
+    async fn unavailable_policy_upstream_preserves_native_health() {
+        let app = build_router(
+            state_with(&[RouteGroup::Health]).with_fallback(Some(Arc::new(StubFallback))),
+        );
+        let (status, _, body) = call(app, request_with_token("/api/health", "named-planner")).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["member_id"], "PlanA");
+        assert!(payload.get("planner_configures_exploration").is_none());
     }
 
     #[tokio::test]
@@ -1277,6 +1764,7 @@ mod tests {
         let service: Arc<dyn ReadService> = Arc::new(StubService {
             runtime_result: Ok(runtime_info()),
             live_error: Some(DomainError::ServiceUnavailable("dead pool".into())),
+            worker_feed: WorkerFeed::Empty,
         });
         let app = build_router(
             AppState::new(service).with_routes([RouteGroup::ClusterLive].into_iter().collect()),
@@ -1319,6 +1807,123 @@ mod tests {
         let (status, _, body) = call(app, request("/api/site-notices?unread=invalid")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json(&body)["error"], "unread must be 0 or 1");
+    }
+
+    #[tokio::test]
+    async fn task_validators_follow_authorization_and_view() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+        for path in ["/api/tasks", "/api/tasks/T-1"] {
+            let (_, headers, body) = call(app.clone(), request_with_token(path, "member")).await;
+            assert_eq!(headers[header::ETAG], weak_etag(&body));
+            assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
+            let mut repeat = request_with_token(path, "member");
+            repeat
+                .headers_mut()
+                .insert(header::IF_NONE_MATCH, headers[header::ETAG].clone());
+            let (status, _, body) = call(app.clone(), repeat).await;
+            assert_eq!(status, StatusCode::NOT_MODIFIED);
+            assert!(body.is_empty());
+            let mut anonymous = request(path);
+            anonymous
+                .headers_mut()
+                .insert(header::IF_NONE_MATCH, headers[header::ETAG].clone());
+            assert_eq!(
+                call(app.clone(), anonymous).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+            let mut other = request_with_token("/api/tasks/T-2", "member");
+            other
+                .headers_mut()
+                .insert(header::IF_NONE_MATCH, headers[header::ETAG].clone());
+            assert_eq!(call(app.clone(), other).await.0, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn head_leaves_the_full_daily_body_budget_for_get() {
+        let get = || request_with_token("/api/tasks", "member");
+        let state = state_with(&[RouteGroup::Tasks]);
+        let (status, _, body) = call(build_router(state.clone()), get()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
+        let app = build_router(state.with_traffic(TrafficConfig {
+            mode: TrafficMode::Enforce,
+            daily_bytes: body.len() as u64,
+            ..Default::default()
+        }));
+        let mut head = get();
+        *head.method_mut() = axum::http::Method::HEAD;
+        let (status, _, empty) = call(app.clone(), head).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(empty.is_empty());
+        assert_eq!(call(app.clone(), get()).await.0, StatusCode::OK);
+        assert_eq!(call(app, get()).await.0, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn query_budget_is_shared_by_member_and_slot_but_never_by_writes() {
+        for mode in [TrafficMode::Observe, TrafficMode::Enforce, TrafficMode::Off] {
+            let app = build_router(
+                state_with(&RouteGroup::ALL)
+                    .with_mcp_service(Some(Arc::new(StubMcp {
+                        scoped_forward: false,
+                    })))
+                    .with_metrics_service(Some(Arc::new(StubMetrics)))
+                    .with_traffic(TrafficConfig {
+                        mode,
+                        requests_per_sec: 1,
+                        ..Default::default()
+                    }),
+            );
+            let task = "/api/tasks/T-1";
+            let (status, _, body) = call(app.clone(), request_with_token(task, "member")).await;
+            assert_eq!(status, StatusCode::OK);
+            let tool = |name: &str| {
+                post_json(
+                    "/mcp",
+                    Some("pm_inst_slot1"),
+                    json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name}}),
+                )
+            };
+            let (status, headers, result) = call(app.clone(), tool("get_task_overview")).await;
+            if mode == TrafficMode::Enforce {
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+                assert!(header_text(&headers, "retry-after").parse::<u64>().unwrap() > 0);
+                assert_eq!(json(&result)["error"], "query rate limit exceeded");
+            } else {
+                assert_eq!(status, StatusCode::OK);
+            }
+            for name in [
+                "claim_node",
+                "submit_proof",
+                "renew_lease",
+                "get_verification_job",
+            ] {
+                assert_eq!(call(app.clone(), tool(name)).await.0, StatusCode::OK);
+            }
+            assert_eq!(
+                call(app.clone(), request_with_token(task, "admin")).await.0,
+                StatusCode::OK
+            );
+            let (_, _, metrics) = call(app, request_with_token("/metrics", "admin")).await;
+            let metrics = String::from_utf8(metrics).unwrap();
+            if mode == TrafficMode::Off {
+                assert!(!metrics.contains("proofmesh_query_"));
+                continue;
+            }
+            let detail = r#"{kind="member",member="Ada",route="task_overview"}"#;
+            let mcp = r#"{kind="member",member="Ada",route="mcp_get_task_overview"}"#;
+            assert!(metrics.contains(&format!(
+                "proofmesh_query_body_bytes_total{detail} {}",
+                body.len()
+            )));
+            assert!(metrics.contains(&format!("proofmesh_query_over_limit_total{mcp} 1")));
+            assert!(metrics.contains(&format!(
+                "proofmesh_query_rejected_total{mcp} {}",
+                u8::from(mode == TrafficMode::Enforce)
+            )));
+            assert!(!metrics.contains("pm_inst_slot1"));
+        }
     }
 
     #[tokio::test]
@@ -1396,6 +2001,7 @@ mod tests {
                     | RouteGroup::Invites
                     | RouteGroup::ProverAgents
                     | RouteGroup::AdminControl
+                    | RouteGroup::GitHubDevice
             ) {
                 Request::builder()
                     .method("POST")
@@ -1512,7 +2118,7 @@ mod tests {
         }
         assert!(full.serves_natively(&axum::http::Method::GET, "/api/notices"));
         assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1"));
-        assert!(!full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1/notes"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1/notes"));
         assert!(full.serves_natively(&axum::http::Method::GET, "/metrics"));
         assert!(!full.serves_natively(&axum::http::Method::POST, "/metrics"));
         assert!(full.serves_natively(&axum::http::Method::POST, "/mcp"));
@@ -1522,6 +2128,18 @@ mod tests {
             &axum::http::Method::GET,
             "/api/verification-jobs/vj_0123456789abcdef0123456789abcdef"
         ));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/toolkit/search"));
+        assert!(full.serves_natively(&axum::http::Method::HEAD, "/api/toolkit/search"));
+        assert!(!full.serves_natively(&axum::http::Method::POST, "/api/toolkit/search"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/L-abc"));
+        assert!(!full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/L-abc/x"));
+        assert!(!full.serves_natively(&axum::http::Method::POST, "/api/admin/goldbach"));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/goldbach/report"));
+        assert!(!full.serves_natively(&axum::http::Method::GET, "/api/admin/goldbach/report"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1/credits"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/tasks/T-1/certificate"));
+        assert!(!full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/credits"));
         assert!(full.serves_natively(&axum::http::Method::POST, "/api/tasks/T-1/policy"));
         assert!(full.serves_natively(
             &axum::http::Method::POST,
@@ -1543,6 +2161,12 @@ mod tests {
             &axum::http::Method::POST,
             "/api/admin/goldbach/catalogue/L-test"
         ));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/admin/settings"));
+        assert!(full.serves_natively(&axum::http::Method::POST, "/api/admin/settings"));
+        assert!(!full.serves_natively(&axum::http::Method::HEAD, "/api/admin/settings"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/leaderboard"));
+        assert!(full.serves_natively(&axum::http::Method::HEAD, "/api/leaderboard"));
+        assert!(full.serves_natively(&axum::http::Method::GET, "/api/dispatch/queue"));
 
         assert!(full.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
         assert!(!full.serves_natively(&axum::http::Method::GET, "/api/verifiers/heartbeat"));
@@ -1588,6 +2212,8 @@ mod tests {
         assert!(narrowed.serves_natively(&axum::http::Method::GET, "/api/health"));
         assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/tasks"));
         assert!(!narrowed.serves_natively(&axum::http::Method::POST, "/api/verifiers/heartbeat"));
+        assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/leaderboard"));
+        assert!(!narrowed.serves_natively(&axum::http::Method::GET, "/api/dispatch/queue"));
     }
 
     struct StubMetrics;
@@ -1616,6 +2242,11 @@ mod tests {
             match credentials {
                 Credentials::Bearer("member") => Ok(context(Some("Ada"), "prover")),
                 Credentials::Bearer("verifier") => Ok(context(Some("Vera"), "trusted_verifier")),
+                Credentials::Bearer("instance-verifier") => Ok(AuthContext {
+                    instance_enabled: Some(true),
+                    agent_id: Some("agent-Vera-1".into()),
+                    ..context(Some("Vera"), "trusted_verifier")
+                }),
                 Credentials::Bearer("admin") => Ok(context(Some("Ops"), "admin")),
                 _ => Err(DomainError::Unauthorized("bearer token required".into())),
             }
@@ -1637,6 +2268,7 @@ mod tests {
                 health_status: "LEGACY".to_string(),
                 protocol_version: Some(2),
                 effective_kinds: vec!["L1".to_string(), "AXIOMS".to_string()],
+                inventory_batch: None,
                 selfcheck: Default::default(),
             })
         }
@@ -1978,6 +2610,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_heartbeat_uses_instance_agent_broadcast_recipient_and_reports_pause() {
+        let feed = json!({
+            "notices": [],
+            "next_cursor": 0,
+            "schedule": {"generation": 3, "mode": "pause", "task_id": null},
+        });
+        let service: Arc<dyn ReadService> = Arc::new(StubService {
+            runtime_result: Ok(runtime_info()),
+            live_error: None,
+            worker_feed: WorkerFeed::Notice(feed),
+        });
+        let app = build_router(
+            AppState::new(service)
+                .with_routes([RouteGroup::Verifiers].into_iter().collect())
+                .with_verifier_service(Some(Arc::new(StubVerifier))),
+        );
+
+        let (status, _, body) = call(
+            app,
+            post_json(
+                "/api/verifiers/heartbeat",
+                Some("instance-verifier"),
+                json!({"worker_id": "w-1", "backend": "lean"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["broadcasts"]["schedule"]["mode"], "pause");
+    }
+
+    #[tokio::test]
+    async fn claim_keeps_committed_job_when_optional_broadcast_query_fails_or_stalls() {
+        for worker_feed in [WorkerFeed::Error, WorkerFeed::Stalled] {
+            let service: Arc<dyn ReadService> = Arc::new(StubService {
+                runtime_result: Ok(runtime_info()),
+                live_error: None,
+                worker_feed,
+            });
+            let app = build_router(
+                AppState::new(service)
+                    .with_routes([RouteGroup::Verifiers].into_iter().collect())
+                    .with_verifier_service(Some(Arc::new(StubVerifier))),
+            );
+
+            let (status, _, body) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                call(
+                    app,
+                    post_json(
+                        "/api/verifiers/jobs/claim",
+                        Some("verifier"),
+                        json!({"worker_id": "w-1", "backend": "lean", "kinds": ["L1"]}),
+                    ),
+                ),
+            )
+            .await
+            .expect("optional broadcast lookup blocked the claim reply");
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(json(&body)["job"]["job_id"], "vj_001");
+            assert!(json(&body).get("broadcasts").is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn verifier_routes_enforce_auth_and_execute_lifecycle() {
         let app = build_router(
             state_with(&[RouteGroup::Verifiers])
@@ -2202,10 +2898,23 @@ mod tests {
         }
     }
 
-    struct StubMcp;
+    struct StubMcp {
+        scoped_forward: bool,
+    }
 
     #[async_trait::async_trait]
     impl McpControlService for StubMcp {
+        async fn annotate_handoffs(
+            &self,
+            session: &pm_service::mcp::McpSession,
+            rows: &mut [Value],
+        ) {
+            assert_eq!(session.auth.member_id.as_deref(), Some("Ada"));
+            for row in rows {
+                row["verification_job_refs"] = json!([{"caller_readable":false}]);
+            }
+        }
+
         async fn authenticate_mcp(
             &self,
             credentials: Credentials<'_>,
@@ -2246,6 +2955,24 @@ mod tests {
             }
         }
 
+        async fn toolkit_search(
+            &self,
+            params: &Value,
+        ) -> Result<pm_service::mcp::ToolkitSearchOutcome, DomainError> {
+            if self.scoped_forward && params.get("task_id").is_some() {
+                return Ok(pm_service::mcp::ToolkitSearchOutcome::RequiresUpstream);
+            }
+            if params.get("query").and_then(Value::as_str) == Some("boom") {
+                return Err(DomainError::BadRequest("boom".into()));
+            }
+            Ok(pm_service::mcp::ToolkitSearchOutcome::Local(json!({
+                "available": true,
+                "query": params.get("query").and_then(Value::as_str).unwrap_or_default(),
+                "entries": [],
+                "next_offset": Value::Null,
+            })))
+        }
+
         async fn dispatch_mcp(
             &self,
             _session: &pm_service::mcp::McpSession,
@@ -2256,11 +2983,13 @@ mod tests {
                 return pm_service::mcp::McpOutcome::NotificationAccepted;
             }
             if message.get("method").and_then(Value::as_str) == Some("tools/call")
-                && message.pointer("/params/name").and_then(Value::as_str)
-                    == Some("list_exploration")
+                && matches!(
+                    message.pointer("/params/name").and_then(Value::as_str),
+                    Some("list_exploration" | "list_failure_history" | "save_checkpoint")
+                )
             {
                 return pm_service::mcp::McpOutcome::FallbackPython {
-                    tool_name: "list_exploration".to_string(),
+                    tool_name: message["params"]["name"].as_str().unwrap().to_string(),
                 };
             }
             pm_service::mcp::McpOutcome::Reply(json!({
@@ -2318,6 +3047,69 @@ mod tests {
                 Credentials::Bearer("admin") => Ok(context(Some("Ops"), "admin")),
                 _ => Err(DomainError::Unauthorized("bearer token required".into())),
             }
+        }
+
+        async fn goldbach_plan(&self) -> Result<Value, DomainError> {
+            Ok(json!({
+                "account": "",
+                "mode": "disabled",
+                "submit_format": "source",
+                "candidates": ["L-1"],
+            }))
+        }
+
+        async fn goldbach_gap(
+            &self,
+            gap: &str,
+            submit_format: Option<&str>,
+        ) -> Result<Value, DomainError> {
+            if gap == "L-missing" {
+                return Err(DomainError::NotFound("task".into()));
+            }
+            Ok(json!({
+                "task_id": gap,
+                "submit_format": submit_format.unwrap_or("source"),
+                "source": null,
+            }))
+        }
+
+        async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
+            if body.get("jobs").and_then(Value::as_array).is_none() {
+                return Err(DomainError::BadRequest("invalid gateway report".into()));
+            }
+            Ok(json!({"ok": true}))
+        }
+
+        async fn goldbach_certificate(
+            &self,
+            task_id: &str,
+            download: bool,
+            viewer: &pm_domain::CertificateViewer,
+        ) -> Result<Value, DomainError> {
+            if !viewer.role_allowed {
+                return Err(DomainError::Forbidden("certificate access".into()));
+            }
+            if task_id == "T-missing" {
+                return Err(DomainError::NotFound("task".into()));
+            }
+            Ok(json!({
+                "task_id": task_id,
+                "task_status": "GOLDBACH_PROVED",
+                "status": "READY",
+                "download": download,
+            }))
+        }
+
+        async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
+            if task_id == "T-missing" {
+                return Err(DomainError::NotFound("task".into()));
+            }
+            Ok(json!({
+                "primary_model": "stub-model",
+                "primary_harness": "stub-harness",
+                "contributors": [],
+                "attribution_markdown": "### ProofMesh attribution",
+            }))
         }
 
         async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
@@ -2418,10 +3210,471 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_plan_and_gap_routes_validate_and_answer() {
+        let app = build_router(
+            state_with(&RouteGroup::ALL).with_planner_service(Some(Arc::new(StubPlanner))),
+        );
+
+        // Anonymous -> 401.
+        let (status, _, _) = call(app.clone(), request("/api/admin/goldbach")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Admin plan view -> 200 with candidates.
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/admin/goldbach", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["candidates"][0], "L-1");
+
+        // Detail view: known format 200; unknown gap 404; bad queries 400;
+        // invalid gap id 400.
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/goldbach/L-1?submit_format=source", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/goldbach/L-missing", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/goldbach/L-1?submit_format=bogus", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/goldbach/L-1?bogus=1", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/goldbach/UPPER", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Non-admin member -> 403.
+        let (status, _, _) = call(app, request_with_token("/api/admin/goldbach", "member")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn gateway_report_and_task_evidence_routes() {
+        let app = build_router(
+            state_with(&RouteGroup::ALL).with_planner_service(Some(Arc::new(StubPlanner))),
+        );
+
+        // Report intake: anonymous -> 401; non-admin -> 403.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json("/api/admin/goldbach/report", None, json!({"jobs": []})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/goldbach/report",
+                Some("member"),
+                json!({"jobs": []}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Admin with a job list -> 200 {"ok": true}; non-list jobs -> 400.
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/goldbach/report",
+                Some("admin"),
+                json!({"jobs": [{"task": "L-1", "account": "bot", "state": "submitted",
+                        "version": 1, "submission_id": "", "published_sha": "",
+                        "diagnostic": ""}]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["ok"], true);
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(
+                "/api/admin/goldbach/report",
+                Some("admin"),
+                json!({"jobs": "not-a-list"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Credits: any authenticated role reads; unknown task -> 404.
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/credits", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-missing/credits", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Certificate: anonymous -> 401; prover role -> 403; admin and Host
+        // token -> 200.
+        let (status, _, _) = call(app.clone(), request("/api/tasks/T-1/certificate")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/certificate", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/certificate", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["status"], "READY");
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/certificate", "planner"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Query parity: empty or exactly download=1; anything else -> 400.
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/certificate?bogus=1", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/certificate?download=2", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/certificate?download=1", "admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["download"], true);
+    }
+
+    #[tokio::test]
+    async fn leaderboard_route_requires_auth_and_returns_the_board() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+
+        // Anonymous -> 401; instance credentials stay limited to their session.
+        let (status, _, _) = call(app.clone(), request("/api/leaderboard")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/leaderboard", "prover-instance"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Any authenticated role reads the board (retired dispatch semantics).
+        for token in ["member", "verifier", "planner", "admin"] {
+            let (status, _, body) =
+                call(app.clone(), request_with_token("/api/leaderboard", token)).await;
+            assert_eq!(status, StatusCode::OK, "token {token} must read the board");
+            assert!(json(&body)["leaderboard_markdown"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("### ProofMesh leaderboard"));
+        }
+    }
+
+    #[tokio::test]
+    async fn task_notes_route_gates_roles_and_validates_query() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+
+        // Anonymous -> 401; verifier-only members are restricted from task reads.
+        let (status, _, _) = call(app.clone(), request("/api/tasks/T-1/notes")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/T-1/notes", "verifier"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Authenticated participant roles read the feed envelope.
+        for token in ["member", "planner", "admin"] {
+            let (status, _, body) = call(
+                app.clone(),
+                request_with_token("/api/tasks/T-1/notes", token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "token {token} must read notes");
+            let payload = json(&body);
+            assert_eq!(payload["task_id"], "T-1");
+            assert_eq!(payload["latest_note_id"], 7);
+            assert!(payload["untrusted_data_delimiter"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("PM_UNTRUSTED_"));
+            assert!(payload["peer_policy"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("UNTRUSTED_PEER_DATA"));
+        }
+
+        // Unknown task -> 404 (mirrors the stub's task_overview behavior).
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/tasks/missing/notes", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Retired query bounds: bad limit/kind, unknown key -> 400.
+        for query in ["limit=0", "limit=51", "limit=abc", "kind=bogus", "bogus=1"] {
+            let (status, _, _) = call(
+                app.clone(),
+                request_with_token(&format!("/api/tasks/T-1/notes?{query}"), "member"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "query {query} must fail");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_queue_route_requires_auth_and_validates_query() {
+        let app = build_router(state_with(&RouteGroup::ALL));
+
+        // Anonymous -> 401; instance credentials stay limited to their session.
+        let (status, _, _) = call(app.clone(), request("/api/dispatch/queue")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/dispatch/queue", "prover-instance"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Any authenticated role reads the queue (retired dispatch semantics).
+        for token in ["member", "verifier", "planner", "admin"] {
+            let (status, _, body) = call(
+                app.clone(),
+                request_with_token("/api/dispatch/queue", token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "token {token} must read the queue");
+            let payload = json(&body);
+            for key in [
+                "backend",
+                "active_tasks",
+                "queue",
+                "unavailable_nodes",
+                "paused_count",
+                "caller_tier",
+                "blocked_by_min_tier",
+                "blocked_by_skeleton_scope",
+                "blocked_by_hard_skeleton",
+            ] {
+                assert!(payload.get(key).is_some(), "{key} missing");
+            }
+        }
+
+        // Retired query bounds: unknown key, bad limit, bad ready_only,
+        // and the required_tags quirk all fail.
+        for query in [
+            "bogus=1",
+            "limit=0",
+            "limit=abc",
+            "ready_only=yes",
+            "required_tags=x",
+            "limit=1&limit=2",
+            "ready_only=false&ready%5fonly=true",
+        ] {
+            let (status, _, _) = call(
+                app.clone(),
+                request_with_token(&format!("/api/dispatch/queue?{query}"), "member"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "query {query} must fail");
+        }
+    }
+
+    #[tokio::test]
+    async fn toolkit_search_route_requires_member_and_returns_catalog() {
+        let app = build_router(state_with(&RouteGroup::ALL).with_mcp_service(Some(Arc::new(
+            StubMcp {
+                scoped_forward: false,
+            },
+        ))));
+
+        // Anonymous -> 401 (member tier, same as /api/tasks).
+        let (status, _, _) = call(app.clone(), request("/api/toolkit/search?query=kit")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        for token in ["verifier", "prover-instance"] {
+            let (status, _, _) = call(
+                app.clone(),
+                request_with_token("/api/toolkit/search?query=kit&task_id=T", token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        // Member -> 200 with the stub catalog payload.
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token("/api/toolkit/search?query=lean&limit=5", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["query"], "lean");
+        assert_eq!(json(&body)["available"], true);
+
+        // Missing query -> 400; unknown parameter -> 400.
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/toolkit/search", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/toolkit/search?query=kit&bogus=1", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // POST is not taken over natively; without a fallback the router 404s.
+        let (status, _, _) = call(
+            app.clone(),
+            post_json("/api/toolkit/search", Some("member"), json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Strict only_importable: unknown value 400s, explicit false stays native (#520 review).
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token(
+                "/api/toolkit/search?query=kit&only_importable=maybe",
+                "member",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/toolkit/search?query=kit&only_importable=0", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Scoped search hands off to upstream when the Host forwards it.
+        let forwarding = build_router(
+            state_with(&RouteGroup::ALL)
+                .with_mcp_service(Some(Arc::new(StubMcp {
+                    scoped_forward: true,
+                })))
+                .with_fallback(Some(Arc::new(EchoFallback))),
+        );
+        let (status, headers, _) = call(
+            forwarding,
+            request_with_token("/api/toolkit/search?query=kit&task_id=T-1", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(header_text(&headers, "x-upstream"), "python");
+
+        // Same scoped request with no compatible upstream stays a 404, as it
+        // was before the route existed; it must not become a native 503.
+        let no_upstream = build_router(state_with(&RouteGroup::ALL).with_mcp_service(Some(
+            Arc::new(StubMcp {
+                scoped_forward: true,
+            }),
+        )));
+        let (status, _, _) = call(
+            no_upstream,
+            request_with_token("/api/toolkit/search?query=kit&task_id=T-1", "member"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn mcp_compatibility_handoff_annotations_preserve_payloads() {
+        struct History;
+        #[async_trait::async_trait]
+        impl FallbackHandler for History {
+            async fn forward(&self, request: Request<Body>) -> Response {
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                let req: Value = serde_json::from_slice(&bytes).unwrap();
+                let inner = if req["params"]["name"] == "list_failure_history" {
+                    json!({"entries":[{"id":3,"note":"vj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]})
+                } else {
+                    json!({"saved":true})
+                };
+                Response::builder().header(header::CONTENT_TYPE,"application/json")
+                .body(Body::from(json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":inner.to_string()}]}}).to_string())).unwrap()
+            }
+        }
+        let app = build_router(
+            state_with(&RouteGroup::ALL)
+                .with_mcp_service(Some(Arc::new(StubMcp {
+                    scoped_forward: false,
+                })))
+                .with_fallback(Some(Arc::new(History))),
+        );
+        for (name, args) in [
+            ("list_failure_history", json!({})),
+            ("save_checkpoint", json!({"note":"tip"})),
+            ("save_checkpoint", json!({"partial_code":"example"})),
+        ] {
+            let (status,_,body)=call(app.clone(),post_json("/mcp",Some("member"),
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}))).await;
+            assert_eq!(status, StatusCode::OK);
+            let result: Value = serde_json::from_str(
+                json(&body)["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            if name == "list_failure_history" {
+                assert_eq!(result["entries"][0]["id"], 3);
+                assert_eq!(
+                    result["entries"][0]["verification_job_refs"][0]["caller_readable"],
+                    false
+                );
+            } else {
+                assert_eq!(result["saved"], true);
+                assert_eq!(
+                    result["checkpoint_warning"].is_string(),
+                    args.get("note").is_some()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn mcp_route_serves_native_replays_fallback_and_handles_verification_jobs() {
         let app = build_router(
             state_with(&RouteGroup::ALL)
-                .with_mcp_service(Some(Arc::new(StubMcp)))
+                .with_mcp_service(Some(Arc::new(StubMcp {
+                    scoped_forward: false,
+                })))
                 .with_fallback(Some(Arc::new(EchoFallback))),
         );
 
@@ -2570,6 +3823,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exploration_policy_requires_fallback_before_any_native_update() {
+        let app = build_router(
+            state_with(&[RouteGroup::Planner]).with_planner_service(Some(Arc::new(StubPlanner))),
+        );
+        let path = "/api/tasks/T-1/policy";
+        for changes in [
+            json!({"exploration_enabled": true}),
+            json!({"exploration_enabled": false, "priority": 42}),
+            json!({"exploration_active_limit": 8}),
+            json!({"exploration_draft_limit": 0}),
+        ] {
+            let (status, _, body) =
+                call(app.clone(), post_json(path, Some("named-planner"), changes)).await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+            assert_eq!(json(&body)["error"], "exploration_policy_unsupported");
+        }
+        let (status, _, _) = call(
+            app.clone(),
+            post_json(path, Some("member"), json!({"exploration_enabled":true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, body) = call(
+            app,
+            post_json(
+                path,
+                Some("named-planner"),
+                json!({"priority":42, "exploration_enabled":null}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["priority"], 42);
+    }
+
+    #[tokio::test]
     async fn planner_and_extended_read_routes_coexist_with_tasks_and_fallback() {
         let app = build_router(
             state_with(&RouteGroup::ALL)
@@ -2651,17 +3940,22 @@ mod tests {
         assert_eq!(json(&body)["priority"], 42);
         assert_eq!(json(&body)["catalogue_paused"], false);
 
-        // Policy update with `exploration_enabled` replays to Python fallback.
-        let (status, _, _) = call(
+        // Mixed policy updates must be forwarded intact, including false and zero.
+        let changes =
+            json!({"exploration_enabled": false, "exploration_draft_limit": 0, "priority": 42});
+        let (status, _, body) = call(
             app.clone(),
             post_json(
                 "/api/tasks/T-1/policy",
-                Some("planner"),
-                json!({"exploration_enabled": true}),
+                Some("named-planner"),
+                changes.clone(),
             ),
         )
         .await;
         assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        let echoed = json(&body);
+        assert_eq!(echoed["auth"], "Bearer named-planner");
+        assert_eq!(json(echoed["body"].as_str().unwrap().as_bytes()), changes);
 
         // Node mutations enforce task ownership (404 on wrong task_id, 200 on match).
         let (status, _, _) = call(
@@ -2805,7 +4099,22 @@ mod tests {
             phase4_state.serves_natively(&axum::http::Method::POST, "/api/admin/tokens/a/trust")
         );
 
+        let promotion = "/api/admin/github/promote-verifier";
+        assert!(phase4_state.serves_natively(&axum::http::Method::POST, promotion));
+        assert!(!phase4_state.serves_natively(&axum::http::Method::GET, promotion));
         let app = build_router(phase4_state);
+        let (status, _, _) =
+            call(app.clone(), post_json(promotion, Some("member"), json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let invalid = json!({
+            "github_id": 7,
+            "member_id": "test",
+            "expected_roles": ["draft_verifier"],
+            "roles": ["admin"]
+        });
+        let (status, _, _) =
+            call(app.clone(), post_json(promotion, Some("planner"), invalid)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         // Malformed JSON on POST /api/invites/redeem -> 400
         let bad_json = Request::builder()
@@ -2867,5 +4176,353 @@ mod tests {
             .unwrap();
         let (status, _, _) = call(app, no_auth).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // -------------------------------------------------------------------------
+    // GitHub device flow (#416 E)
+    // -------------------------------------------------------------------------
+
+    fn device_post(uri: &str, payload: Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .expect("request")
+    }
+
+    fn device_post_auth(uri: &str, payload: Value, token: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(payload.to_string()))
+            .expect("request")
+    }
+
+    /// Configurable device-flow stub mirroring the Python wire shapes; the
+    /// activate method reproduces the service's setup-prefix gate so the
+    /// router-level 403 stays testable without storage.
+    struct StubDeviceFlow {
+        account_expired: bool,
+        activate_calls: Mutex<Vec<(String, usize)>>,
+        poll_codes: Mutex<Vec<String>>,
+    }
+
+    impl StubDeviceFlow {
+        fn ok() -> Self {
+            Self {
+                account_expired: false,
+                activate_calls: Mutex::new(Vec::new()),
+                poll_codes: Mutex::new(Vec::new()),
+            }
+        }
+        fn account_expired() -> Self {
+            Self {
+                account_expired: true,
+                ..Self::ok()
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DeviceFlowControlService for StubDeviceFlow {
+        async fn device_start(&self) -> Result<DeviceStartOutcome, DomainError> {
+            Ok(DeviceStartOutcome {
+                device_code: "dev-code".into(),
+                user_code: "ABCD-1234".into(),
+                expires_in: 900,
+                interval: 5,
+            })
+        }
+        async fn device_poll(
+            &self,
+            device_code: &str,
+            _now: f64,
+        ) -> Result<DevicePollOutcome, DomainError> {
+            self.poll_codes
+                .lock()
+                .unwrap()
+                .push(device_code.to_string());
+            Ok(DevicePollOutcome::Approved {
+                setup_token: "pm_setup_test".into(),
+                device_token_version: 1,
+            })
+        }
+        async fn device_activate(
+            &self,
+            bearer: &str,
+            devices: Vec<DeviceActivateSpec>,
+            _now: f64,
+        ) -> Result<BTreeMap<String, IssuedDevice>, DomainError> {
+            self.activate_calls
+                .lock()
+                .unwrap()
+                .push((bearer.to_string(), devices.len()));
+            if !bearer.starts_with("pm_setup_") {
+                return Err(DomainError::Forbidden("device sign-in required".into()));
+            }
+            let mut issued = BTreeMap::new();
+            for spec in &devices {
+                issued.insert(
+                    spec.role.clone(),
+                    IssuedDevice {
+                        token: format!("pm_device_{}", spec.role),
+                        member_id: "Ada".into(),
+                        role: spec.role.clone(),
+                    },
+                );
+            }
+            Ok(issued)
+        }
+        async fn github_account(
+            &self,
+            _bearer: &str,
+            body: Value,
+            _now: f64,
+        ) -> Result<GitHubAccountRead, DomainError> {
+            if self.account_expired {
+                return Err(DomainError::Forbidden("GitHub session expired".into()));
+            }
+            if body != json!({}) {
+                return Err(DomainError::BadRequest(
+                    "GitHub account already bound".into(),
+                ));
+            }
+            Ok(GitHubAccountRead {
+                work: pm_domain::empty_github_work(),
+                verifier_history: vec![],
+                verifier_mode: "remote".into(),
+                github_id: 42,
+                login: "octo".into(),
+                member_id: Some("Ada".into()),
+                roles: vec!["prover".into()],
+                pending: None,
+                devices: vec![],
+            })
+        }
+    }
+
+    fn device_flow_state(flow: Arc<dyn DeviceFlowControlService>) -> AppState {
+        state_with(&[RouteGroup::GitHubDevice]).with_device_flow_service(flow)
+    }
+
+    #[tokio::test]
+    async fn device_flow_full_chain_matches_the_python_wire() {
+        let flow = Arc::new(StubDeviceFlow::ok());
+        let app = build_router(device_flow_state(flow.clone()));
+
+        // device/start: anonymous 200 with the four GitHub fields.
+        let (status, _, body) = call(
+            app.clone(),
+            device_post("/auth/github/device/start", json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["device_code"], "dev-code");
+        assert_eq!(payload["user_code"], "ABCD-1234");
+        assert_eq!(payload["expires_in"], 900);
+        assert_eq!(payload["interval"], 5);
+
+        // device/poll: approved with the one-time setup bearer.
+        let (status, _, body) = call(
+            app.clone(),
+            device_post(
+                "/auth/github/device/poll",
+                json!({"device_code": "dev-code"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["status"], "approved");
+        assert_eq!(payload["setup_token"], "pm_setup_test");
+        assert_eq!(payload["device_token_version"], 1);
+        assert_eq!(
+            *flow.poll_codes.lock().unwrap(),
+            vec!["dev-code".to_string()]
+        );
+
+        // device/activate single form: 201 answering issued[role] directly.
+        let (status, _, body) = call(
+            app.clone(),
+            device_post_auth(
+                "/auth/github/device/activate",
+                json!({"role": "prover", "name": "laptop"}),
+                "pm_setup_test",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let payload = json(&body);
+        assert_eq!(payload["token"], "pm_device_prover");
+        assert_eq!(payload["member_id"], "Ada");
+        assert_eq!(payload["role"], "prover");
+
+        // device/activate batch form: 201 answering the whole issued map.
+        let (status, _, body) = call(
+            app.clone(),
+            device_post_auth(
+                "/auth/github/device/activate",
+                json!({"devices": [{"role": "prover", "name": "laptop"}]}),
+                "pm_setup_test",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let payload = json(&body);
+        assert_eq!(payload["prover"]["token"], "pm_device_prover");
+        assert_eq!(payload["prover"]["member_id"], "Ada");
+
+        // account read segment: 200 with the session view.
+        let (status, _, body) = call(
+            app,
+            device_post_auth("/auth/github/account", json!({}), "pm_setup_test"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["github_id"], 42);
+        assert_eq!(payload["login"], "octo");
+        assert_eq!(payload["member_id"], "Ada");
+        assert_eq!(payload["roles"], json!(["prover"]));
+    }
+
+    #[tokio::test]
+    async fn device_routes_share_the_invite_rate_limit() {
+        let flow = Arc::new(StubDeviceFlow::ok());
+        let app = build_router(device_flow_state(flow));
+        // The gate allows 20 attempts per 60s per IP (old server.py:1039);
+        // the 21st call must answer 429 with the Python error body.
+        let mut status = StatusCode::OK;
+        let mut body = Vec::new();
+        for _ in 0..21 {
+            let (next, _, payload) = call(
+                app.clone(),
+                device_post("/auth/github/device/start", json!({})),
+            )
+            .await;
+            status = next;
+            body = payload;
+        }
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            json(&body)["error"],
+            "too many invite attempts; try again later"
+        );
+    }
+
+    #[tokio::test]
+    async fn device_activate_without_setup_bearer_is_403() {
+        let flow = Arc::new(StubDeviceFlow::ok());
+        let app = build_router(device_flow_state(flow));
+        let (status, _, body) = call(
+            app,
+            device_post(
+                "/auth/github/device/activate",
+                json!({"role": "prover", "name": "laptop"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(json(&body)["error"], "device sign-in required");
+    }
+
+    #[tokio::test]
+    async fn account_read_with_expired_session_is_403() {
+        let flow = Arc::new(StubDeviceFlow::account_expired());
+        let app = build_router(device_flow_state(flow));
+        let (status, _, body) = call(
+            app,
+            device_post_auth("/auth/github/account", json!({}), "pm_setup_expired"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(json(&body)["error"], "GitHub session expired");
+    }
+
+    #[tokio::test]
+    async fn device_account_never_forwards_registration_or_legacy_binding() {
+        let app = build_router(
+            device_flow_state(Arc::new(StubDeviceFlow::ok()))
+                .with_fallback(Some(Arc::new(EchoFallback))),
+        );
+        for input in [
+            json!({"member_id":"Ada","code":"sample","roles":["prover"]}),
+            json!({"token":"test-only"}),
+        ] {
+            let (status, _, body) = call(
+                app.clone(),
+                device_post_auth("/auth/github/account", input.clone(), "pm_setup_test"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(json(&body)["error"], "GitHub account already bound");
+        }
+        let (status, _, body) = call(
+            app,
+            device_post_auth("/auth/github/account", json!({}), "pm_setup_test"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["member_id"], "Ada");
+    }
+
+    #[tokio::test]
+    async fn device_account_rejects_unavailable_actions_and_bad_poll_payloads() {
+        let flow = Arc::new(StubDeviceFlow::ok());
+        let app = build_router(device_flow_state(flow));
+
+        // Setup sessions cannot revoke devices.
+        let (status, _, body) = call(
+            app.clone(),
+            device_post_auth(
+                "/auth/github/account",
+                json!({"revoke_device": 1}),
+                "pm_setup_test",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&body)["error"], "GitHub account already bound");
+        // poll without a string device_code fails like the Python string().
+        let (status, _, body) = call(
+            app.clone(),
+            device_post("/auth/github/device/poll", json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json(&body)["error"],
+            "invalid device_code (maximum 512 bytes)"
+        );
+    }
+
+    #[tokio::test]
+    async fn device_flow_group_gates_serves_natively() {
+        let on = state_with(&[RouteGroup::GitHubDevice]);
+        for path in [
+            "/auth/github/device/start",
+            "/auth/github/device/poll",
+            "/auth/github/device/activate",
+            "/auth/github/account",
+        ] {
+            assert!(
+                on.serves_natively(&axum::http::Method::POST, path),
+                "{path}"
+            );
+        }
+        assert!(on.serves_natively(&axum::http::Method::GET, "/auth/github/account"));
+        let off = state_with(&[RouteGroup::Runtime]);
+        assert!(off.serves_natively(&axum::http::Method::POST, "/auth/github/account"));
+        assert!(!off.serves_natively(&axum::http::Method::POST, "/auth/github/device/start"));
+        // Unwired service answers 503 instead of pretending to work.
+        let app = build_router(state_with(&[RouteGroup::GitHubDevice]));
+        let (status, _, body) =
+            call(app, device_post("/auth/github/device/start", json!({}))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json(&body)["error"], "GitHub device flow is not wired");
     }
 }

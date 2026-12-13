@@ -1,6 +1,7 @@
 //! Pure validation and capability sanitization for Phase 2 verifier control plane.
 
-use pm_domain::{DomainError, MemoryTier, HOST_VERSION};
+use pm_domain::{DomainError, InventoryBatch, MemoryTier, HOST_VERSION};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 pub const KINDS: &[&str] = &["L1", "L2", "AXIOMS"];
@@ -16,6 +17,7 @@ pub struct ValidatedCapabilities {
     pub declared_classes: Option<Vec<String>>,
     pub memory_pressure_paused: bool,
     pub only_own: bool,
+    pub participant_shared_drafts: bool,
     pub hardware: Option<Value>,
 }
 
@@ -296,6 +298,23 @@ pub fn validate_capabilities(raw_json: &str) -> Result<ValidatedCapabilities, Do
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    // Match the Lean project bundled in deploy/verifier/Dockerfile. This is an
+    // environment compatibility check, never a grant of verifier trust.
+    let participant_shared_drafts =
+        obj.get("participant_shared_drafts") == Some(&Value::Bool(true));
+    if participant_shared_drafts
+        && (only_own
+            || obj.get("image_tier").and_then(Value::as_str) != Some("basic")
+            || obj.get("build") != Some(&Value::Bool(false))
+            || obj.get("mathlib_available") != Some(&Value::Bool(true))
+            || obj.get("toolchain").and_then(Value::as_str) != Some("leanprover/lean4:v4.36.0")
+            || obj.get("mathlib_rev").and_then(Value::as_str)
+                != Some("fc4f59e577feb1a4956671bc04ac18aaaf8cd842"))
+    {
+        return Err(DomainError::BadRequest(
+            "unsupported participant draft environment".into(),
+        ));
+    }
     let sanitized_json = serde_json::to_string(&Value::Object(obj))
         .map_err(|_| DomainError::Internal("failed to serialize capabilities".into()))?;
 
@@ -306,8 +325,70 @@ pub fn validate_capabilities(raw_json: &str) -> Result<ValidatedCapabilities, Do
         declared_classes,
         memory_pressure_paused,
         only_own,
+        participant_shared_drafts,
         hardware,
     })
+}
+
+/// Validate each incoming inventory page before staging. A completed, stored inventory
+/// can span many pages and therefore does not have this per-page entry limit.
+pub(super) fn normalize_inventory_page(caps: &mut Map<String, Value>) -> Result<(), DomainError> {
+    if let Some(raw) = caps.get("inventory_batch") {
+        if raw.is_null() {
+            caps.remove("inventory_batch");
+        } else {
+            let invalid = || DomainError::BadRequest("invalid verifier inventory batch".into());
+            let batch = InventoryBatch::deserialize(raw).map_err(|_| invalid())?;
+            if !batch.is_valid() {
+                return Err(invalid());
+            }
+        }
+    }
+
+    for field in pm_domain::INVENTORY_FIELDS {
+        let Some(value) = caps.get_mut(field) else {
+            continue;
+        };
+        let invalid = || DomainError::BadRequest(format!("invalid verifier {field}"));
+        let entries = value
+            .as_array()
+            .filter(|items| items.len() <= 16_384)
+            .ok_or_else(invalid)?;
+        let builds = field.ends_with("_builds");
+        let mut names = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let text = entry.as_str().ok_or_else(invalid)?;
+            let name = if builds {
+                let (name, digest) = text.split_once('@').ok_or_else(invalid)?;
+                if digest.len() != 64
+                    || !digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(invalid());
+                }
+                name
+            } else {
+                text
+            };
+            if name.len() > 2 * 1024 * 1024
+                || !name.split('.').all(|part| {
+                    let mut bytes = part.bytes();
+                    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+                        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+            {
+                return Err(invalid());
+            }
+            if builds || (name != "Mathlib" && !name.starts_with("Mathlib.")) {
+                names.push(text);
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        *value = serde_json::json!(names);
+    }
+    Ok(())
 }
 
 /// Validate claim kinds and job classes filters.

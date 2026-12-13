@@ -143,6 +143,23 @@ fn check_worker_ownership(
     Ok(())
 }
 
+fn validate_completion_report(
+    report: &pm_domain::VerifyResultReport,
+    expected_backend: &str,
+) -> Result<(), DomainError> {
+    if report.backend != expected_backend {
+        return Err(DomainError::BadRequest(
+            "result does not match requested compiler".into(),
+        ));
+    }
+    if report.ok && expected_backend != "mock" && !report.compiler_checked {
+        return Err(DomainError::BadRequest(
+            "successful Lean result is missing compiler evidence".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> VerifierService<R> {
     /// Register or refresh a verifier worker heartbeat.
     pub async fn record_heartbeat(
@@ -174,6 +191,12 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             ));
         }
 
+        if caps.participant_shared_drafts && (input.backend != "lean" || caller.member_id.is_none())
+        {
+            return Err(DomainError::Forbidden(
+                "shared drafts require a member Lean worker".into(),
+            ));
+        }
         let effective_kinds = effective_worker_kinds(
             &input.backend,
             &version,
@@ -185,12 +208,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         let mut capabilities: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&caps.sanitized_json)
                 .map_err(|err| DomainError::Internal(err.to_string()))?;
-        let probe = selfcheck::Selfcheck::parse(
-            &mut capabilities,
-            &input.backend,
-            self.selfcheck_baseline.as_ref(),
-        )?;
-        let (record, selfcheck) = self
+        validation::normalize_inventory_page(&mut capabilities)?;
+        let probe = selfcheck::Selfcheck::parse(&mut capabilities)?;
+        let (record, mut selfcheck) = self
             .repo
             .transition_worker_heartbeat(
                 &UpsertWorkerHeartbeat {
@@ -203,15 +223,28 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                     active_jobs: input.active_jobs,
                     memory_tier: memory_tier.as_str().to_string(),
                     available_memory_bytes: input.available_memory_bytes,
-                    capabilities_json: serde_json::Value::Object(capabilities).to_string(),
+                    capabilities_json: serde_json::to_string(&capabilities)
+                        .map_err(|err| DomainError::Internal(err.to_string()))?,
                     hardware: sanitized_hardware.as_ref().map(|h| h.value.clone()),
                     hardware_at: sanitized_hardware.as_ref().map(|h| h.collected_at),
                     now,
                 },
                 probe.instance.as_deref(),
                 &|prior| {
+                    let merged = prior
+                        .published_capabilities_json
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .map_err(|err| DataError::Decode(err.to_string()))?;
+                    let environments = selfcheck::probe_plan(
+                        merged.as_ref().unwrap_or(&capabilities),
+                        &input.backend,
+                        self.selfcheck_baseline.as_ref(),
+                    );
                     probe.transition(
                         prior,
+                        environments,
                         &input.worker_id,
                         now,
                         self.policy.worker_stale_seconds,
@@ -238,6 +271,12 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 checkpoint_json = %ev.to_json_line()
             );
         }
+        if caps.participant_shared_drafts {
+            selfcheck.insert("participant_shared_drafts".into(), json!(true));
+        }
+        let inventory_batch = selfcheck
+            .remove("inventory_batch")
+            .and_then(|id| id.as_str().map(str::to_owned));
         Ok(WorkerHeartbeatResponse {
             ok: true,
             worker_id: record.worker_id,
@@ -248,6 +287,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             health_status: status.as_str().to_string(),
             protocol_version: caps.protocol_version,
             effective_kinds,
+            inventory_batch,
             selfcheck,
         })
     }
@@ -293,9 +333,22 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
 
         let caps = validate_capabilities(&worker.capabilities_json)?;
         let only_own = input.only_own || caps.only_own;
-        if only_own && (caller.member_id.is_none() || caller.member_id != worker.member_id) {
+        let participant_shared_drafts = caps.participant_shared_drafts;
+        if (only_own || participant_shared_drafts)
+            && (caller.member_id.is_none() || caller.member_id != worker.member_id)
+        {
             return Err(DomainError::Forbidden(
-                "personal drafts require the worker owner".into(),
+                "participant drafts require the worker owner".into(),
+            ));
+        }
+        if participant_shared_drafts
+            && (worker.backend != "lean"
+                || worker.selfcheck_interval.is_none()
+                || input.instance_id.is_none()
+                || input.admission_token_hash.is_some())
+        {
+            return Err(DomainError::Forbidden(
+                "shared drafts require participant self-checks".into(),
             ));
         }
         if let Some(ref token_hash) = input.admission_token_hash {
@@ -315,6 +368,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 ));
             }
         } else if worker.backend == "lean"
+            && !participant_shared_drafts
             && !(only_own && worker.selfcheck_interval.is_some() && input.instance_id.is_some())
             && !caller.trusted_verifier
             && !caller.is_admin()
@@ -326,6 +380,13 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
 
         // Respect dispatch health (cooldowns, memory pressure, self-check, staleness) and slot cap.
         if !is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
+            || (participant_shared_drafts
+                && !is_worker_dispatch_healthy(
+                    &worker,
+                    "L1_MATHLIB",
+                    now,
+                    self.policy.worker_stale_seconds,
+                ))
             || worker.active_jobs >= worker.max_concurrency
         {
             return Ok(None);
@@ -357,7 +418,9 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         let worker_trusted = worker.trusted;
         let req = ClaimVerificationJobRequest {
             only_own,
+            participant_shared_drafts,
             drafts_only: only_own
+                || participant_shared_drafts
                 || !(worker.trusted && (caller.trusted_verifier || caller.is_admin())),
             caller_trusted: caller.trusted_verifier || caller.is_admin(),
             instance_id: input.instance_id.clone(),
@@ -465,20 +528,31 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 DomainError::NotFound(format!("worker {} is not registered", input.worker_id))
             })?;
         check_worker_ownership(caller, &worker)?;
+        let job = self
+            .repo
+            .get_verification_job_context(&input.job_id)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| {
+                DomainError::Conflict("stale or mismatched verification job lease".into())
+            })?;
+        // The Python verifier always reports Docker for L2, including Lean workers.
+        let expected_backend = if job.kind == "L2" {
+            "docker"
+        } else {
+            &job.backend
+        };
+        validate_completion_report(&input.report, expected_backend)?;
 
         let classified = classify_verify_result(&input.report);
-        let attempts_budget = self
-            .repo
-            .get_verification_job_attempts(&input.job_id)
-            .await
-            .map_err(DataError::into_domain)?;
-
-        let should_requeue = classified.retryable
-            && matches!(
-                classified.execution_class,
-                Some(ExecutionClass::EnvFault | ExecutionClass::Transport)
-            )
-            && attempts_budget.is_some_and(|(attempts, max_attempts)| attempts < max_attempts);
+        // Successful replica votes do not consume the execution retry budget.
+        let has_budget = job.attempts.saturating_sub(job.replica_count) < job.max_attempts;
+        // A smaller non-L2 job with confirmed OOM requires a tier transition.
+        // Do not blindly redispatch it at the same memory limit.
+        let needs_escalation = classified.confirmed_oom
+            && job.kind != "L2"
+            && job.memory_tier != MemoryTier::Tier32g.as_str();
+        let should_requeue = classified.retryable && has_budget && !needs_escalation;
 
         let terminal_status = if classified.effective_ok {
             VerificationTerminalStatus::Done
@@ -489,27 +563,29 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         };
 
         let result_json = input.report.result_json.clone().or_else(|| {
-            Some(
-                json!({
-                    "ok": classified.effective_ok,
-                    "guard_ok": input.report.guard_ok,
-                    "backend": input.report.backend,
-                    "compiler_checked": input.report.compiler_checked,
-                    "duration_ms": input.report.duration_ms,
-                    "peak_rss_mb": input.report.peak_rss_mb,
-                    "errors": input.report.errors,
-                    "diagnostic": input.report.diagnostic,
-                    "lean_error_digest": input.report.lean_error_digest,
-                    "verifiable_fact": input.report.verifiable_fact,
-                    "artifact_sha256": input.report.artifact_sha256,
-                    "resource_limits": input.report.resource_limits,
-                    "execution_class": classified.execution_class.map(ExecutionClass::as_str),
-                    "retryable": classified.retryable,
-                    "counts_toward_job_outcome": classified.counts_toward_job_outcome,
-                    "suggested_action": classified.suggested_action,
-                })
-                .to_string(),
-            )
+            let mut receipt = json!({
+                "ok": classified.effective_ok,
+                "guard_ok": input.report.guard_ok,
+                "backend": input.report.backend,
+                "compiler_checked": input.report.compiler_checked,
+                "duration_ms": input.report.duration_ms,
+                "peak_rss_mb": input.report.peak_rss_mb,
+                "errors": input.report.errors,
+                "diagnostic": input.report.diagnostic,
+                "lean_error_digest": input.report.lean_error_digest,
+                "verifiable_fact": input.report.verifiable_fact,
+                "resource_limits": input.report.resource_limits,
+                "execution_class": classified.execution_class.map(ExecutionClass::as_str),
+                "retryable": classified.retryable,
+                "counts_toward_job_outcome": classified.counts_toward_job_outcome,
+                "suggested_action": classified.suggested_action,
+            });
+            // The fallback job runner deserializes ordinary drafts as VerifyResult.
+            // An extra artifact field, even null, invalidates that receipt.
+            if let Some(sha) = &input.report.artifact_sha256 {
+                receipt["artifact_sha256"] = json!(sha);
+            }
+            Some(receipt.to_string())
         });
 
         self.repo

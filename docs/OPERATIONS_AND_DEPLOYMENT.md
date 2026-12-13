@@ -2,6 +2,29 @@
 
 本文汇总 Host 实时大屏、两档自由组合邀请码、L1 沙箱安全边界、分布式验证池、客户端热升级、团队部署以及 Goldbach 协作边界。日常证明与调度工作流见[协作工作流与分层派发](WORKFLOW_AND_DISPATCH.md)，角色上手见[五分钟角色指南](ROLE_GUIDES.md)。
 
+## 查询流量与限流
+
+Rust Host 默认使用 `PROOFMESH_TRAFFIC_MODE=observe`。先在 staging 观察一个覆盖峰值和空闲的周期，
+再按正常成员的流量和突发需求调整[环境变量](../deploy/pm-host.env.example)。配置随 Host 启动读取。
+`enforce` 会对超额查询返回 HTTP 429，`off` 关闭计量和限流。切回 `observe` 可恢复放行并继续观察。
+
+管理员通过 `GET /metrics` 查看 `proofmesh_query_{requests,body_bytes,over_limit,rejected}_total`。
+按 `kind`、`member` 和 `route` 分组，依次记录查询次数、放行正文大小、超额次数、实际拒绝次数。
+观察模式下，模拟被拒的请求照常返回并统计正文，模拟余额只扣除本应放行的请求。
+用 `sum by (route) (rate(proofmesh_query_body_bytes_total[5m]))` 查看近五分钟各接口的平均字节率。
+可按成员比较超额比例，确认正常查询、续租和提交都不受影响，再开启拦截。
+
+计量范围是下列查询在 Host 发给代理时的响应正文。统计 HTTP 200 和 304。
+HEAD 和 304 只消耗查询单位。即使之前的响应造成字节桶欠费或超出每日字节预算，仍可在查询次数额度内访问。
+反向代理还可压缩正文。核对公网费用时，应同时看云厂商的公网出站统计。
+迁移开关将整个路由交给兼容服务时，该路由绕过本策略。通过 Rust 鉴权、随后转发的 MCP
+只读工具仍计量。流式响应按实际数据帧扣款，已放行的流不会被截断，因而可能临时超额。
+
+- 每个成员的所有实例共用一个查询次数桶和一个字节桶。匿名大屏共用公开桶，无成员标识的已认证身份另计。最多单列 4096 个身份，后续新成员共用溢出桶。
+- 每秒默认增加 4 个查询单位。任务详情和 `get_task_overview` 每次扣 8 个，集群大屏、排行榜、`get_cluster_verifiers` 和 `get_leaderboard` 扣 4 个，任务列表、调度队列、`list_tasks` 和 `get_dispatch_queue` 扣 2 个，`get_task_summary` 扣 1 个。支持增量摘要的 Planner 优先传 `since_change`。
+- 成员字节桶每秒补充 256 KiB，所有查询共用的全局桶每秒补充 4 MiB。各桶默认可累积 8 秒额度。单次响应超过容量时，满桶允许通过一次，之后补足所欠额度再放行。鉴权和响应生成在扣费前完成，限流节省响应流量，查询仍会执行。
+- 可选的每日查询预算以 UTC 零点为界，默认关闭。预算和指标只在单个 Host 进程内累计，重启清零。设定时应覆盖最大一次完整查询。认领、续租、验证、提交、Worker 心跳和结果回传均不进入上述桶。
+
 ## GitHub 登录与旧 Token 迁移
 
 本节适用于已提供 GitHub 登录和迁移接口的[兼容服务](#两档自由组合邀请与令牌治理)。
@@ -24,7 +47,9 @@ python -m proofmesh.github_auth --db "$PROOFMESH_DATABASE_URL" --github-id 12345
 
 该命令绑定或恢复指定管理员，并撤销该账号已有网页会话。GitHub 服务不可用时，在 POSIX Host 上追加 `--session-file /private/path/recovery.token`，将 15 分钟有效的管理凭据写入一个新文件（权限 0600），可用它连接管理台。本机恢复会记录审计事件。
 
-**审核绑定。** 在 `/admin` 的「GitHub 成员迁移」中核对申请的 GitHub 数字 ID、原成员 ID 与角色，再核准或拒绝。核准时 Host 会重新检查旧凭据是否有效。原租约和贡献沿用原成员 ID。旧验证角色仅迁移为草稿验证权限，可信验证权限须重新授权。管理员保存角色调整或移除成员时，该成员的旧凭据随即停用。
+**审核绑定。** 在 `/admin` 的「GitHub 成员迁移」中核对申请的 GitHub 数字 ID、原成员 ID 与角色，再核准或拒绝。核准时 Host 会重新检查旧凭据是否有效。原租约和贡献沿用原成员 ID。旧验证角色仅迁移为草稿验证权限，可信验证权限须重新授权。
+
+**提升验证权限。** 先部署启用 `admin-control` 路由组和 GitHub 登录的 Rust Host，再更新管理面板。在「已绑定成员」中保留主角色，只将 `draft_verifier` 改为 `trusted_verifier`。确认「设为可信验证成员」后，该账号已有的所有草稿验证设备沿用原凭据，Worker 下次心跳时更新信任状态。Prover 设备和实例会话继续有效。Worker 设置的 `--only-own` 仍然生效，成员希望共享算力时可改用 `--no-only-own` 重启。若面板提示停用凭据，请先核对版本和所选角色。其他角色调整和移除成员仍会停用该成员的旧凭据。
 
 **选择截止日期。** 启用 GitHub 登录默认保留旧凭据兼容模式。管理台列出旧凭据的持有人、使用时间和迁移状态。先确认常驻客户端和验证设备已有可用的后续接入方式，再由已绑定的 GitHub 管理员点击「开始 30 天旧令牌过渡期」。此操作立即停止旧式邀请码兑换，GitHub 登录后仍可凭邀请加入；30 天后，旧 Token 登录和绑定申请均停止。期限保存在数据库中，重启和重复点击都不会延长。需要长期使用旧 Token 的部署可继续使用兼容模式。
 
@@ -123,6 +148,8 @@ fi
 | 客户端接入、角色与预算 | 成员通过接入向导配置 Host 地址、令牌环境变量和模型，通过 MCP stdio 参数设置调用数和时间预算。 |
 
 只读接口为 `GET /api/admin/overview`（监控摘要与配置）和 `GET /api/admin/settings`（配置）。`POST /api/admin/settings` 接收 `key`、读取时的 `expected` 与新 `value`，传 `null` 恢复启动值。三个接口均校验管理员凭据，匿名本机模式也需先配置管理员身份才能使用。
+
+Rust Host 的 `AdminControl` 路由组目前开放 `planner_can_create_tasks`（布尔值），控制具名 Planner 的建题权限。启动值读取 `PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS`，默认 `true`。GET 按键返回 `value`（当前生效值）、`startup`、`overridden` 和 `version`。POST 的 `expected` 使用该版本；传 `null` 清除覆盖后仍保留版本。收到 HTTP 409 时重新读取再编辑。其余部署参数沿用各自的启动或专用管理入口。
 
 要在空集群预先启用协同探索，可在 Host 的环境文件设置 `PROOFMESH_EXPLORATION_BY_DEFAULT=1` 后重启，或在启动时传入 `--exploration-by-default`。管理员可在「部署配置与生效值」核对该设置。具名 Planner 或 Admin 创建的任务会自动开启，管理员仍可逐题关闭。
 
@@ -262,7 +289,7 @@ Worker 验证 SHA-256 后将源码在目标 Docker 镜像或有资源限制的 `
 ```sh
 revision=$(git -C "$LAKE_PROJECT" rev-parse HEAD)
 worker_bundle=$(mktemp -d)
-python3 scripts/build_worker.py --out "$worker_bundle"
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$worker_bundle"
 docker buildx build --load --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --build-arg "PROJECT_REVISION=$revision" \
   -t "$PRIVATE_IMAGE_TAG" "$LAKE_PROJECT"
 docker push "$PRIVATE_IMAGE_TAG"
@@ -297,7 +324,7 @@ proofmesh verifier-worker --url "$BASE" --admission
 
 ### Goldbach 团队基线与 tier 准入
 
-个人 Verifier 沿用本人草稿权限。`basic` tier 加入后只领 L1 与公理审计；`heavy` tier 需要同时通过策略探针、L2 预检与整题证书探针（Host 下发挑战、Worker 就地编译验证）。升级权限按成员授予 `trusted_verifier` 角色即可，不再有 `advanced_workers` 这类按 Worker ID 的镜像白名单。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。
+v3 复用本机环境仅接本人草稿，官方 Docker 可在双自检通过后处理共享草稿，详见[验证范围](ROLE_GUIDES.md#v3-参与者验证范围)。升级参与者基础镜像时同步核对 pm-service 的 verifier/validation.rs 中的 Lean 工具链和 Mathlib 修订号。先部署支持共享草稿的 Host，再发布配套 Worker 和安装包。旧 Host 不会确认共享能力，Compose 会保持未就绪。`basic` tier 加入后只领 L1 与公理审计；`heavy` tier 需要同时通过策略探针、L2 预检与整题证书探针（Host 下发挑战、Worker 就地编译验证）。升级权限按成员授予 `trusted_verifier` 角色即可，不再有 `advanced_workers` 这类按 Worker ID 的镜像白名单。可信 Worker 原有的正式证明、胶水及公理审计权限继续由令牌角色决定。含准入会话的认领只进入该会话的草稿或证书队列。
 
 1. 从 Goldbach 的公开检出按提交导出干净的 `lean/` 构建上下文。启用 Goldbach 构建时，[Verifier Dockerfile](../deploy/Dockerfile.verifier) 校验 Lean 版本与 Lake 锁文件，预热 Mathlib，构建官方 `grh_show_term` 的 `GRH` 目标及 `checklemma`。需要的公开社区模块通过空格分隔的 `COMMUNITY_TARGETS` 随团队镜像预编译。Linux amd64 和 arm64 使用对应的 Lean 发布校验和。
 
@@ -308,7 +335,7 @@ proofmesh verifier-worker --url "$BASE" --admission
    cp .dockerignore "$context/.dockerignore"
    lock_sha=$(sha256sum "$context/lake-manifest.json" | cut -d' ' -f1)
    worker_bundle=$(mktemp -d)
-   python3 scripts/build_worker.py --out "$worker_bundle"
+   cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$worker_bundle"
    docker buildx build --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier --platform linux/amd64,linux/arm64 \
      --build-arg "GOLDBACH_COMMIT=$commit" \
      --build-arg "GOLDBACH_MANIFEST_SHA256=$lock_sha" \
@@ -407,9 +434,23 @@ proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT
 
 在管理员面板的 **Goldbach 提交格式** 中选择 **仅 Lean 源码**（默认）或 **Lean 源码 + KProof（等待证书）**。启用证书队列后才可选择带证书模式，该模式需要当前合并版本的证书为 `READY`。停用队列会暂停已有的带证书提交，管理员仍可进入面板切回源码模式。网关私下取件，把配对的源码和 Worker 已回读的 KProof 交给官方 CLI 打包上传。证书缺失、版本不匹配或官方 CLI 无法接收时不会自动降级。旧任务若显示 `NOT_QUEUED`，任务 Planner 可执行 `proofmesh-client certificate "$TASK_ID" --url "$BASE" --retry`。
 
-网关使用官方 `claim` 和私密 `submit`，源码模式附带 `--no-kproof`。网关在专用分支仅提交指定 Lean 文件，沿用 ProofMesh 的主要模型和 Harness 归因。切换提交格式后，已登记的上传沿用原格式。主站状态和本地回执均显示中断的上传尚未登记时，网关在原租约内按当前格式恢复。切换到 KProof 时，网关等待当前合并版本的证书就绪。Lean 编译留在验证节点。提交账号可以从网关已登录的 GitHub 账号中选择，网关核对身份并为本次官方 CLI 调用固定该账号的凭据。主站因额度拒绝认领后，若官方工具未留下租约或待确认认领，网关可直接使用管理员新选的账号。已有租约或待确认认领仍绑定原账号。如果官方工具刚写入租约时网关中断，重启后会先用原账号查询租约状态。主站确认租约过期后，仍在目录且符合当前策略的题目会在新的检出目录中重新认领。
+使用独立版 [Goldbach CLI](https://github.com/Goldbach-Proofs/goldbach-proofs-cli) 时，在网关的受控环境文件中设置 `PROOFMESH_GOLDBACH_CLI`，指向可信安装目录中 `goldbach_cli.py` 的绝对路径。保留 `--repo` 指向官方证明仓库。目录查询和 CLI 默认使用 `https://www.goldbach.tech`，如需切换环境，两者共用 `GOLDBACH_SITE`。独立 CLI 2.8.0 的 `submit` 只接收源码，不支持 `--no-kproof`。未指定独立 CLI 时仍调用证明仓库内的 `tools/goldbach.py`，该旧入口保留证书适配和源码模式的 `--no-kproof`。
+
+网关在专用分支只提交分配的 Lean 入口和所属辅助模块，沿用 ProofMesh 的主要模型和 Harness 归因。切换提交格式后，已登记的上传沿用原格式。主站状态和本地回执均显示中断的上传尚未登记时，网关在原租约内按当前格式恢复。切换到 KProof 时，网关等待当前合并版本的证书就绪。Lean 编译留在验证节点。提交账号可以从网关已登录的 GitHub 账号中选择，网关核对身份并为本次官方 CLI 调用固定该账号的凭据。主站因额度拒绝认领后，若官方工具未留下租约或待确认认领，网关可直接使用管理员新选的账号。已有租约或待确认认领仍绑定原账号。如果官方工具刚写入租约时网关中断，重启后会先用原账号查询租约状态。主站确认租约过期后，仍在目录且符合当前策略的题目会在新的检出目录中重新认领。
 
 在面板查看网关最近联系时间和最近 100 条任务状态。完整记录保存在网关数据库 `runtime_settings` 的 `goldbach_gateway_jobs` 中。上传受理和主站验收分别记录，后者附发布提交编号。网关重启后用原任务分支和官方 `status --json` 恢复。状态查询超时后，网关在下一轮继续对账。主站拒绝的证明等修订版通过整题核验后再提交。源码模式按 Lean 源码去重，KProof 模式按 Lean 源码和证书摘要去重。跳过重复提交时，面板保留回执原有的合并版本，并在诊断中列出跳过的版本。如果修订版上传中断，网关会核对回执；主站仍只登记了上一份被拒证明时，可直接提交更新且已核验的版本。遇到认领拒绝或连续上传错误，处理网关日志指出的环节，使用 `proofmesh goldbach-gateway retry --task 题号` 加上与 `run` 相同的参数（含数据库 DSN）恢复该任务。
+
+### 多文件提交与 L2 验收（#488）
+
+源码上限按[独立 CLI 2.8.0 的 Desk 规则](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/blob/925e91bcf2478e89c4955a18add75047c49c6603/goldbach_cli/lean_guard.py#L147-L215)计算。每个文件最多 128 KiB，每包最多 128 个文件、16 MiB。入口、生成的导入行和辅助模块都计入 UTF-8 字节预算。128 KiB 以内原样提交。超限时按拓扑顺序把完整节点分配到题目目录下的 `Part1.lean`、`Part2.lean` 等模块。每一部分导入前一部分，入口导入最后一部分并保留根定理和冻结命题检查。单节点或根定理过大、共享前置代码依赖局部作用域时，需要手动重新分解。网关在申请新租约前先检查已有的合并源码能否打包。
+
+Host 对整份合并源码执行分包可行性检查，Worker 仍编译整份源码并审计公理。仅有 `MERGED` 不放行。使用远程核验时，先给可信 Worker 配置 `--tier heavy`，确认在线心跳包含 `L2`、L2 自检通过且可以领取 `LONG` 作业。再给实际执行合并的 Python 兼容 Host 加 `--remote-l2`。保留现有 L2 或就绪证书门禁。关闭远程 L2 时去掉 Host 的 `--remote-l2` 并重启，未取得有效证书的未预检任务将等待核验。
+
+部署时分别检查运行中的兼容 Host、Worker 和网关。仅更新 Rust Host 或下载目录里的 Worker 不会替换这三个进程。兼容 Host 需同步当前分包模块和最终检查逻辑，旧版文件状态网关应保留其原有状态后端。先备份服务配置和运行版本，确认没有在途上传，再切换。回滚时恢复原有服务路径和参数，保留原状态、分支和回执。
+
+在仓库根目录执行 `PYTHONPATH=/path/to/goldbach-proofs-cli python3 -m pytest -q tests/test_goldbach_sources.py::test_standalone_cli_reads_staged_bundle`，用已安装的独立 CLI 离线读取实际 Git 差异。路径应指向包含 `goldbach_cli/` 包的目录。未安装此包时该项会跳过。
+
+端到端验收用两个各约 80 KiB 的独立子节点，确认最终 L2 通过后才开放源码，入口与两个辅助模块可被独立 CLI 读取。隔离 Desk 验证一次认领、一次上传以及重启后的回执对账。正式验收只使用目录中仍开放、允许提交且已通过整题核验的真实任务，分别核对上传回执和主站终态。禁止向主站发送合成任务。
 
 ## 单 Host 程序升级（Linux / systemd）
 
@@ -584,23 +625,29 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 
 从旧版 Goldbach JSON 状态切换前，先停止新认领和新上传，让旧网关完成对账并排空在途提交，再停止旧 Host 和网关写入。迁移脚本的 `--legacy-state-dir` 只导入 `*.goldbach-pool.json` / `*.goldbach-policy.json`；支持此前以 SQLite 文件名或 `proofmesh.state` 为前缀的文件，写入 `runtime_settings` 的 `pool` / `policy`。旧的 `jobs.json`、`catalogue.json`、`public-details/`、`sync-retry-at.json` 没有导入路径，新版网关也不会读取它们；必须确认没有在途提交后再切换，避免丢失提交回执和幂等记录。该选项配合下面的 `--sqlite` 一次性迁移命令使用，不是向已运行的 PostgreSQL 库追加导入状态。
 
-旧版 SQLite 黑板文件（如 `team.sqlite3`）迁移至 PostgreSQL 16 时，应先停止旧 Host 写入，再使用仓库内置的一次性迁移与全表校验脚本 `scripts/migrate_sqlite_to_pg.py` 完成导入与核验。脚本以严格只读方式打开 SQLite（`file:...?mode=ro`）并执行 `PRAGMA integrity_check`，通过 `proofmesh/migrations.py` 初始化目标库结构与 `schema_migrations` 校验和（同时满足 Python Host 与 Rust `pm-host` 启动检查）。数据导入在持锁的写事务中重检目标是否非空，按外键拓扑顺序（含自引用表父行优先）迁移数据并重置全部 `SERIAL`/`IDENTITY` 序列；在同一事务内逐表比对行数与规范化 SHA-256 校验和，并核对序列及迁移记录，全部通过后才提交。校验失败则回滚数据导入和序列变更，可修正原因后重跑。
+旧版 SQLite 黑板迁移至 PostgreSQL 16 时，先停写并用 SQLite 备份接口生成独立快照，核对文件摘要。将快照只读挂载，保留原库和日志。按[导入与恢复手册](../rust/tools/pm-sqlite-import/README.md)备份 PostgreSQL，准备专用空模式，通过私有环境传入 `PROOFMESH_DATABASE_URL` 和 `PROOFMESH_DB_SCHEMA`。Host 和导入器必须使用相同模式。示例假设旧策略目录也已冻结，无外置策略时在三步中都省去 `--legacy-state-dir`。
 
 ```sh
-# 1. 预检（不写入 PostgreSQL）：检查 SQLite 完整性、表/列差异与行数
-python scripts/migrate_sqlite_to_pg.py --sqlite /var/lib/proofmesh/team.sqlite3 --database-url "$PROOFMESH_DATABASE_URL" --dry-run
-
-# 2. 执行一次性原子迁移与全表校验（可选导入旧版 Goldbach JSON sidecar 并输出脱敏报告）
-python scripts/migrate_sqlite_to_pg.py \
-  --sqlite /var/lib/proofmesh/team.sqlite3 \
-  --database-url "$PROOFMESH_DATABASE_URL" \
-  --legacy-state-dir /var/lib/proofmesh \
-  --json-report /var/lib/proofmesh/migration-report.json
-
-# 3. 独立只读复核（不修改 PostgreSQL）：复核行数、SHA-256、序列水位与 schema_migrations
-python scripts/migrate_sqlite_to_pg.py --sqlite /var/lib/proofmesh/team.sqlite3 --database-url "$PROOFMESH_DATABASE_URL" --verify-only
+set -eu
+cargo build --locked --release --manifest-path rust/Cargo.toml -p pm-host -p pm-sqlite-import
+bin=rust/target/release
+snapshot=/mnt/backup/team.sqlite3
+settings=/mnt/backup
+sha256sum "$snapshot"
+"$bin/pm-sqlite-import" --sqlite "$snapshot" --legacy-state-dir "$settings" --dry-run
+"$bin/pm-host" --migrate
+"$bin/pm-sqlite-import" --sqlite "$snapshot" --legacy-state-dir "$settings" --import
+"$bin/pm-sqlite-import" --sqlite "$snapshot" --legacy-state-dir "$settings" --verify-only
+sha256sum "$snapshot"
 ```
 
-- **默认防覆盖保护**：若目标 PostgreSQL 非空（`schema_migrations` 除外），脚本默认拒绝执行；仅在确认可清空重导时显式追加 `--truncate`。
-- **旧快照兼容**：缺少新版 PostgreSQL 表（如 `runtime_settings`、`verifier_admission_challenges`）或带默认值的新列（如 `seq`、`exploration_events.model_id`）时自动按列交集补齐默认值，并在报告中记录多余列与旧版 `verifier_admissions.tier` 映射。
-- **凭据脱敏**：日志与 `--json-report` 输出均自动将 DSN 中的密码脱敏为 `***`。
+预检只读源快照。建表迁移单独提交，导入事务会在获取写锁后重新确认目标为空。核对标准输出的 JSON 报告、源文件摘要、行数、序列和业务抽样后再切换。若提交响应丢失，先运行 `--verify-only`，不要直接重复写入。Rust 导入器拒绝非空目标和未知源列，不提供 `--truncate`。旧版 `scripts/migrate_sqlite_to_pg.py` 仅保留为历史兼容入口。两版摘要算法不同，跨版本对照应核对实际业务行和下一序列值。
+
+### Goldbach 积分同步（默认关闭）
+
+先在 goldbach-web 配置受信的集体 GitHub UID 与独立服务密钥，确认两端时钟同步。引擎复用 PostgreSQL runtime_settings，网关与积分进程必须连接同一个 Host 库和 schema。
+
+1. 使用 `cargo build --locked --release --manifest-path rust/Cargo.toml -p pm-service --bin pm-contribution` 构建计分工具。将生成的二进制安装到积分服务示例指定的路径。使用与网关相同的 Python 包版本。
+2. 仅在积分服务的私有环境文件中配置 `GOLDBACH_PROOFMESH_SECRET` 与 `PROOFMESH_POINTS_URL`（HTTPS 站点根地址，默认 www.goldbach.tech）。不要给提交 checkout、成员或 Worker 传递密钥。按 deploy/proofmesh-goldbach-points.service.example 运行单个同步进程。
+3. 在提交网关专用环境中启用 `PROOFMESH_POINTS_ENABLED=1`。仅对启用后首次确认的官方通过记录建账。核对主站总榜、小时榜与个人回执。原题切换重计，同题子节点切换继续，个人报备优先。没有新鲜实例心跳或无有效原题节点的连接不代报。
+4. 查询 runtime_settings 中 goldbach_points:batch: 前缀的记录时只读取 state、next 和 failures。排查 no_weight、连续失败或长期 pending。原始快照仅供计分进程处理，禁止将库内容复制到日志或 PR。提交成功后的补绑每小时复核一次，已完成批次每日对账。单独暂停积分服务可停止全部跨站写入，网关继续排队。关闭网关开关会停止为新通过任务建账。

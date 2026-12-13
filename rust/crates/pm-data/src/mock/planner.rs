@@ -1,7 +1,11 @@
 //! In-memory mock repository for Phase 4 Slice 2 (`RuntimeSettingsRepository` &
 //! `PlannerWriteRepository`).
 
-use crate::{DataError, PlannerWriteRepository, RuntimeSettingsRepository};
+use crate::{
+    DataError, GoldbachCandidate, GoldbachCertificateRow, GoldbachCreditRow,
+    GoldbachEvidenceRepository, GoldbachModuleManifest, GoldbachReadRepository,
+    GoldbachTaskSnapshot, PlannerWriteRepository, RuntimeSettingsRepository,
+};
 use async_trait::async_trait;
 use pm_domain::*;
 use std::collections::BTreeMap;
@@ -73,6 +77,60 @@ impl MockPlannerRepo {
 }
 
 #[async_trait]
+impl GoldbachReadRepository for MockPlannerRepo {
+    // Inert gateway surface for planner-mock tests; the PostgreSQL suite
+    // covers the real projection.
+    async fn goldbach_candidates(&self) -> Result<Vec<GoldbachCandidate>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn goldbach_task_snapshot(
+        &self,
+        _task_id: &str,
+    ) -> Result<Option<GoldbachTaskSnapshot>, DataError> {
+        Ok(None)
+    }
+}
+
+#[async_trait]
+impl GoldbachEvidenceRepository for MockPlannerRepo {
+    // Inert gateway evidence surface for planner-mock tests; the real
+    // projections are exercised against PostgreSQL 16.
+    async fn goldbach_credit_rows(
+        &self,
+        _task_id: &str,
+    ) -> Result<Vec<GoldbachCreditRow>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn goldbach_task_exists(&self, _task_id: &str) -> Result<bool, DataError> {
+        Ok(false)
+    }
+
+    async fn goldbach_certificate_row(
+        &self,
+        _task_id: &str,
+    ) -> Result<Option<GoldbachCertificateRow>, DataError> {
+        Ok(None)
+    }
+
+    async fn goldbach_certificate_artifact(
+        &self,
+        _snapshot: &GoldbachCertificateRow,
+    ) -> Result<Option<Vec<u8>>, DataError> {
+        Ok(None)
+    }
+
+    async fn goldbach_module_manifest(
+        &self,
+        _module_name: &str,
+        _version_sha256: &str,
+    ) -> Result<Option<GoldbachModuleManifest>, DataError> {
+        Ok(None)
+    }
+}
+
+#[async_trait]
 impl RuntimeSettingsRepository for MockPlannerRepo {
     async fn read_runtime_setting(
         &self,
@@ -119,6 +177,66 @@ impl RuntimeSettingsRepository for MockPlannerRepo {
 
 #[async_trait]
 impl PlannerWriteRepository for MockPlannerRepo {
+    async fn replan_node(
+        &self,
+        _actor: &PlannerActor,
+        args: &serde_json::Value,
+        _now: f64,
+    ) -> Result<serde_json::Value, DomainError> {
+        let node_id = args
+            .get("node_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DomainError::BadRequest("node_id is required".into()))?;
+        let mut state = self.state.write().expect("mock planner lock");
+        let node = state
+            .nodes
+            .get_mut(node_id)
+            .ok_or_else(|| DomainError::NotFound(node_id.into()))?;
+        if node.status == "PRUNED" {
+            return Err(DomainError::Conflict("cannot replan a pruned node".into()));
+        }
+        node.status = "OPEN".into();
+        Ok(
+            serde_json::json!({"node_id": node_id, "version": node.lease_epoch + 1, "status": "OPEN"}),
+        )
+    }
+
+    async fn review_count_counterexample(
+        &self,
+        _actor: &PlannerActor,
+        args: &serde_json::Value,
+        _now: f64,
+    ) -> Result<serde_json::Value, DomainError> {
+        let node_id = args
+            .get("node_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DomainError::BadRequest("node_id is required".into()))?;
+        let failure_id = args
+            .get("failure_id")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| DomainError::BadRequest("failure_id is required".into()))?;
+        let decision = args
+            .get("decision")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| DomainError::BadRequest("decision is required".into()))?;
+        if !matches!(decision, "confirm" | "dismiss") {
+            return Err(DomainError::BadRequest(
+                "decision must be confirm or dismiss".into(),
+            ));
+        }
+        let mut state = self.state.write().expect("mock planner lock");
+        let node = state
+            .nodes
+            .get_mut(node_id)
+            .ok_or_else(|| DomainError::NotFound(node_id.into()))?;
+        if decision == "confirm" {
+            node.status = "NEEDS_REPLAN".into();
+        }
+        Ok(
+            serde_json::json!({"node_id":node_id,"version":node.lease_epoch,"failure_id":failure_id,"disposition":if decision == "confirm" {"CONFIRMED"} else {"DISMISSED"},"status":node.status}),
+        )
+    }
+
     async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
         Ok(self.inspect(|state| {
             state
@@ -402,6 +520,22 @@ impl PlannerWriteRepository for MockPlannerRepo {
             status: "OPEN".into(),
             released: true,
             reason: reason.to_string(),
+        })
+    }
+
+    async fn resolve_failure_aggregate(
+        &self,
+        _actor: &PlannerActor,
+        aggregate_id: i64,
+        reason: &str,
+        _now: f64,
+    ) -> Result<ResolveFailureAggregateResult, DomainError> {
+        Ok(ResolveFailureAggregateResult {
+            aggregate_id,
+            status: "RESOLVED".into(),
+            reason: reason.into(),
+            resumed_node_ids: Vec::new(),
+            skipped_manual_pause_ids: Vec::new(),
         })
     }
 

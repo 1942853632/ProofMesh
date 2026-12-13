@@ -3,11 +3,18 @@
 //! This is the only crate allowed to wire `pm-data`, `pm-service`, and
 //! `pm-router` together, and the only crate allowed to depend on an HTTP client.
 
+#[cfg(unix)]
+mod archive_capacity_cli;
 mod background;
 mod checkpoint_sink;
 mod config;
+#[cfg(unix)]
+mod dispatch_cli;
 mod fallback;
 mod migrate_cli;
+#[cfg(unix)]
+mod sync_cli;
+mod upload_recovery;
 mod wiring;
 
 use std::error::Error;
@@ -44,9 +51,42 @@ async fn shutdown_signal() {
     }
 }
 
+fn main() -> Result<(), Box<dyn Error>> {
+    // Keep local inspection independent of the runtime and Host configuration.
+    #[cfg(unix)]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().is_some_and(|arg| arg == "--archive-capacity") {
+            return archive_capacity_cli::run(args);
+        }
+    }
+    run_async()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    match migrate_cli::parse_args(std::env::args().skip(1)) {
+async fn run_async() -> Result<(), Box<dyn Error>> {
+    let args = std::env::args().skip(1);
+    let mut args = args.peekable();
+    #[cfg(unix)]
+    if args.peek().is_some_and(|arg| arg == "--dispatch-goldbach") {
+        args.next();
+        return dispatch_cli::run(args.collect()).await;
+    }
+    #[cfg(unix)]
+    if args.peek().is_some_and(|arg| arg == "--sync-goldbach") {
+        args.next();
+        return sync_cli::run(args.collect()).await;
+    }
+    if args.peek().is_some_and(|arg| arg == "--reconcile-upload") {
+        args.next();
+        return upload_recovery::run(args.collect()).await;
+    }
+    #[cfg(unix)]
+    if args.peek().is_some_and(|arg| arg == "--replay-events") {
+        args.next();
+        return replay_events(args.collect()).await;
+    }
+    match migrate_cli::parse_args(args) {
         Ok(migrate_cli::CliCommand::Serve) => run_server().await,
         Ok(migrate_cli::CliCommand::Migrate) => {
             std::process::exit(migrate_cli::run_migration_from_env().await);
@@ -58,6 +98,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
+#[cfg(unix)]
+async fn replay_events(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    use pm_data::event_outbox::ReplayRange;
+    const USAGE: &str = "usage: pm-host --replay-events cursor|source-ms START END NEW_DIRECTORY";
+    let [kind, start, end, dir] = args.as_slice() else {
+        return Err(USAGE.into());
+    };
+    let (start, end) = (start.parse::<i64>()?, end.parse::<i64>()?);
+    let range = match kind.as_str() {
+        "cursor" => ReplayRange::Cursor(start, end),
+        "source-ms" => ReplayRange::SourceMs(start, end),
+        _ => return Err(USAGE.into()),
+    };
+    let config = migrate_cli::MigrationConfig::from_env()
+        .map_err(|_| "invalid PostgreSQL replay configuration")?;
+    let pool = pm_data::PgPoolHandle::connect(&config.pool)
+        .await
+        .map_err(|_| "replay database unavailable")?;
+    let count = pm_host::archive::replay::export(&pool, range, std::path::Path::new(dir)).await?;
+    println!("exported {count} events");
+    Ok(())
+}
+
 async fn run_server() -> Result<(), Box<dyn Error>> {
     let mut env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     if let Ok(directive) = format!("{}=off", pm_domain::CHECKPOINT_TARGET).parse() {
@@ -66,14 +129,34 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
     let checkpoint_cfg = CheckpointSinkConfig::from_env();
     let checkpoint_layer = CheckpointLayer::from_config(&checkpoint_cfg)
         .map_err(|error| format!("checkpoint log configuration error: {error}"))?;
-    let checkpoint_filter = CheckpointLayer::layer_filter(checkpoint_cfg.enabled);
+    #[cfg(unix)]
+    checkpoint_layer.start_maintenance();
+    #[cfg(unix)]
+    let event_archive = match std::env::var("PROOFMESH_EVENT_CONSUMER").as_deref() {
+        Ok("1") => Some(
+            checkpoint_layer
+                .archive
+                .clone()
+                .ok_or("event consumer requires PROOFMESH_ARCHIVE_DIR")?,
+        ),
+        Ok("0") | Err(std::env::VarError::NotPresent) => None,
+        _ => return Err("PROOFMESH_EVENT_CONSUMER must be 0 or 1".into()),
+    };
+    let checkpoint_filter = CheckpointLayer::layer_filter(
+        checkpoint_cfg.enabled || checkpoint_cfg.archive_dir.is_some(),
+    );
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_filter(env_filter))
         .with(checkpoint_layer.with_filter(checkpoint_filter))
         .init();
 
     let config = HostConfig::from_env().map_err(|error| format!("configuration error: {error}"))?;
-    let runtime = build_host_runtime(&config).await?;
+    let runtime = build_host_runtime(
+        &config,
+        #[cfg(unix)]
+        event_archive,
+    )
+    .await?;
     let listener = TcpListener::bind(config.bind).await?;
     tracing::info!(
         addr = %config.bind,
@@ -83,6 +166,7 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
         background_tasks = !runtime.background.is_empty(),
         backend = %config.backend,
         timeout_secs = config.timeout.as_secs(),
+        traffic = ?config.traffic,
         public_dashboard = config.public_dashboard,
         github_login = config.github_login,
         metacognition = config.metacognition,
@@ -108,6 +192,13 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    mod gateway_pg;
+    mod github_account_pg;
+    mod oauth_pg;
+    mod settings_pg;
+    mod toolkit_pg;
+    mod worker_http;
+
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
     use std::time::Duration;
@@ -148,6 +239,7 @@ mod tests {
             trust_proxy_hops: 0,
             routes: RouteGroup::PHASE_ONE.into_iter().collect(),
             timeout: Duration::from_secs(5),
+            traffic: Default::default(),
             fallback_timeout: None,
             public_live_cache: Duration::from_secs(2),
             l1_sandbox: "remote".to_string(),
@@ -158,7 +250,11 @@ mod tests {
             metacognition: false,
             client_artifacts_hosted: false,
             github_login: false,
+            open_registration: false,
             github_enforced: false,
+            github_client_id: None,
+            github_origin: None,
+            github_client_secret: None,
             public_dashboard: true,
             host_token: None,
             member_tokens: Vec::new(),
@@ -354,15 +450,6 @@ mod tests {
         format!("http://{addr}")
     }
 
-    async fn closed_upstream() -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener");
-        let addr = listener.local_addr().expect("addr");
-        drop(listener);
-        format!("http://{addr}")
-    }
-
     fn proxy_config(upstream: String, routes: BTreeSet<RouteGroup>) -> HostConfig {
         let mut config = unwired_config();
         config.fallback_upstream = Some(upstream);
@@ -379,7 +466,6 @@ mod tests {
             "get_task_overview",
             "get_allowed_import_signatures",
             "search_task_imports",
-            "search_toolkit_catalog",
         ] {
             assert_eq!(config.routing.route(tool), McpToolRoute::FallbackPython);
         }
@@ -414,11 +500,34 @@ mod tests {
         assert!(!config.metacognition);
         assert!(!config.client_artifacts_hosted);
         assert!(!config.github_login);
+        assert!(!config.open_registration);
         assert_eq!(config.l1_sandbox, "remote");
         assert_eq!(config.public_live_cache, Duration::from_secs(2));
         assert!(!config.unsafe_host_l1);
         assert!(config.tier_overrides.is_empty());
         assert!(config.member_tier_overrides.is_empty());
+    }
+
+    #[test]
+    fn open_registration_defaults_only_to_official_origins_and_respects_override() {
+        for (origin, override_value, expected) in [
+            ("https://proofmesh.goldbach.tech/", None, true),
+            ("https://proofmesh.dwknowledge.cloud", None, true),
+            ("https://proofmesh.goldbach.tech.example", None, false),
+            ("https://proofmesh.goldbach.tech", Some("0"), false),
+            ("https://private.example", Some("1"), true),
+        ] {
+            let mut vars = vec![
+                ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+                ("PROOFMESH_RUST_GITHUB_LOGIN", "1"),
+                ("PROOFMESH_ORIGIN", origin),
+            ];
+            if let Some(setting) = override_value {
+                vars.push(("PROOFMESH_OPEN_REGISTRATION", setting));
+            }
+            let config = HostConfig::from_lookup(lookup(&vars)).expect("config");
+            assert_eq!(config.open_registration, expected);
+        }
     }
 
     #[test]
@@ -834,14 +943,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fallback_reports_unreachable_upstreams() {
-        let upstream = closed_upstream().await;
+    async fn fallback_preserves_upstream_bad_gateway() {
+        let upstream = spawn(
+            Router::new().fallback(|| async { (StatusCode::BAD_GATEWAY, "gateway response") }),
+        )
+        .await;
         let config = proxy_config(upstream, [RouteGroup::Runtime].into_iter().collect());
         let router = build_host_router(&config).await.expect("router");
         let (status, _, body) = call(router, request("/api/tasks")).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
-        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
-        assert_eq!(payload["error"], "upstream_unreachable");
+        assert_eq!(body, b"gateway response");
     }
 
     #[tokio::test]
@@ -990,10 +1101,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_heartbeat_publishes_inventory_only_on_final_page() {
+        use pm_data::{PgPoolConfig, PgPoolHandle};
+        use serde_json::{json, Value};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        async fn worker(pool: &PgPoolHandle) -> (Value, f64) {
+            let (raw, at): (String, f64) = sqlx::query_as(
+                "SELECT capabilities, last_heartbeat_at FROM verifier_workers WHERE worker_id='paged'",
+            )
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+            (serde_json::from_str(&raw).unwrap(), at)
+        }
+
+        let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+            assert_ne!(
+                std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+                Ok("1"),
+                "PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL"
+            );
+            return;
+        };
+        let schema = format!(
+            "pm_inventory_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+            .await
+            .unwrap();
+        pm_data::ensure_migration_schema(&admin, &schema)
+            .await
+            .unwrap();
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", &dsn),
+            ("PROOFMESH_RUST_PG_SCHEMA", &schema),
+            ("PROOFMESH_RUST_ROUTES", "verifiers"),
+            (
+                "PROOFMESH_RUST_MEMBER_TOKENS",
+                "Inventory:fixture-key:trusted_verifier",
+            ),
+        ]))
+        .unwrap();
+        let fixture_config = PgPoolConfig::new(dsn).with_schema(&schema);
+        let local = tokio::task::LocalSet::new();
+        let result = local.run_until(local.spawn_local(async move {
+            let fixture = PgPoolHandle::connect(&fixture_config).await.unwrap();
+            pm_data::apply_schema_migrations(&fixture, &pm_data::load_schema_bundle().unwrap(), pm_router::now_seconds()).await.unwrap();
+            let url = format!("{}/api/verifiers/heartbeat", spawn(build_host_router(&config).await.unwrap()).await);
+            let client = reqwest::Client::new();
+            let heartbeat = |capabilities: Value| {
+                let request = client.post(&url).bearer_auth("fixture-key")
+                    .header("content-type", "application/json")
+                    .body(json!({"worker_id":"paged", "backend":"lean", "worker_version":"2.14.0", "capabilities":capabilities}).to_string());
+                async move {
+                    let response = request.send().await.unwrap();
+                    let status = response.status();
+                    let body = response.text().await.unwrap();
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    let reply: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(reply["ok"], true);
+                    assert_eq!(reply["worker_id"], "paged");
+                    reply
+                }
+            };
+            let legacy = heartbeat(json!({"modules":["Old"]})).await;
+            assert!(legacy.get("inventory_batch").is_none());
+            let incumbent = worker(&fixture).await;
+            assert_eq!(incumbent.0["modules"], json!(["Old"]));
+
+            let id = "0123456789abcdef0123456789abcdef";
+            let page = |index: u8, modules: Value| json!({
+                "inventory_batch": {"id": id, "index": index, "total": 2},
+                "local_environment_id": format!("sha256:{}", "ab".repeat(32)),
+                "modules": modules,
+                "module_builds": [],
+                "profile_inventory_at": 10
+            });
+            let pending = heartbeat(page(0, json!(["Zeta", "Shared"]))).await;
+            assert_eq!(pending["inventory_batch"], id);
+            assert_eq!(worker(&fixture).await, incumbent);
+
+            let complete = heartbeat(page(1, json!(["Shared", "Alpha"]))).await;
+            assert!(complete.get("inventory_batch").is_none());
+            let (published, at) = worker(&fixture).await;
+            assert_eq!(published["modules"], json!(["Alpha", "Shared", "Zeta"]));
+            assert!(published.get("inventory_batch").is_none());
+            assert!(at > incumbent.1);
+            assert!((published["profile_inventory_at"].as_f64().unwrap() - at).abs() < 1e-6);
+            fixture.close().await;
+        })).await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(admin.pool())
+            .await
+            .unwrap();
+        admin.close().await;
+        result.unwrap();
+    }
+
+    #[tokio::test]
     async fn prover_disconnect_returns_committed_stop_while_notices_are_locked() {
         use std::env;
-        use std::path::Path;
-        use std::process::Command;
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
@@ -1015,21 +1228,12 @@ mod tests {
         let admin = pm_data::PgPoolHandle::connect(&pm_data::PgPoolConfig::new(&dsn))
             .await
             .expect("connect to the test database");
+        pm_data::ensure_migration_schema(&admin, &schema)
+            .await
+            .unwrap();
         let test_schema = schema.clone();
         let local = tokio::task::LocalSet::new();
         let result = local.run_until(local.spawn_local(async move {
-            let status = Command::new(
-                env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()),
-            )
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .arg("-c")
-            .arg("import os, sys; from proofmesh.db import ProofMeshDB; ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()")
-            .arg(&test_schema)
-            .status()
-            .expect("launch the canonical Python schema bootstrap");
-            assert!(status.success());
-
             let config = HostConfig::from_lookup(lookup(&[
                 ("PROOFMESH_DATABASE_URL", &dsn),
                 ("PROOFMESH_RUST_PG_SCHEMA", &test_schema),
@@ -1038,6 +1242,7 @@ mod tests {
             ]))
             .expect("test host configuration");
             let fixture = pm_data::PgPoolHandle::connect(&pm_data::PgPoolConfig::new(&dsn).with_schema(&test_schema)).await.unwrap();
+            pm_data::apply_schema_migrations(&fixture, &pm_data::load_schema_bundle().unwrap(), pm_router::now_seconds()).await.unwrap();
             sqlx::query("DELETE FROM schema_migrations WHERE version=6").execute(fixture.pool()).await.unwrap();
             let err = build_host_router(&config).await.expect_err("missing required version 6");
             assert!(err.contains("missing required versions [6]"), "{err}");
@@ -1543,7 +1748,14 @@ mod tests {
             pm_data::MockNodeWriteRepo::new(),
             McpConfig::default(),
         ));
-        let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(auth, mcp, true));
+        let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
+            auth,
+            mcp,
+            Arc::new(pm_service::AdminSettingsService::new(
+                pm_data::MockPlannerRepo::new(),
+                true,
+            )),
+        ));
         let upstream = Arc::new(ExplorationUpstream(AtomicU8::new(0)));
         let state = AppState::new(mock_registry_service(
             Duration::ZERO,
@@ -1608,6 +1820,320 @@ mod tests {
         upstream.0.store(3, Ordering::SeqCst);
         assert_eq!(list(app, "planner-key").await, disabled);
         assert_eq!(list(build_router(state), "planner-key").await, disabled);
+    }
+
+    #[tokio::test]
+    async fn admin_settings_surface_end_to_end_with_cas_and_restore() {
+        use axum::http::header;
+        use pm_data::MockPlannerRepo;
+        use pm_router::{build_router, AppState, FallbackHandler, SettingsControlService};
+        use pm_service::auth::{StaticMember, StaticTokenConfig};
+        use pm_service::AdminSettingsService;
+
+        struct UpstreamEcho;
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for UpstreamEcho {
+            async fn forward(&self, req: Request<Body>) -> Response {
+                Response::builder()
+                    .status(StatusCode::IM_A_TEAPOT)
+                    .header("x-upstream", "python")
+                    .body(Body::from(req.uri().path().to_string()))
+                    .expect("upstream echo")
+            }
+        }
+
+        let mut cfg = StaticTokenConfig {
+            host_token: Some("tok-host".to_string()),
+            public_dashboard: true,
+            ..Default::default()
+        };
+        cfg.members.insert(
+            "tok-admin".to_string(),
+            StaticMember {
+                member_id: "Ops".to_string(),
+                roles: vec!["admin".to_string()],
+            },
+        );
+        cfg.members.insert(
+            "tok-ada".to_string(),
+            StaticMember {
+                member_id: "Ada".to_string(),
+                roles: vec!["prover".to_string()],
+            },
+        );
+
+        let info = runtime_info(&unwired_config());
+        let registry = Arc::new(ServiceRegistry::new(
+            pm_data::MockRepo::new(info.clone()),
+            pm_data::MockSystemRepository::new(info),
+            cfg,
+            TierConfig::default(),
+        ));
+        let read_service: Arc<dyn ReadService> = Arc::new(RegistryService::new(
+            registry,
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "remote".to_string(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        ));
+
+        let host_settings: Arc<dyn SettingsControlService> = Arc::new(HostSettingsService::new(
+            Arc::new(AdminSettingsService::new(MockPlannerRepo::new(), true)),
+        ));
+        let app = build_router(
+            AppState::new(read_service.clone())
+                .with_settings_service(Some(host_settings))
+                .with_fallback(Some(Arc::new(UpstreamEcho)))
+                .with_routes([RouteGroup::AdminControl].into_iter().collect()),
+        );
+
+        let anon = Request::builder()
+            .uri("/api/admin/settings")
+            .body(Body::empty())
+            .expect("anon request");
+        let get = |token: &str| {
+            Request::builder()
+                .uri("/api/admin/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("get request")
+        };
+        let post = |token: &str, body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("post request")
+        };
+
+        // Anonymous and non-admin callers are rejected before any storage access.
+        let (status, _, _) = call(app.clone(), anon).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call(app.clone(), get("tok-ada")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let key = "planner_can_create_tasks";
+        let (status, _, body) = call(app.clone(), get("tok-admin")).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            listed[key],
+            serde_json::json!({"value":true,"startup":true,"overridden":false,"version":0})
+        );
+        for (key, expected, value, status) in [
+            (key, 0, serde_json::json!(false), StatusCode::OK),
+            (key, 0, serde_json::json!(true), StatusCode::CONFLICT),
+            (key, 1, serde_json::Value::Null, StatusCode::OK),
+            (key, 2, serde_json::json!(false), StatusCode::OK),
+            (key, 1, serde_json::Value::Null, StatusCode::CONFLICT),
+            (key, 1, serde_json::json!(true), StatusCode::CONFLICT),
+            (key, 3, serde_json::json!("false"), StatusCode::BAD_REQUEST),
+            (
+                "goldbach_outbox",
+                0,
+                serde_json::Value::Null,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let body = serde_json::json!({"key":key,"expected":expected,"value":value});
+            assert_eq!(call(app.clone(), post("tok-admin", body)).await.0, status);
+        }
+        assert_eq!(
+            call(
+                app.clone(),
+                post("tok-admin", serde_json::json!({"key":key,"expected":3}))
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Without a wired settings service the route fails closed with 503.
+        let unwired_app = build_router(
+            AppState::new(read_service)
+                .with_fallback(Some(Arc::new(UpstreamEcho)))
+                .with_routes([RouteGroup::AdminControl].into_iter().collect()),
+        );
+        let (status, _, _) = call(unwired_app, get("tok-admin")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Dropping the AdminControl group hands the path back to the Python proxy.
+        let rolled_back_app = build_router(
+            AppState::new(mock_registry_service(
+                Duration::from_secs(2),
+                HealthExtras {
+                    l1_sandbox: "remote".to_string(),
+                    unsafe_host_l1: false,
+                    metacognition: false,
+                },
+            ))
+            .with_fallback(Some(Arc::new(UpstreamEcho)))
+            .with_routes(RouteGroup::PHASE_ONE.into_iter().collect()),
+        );
+        let (status, headers, _) = call(rolled_back_app, get("tok-admin")).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(
+            headers.get("x-upstream").and_then(|v| v.to_str().ok()),
+            Some("python")
+        );
+    }
+
+    #[tokio::test]
+    async fn toolkit_search_rest_route_serves_native_and_hands_off_scoped_queries() {
+        use axum::http::header;
+        use pm_data::mock::nodes::MockProofTask;
+        use pm_data::MockNodeWriteRepo;
+        use pm_data::MockPlannerRepo;
+        use pm_router::{build_router, AppState, FallbackHandler, McpControlService};
+        use pm_service::auth::{AuthService, StaticMember, StaticTokenConfig};
+        use pm_service::McpService;
+
+        struct Echo;
+
+        #[async_trait::async_trait]
+        impl FallbackHandler for Echo {
+            async fn forward(&self, req: Request<Body>) -> Response {
+                Response::builder()
+                    .status(StatusCode::IM_A_TEAPOT)
+                    .header("x-upstream", "python")
+                    .body(Body::from(req.uri().path().to_string()))
+                    .expect("echo")
+            }
+        }
+
+        let mut cfg = StaticTokenConfig {
+            host_token: Some("tok-host".to_string()),
+            public_dashboard: true,
+            ..Default::default()
+        };
+        cfg.members.insert(
+            "tok-ada".to_string(),
+            StaticMember {
+                member_id: "Ada".to_string(),
+                roles: vec!["prover".to_string()],
+            },
+        );
+
+        let info = runtime_info(&unwired_config());
+        let auth_repo = pm_data::MockRepo::new(info);
+        let auth_svc = Arc::new(AuthService::new(auth_repo, cfg.clone()));
+
+        let node_repo = MockNodeWriteRepo::new();
+        node_repo.seed(|st| {
+            st.tasks.insert(
+                "task-1".to_string(),
+                MockProofTask {
+                    task_id: "task-1".to_string(),
+                    allowed_imports: vec!["Mathlib".into()],
+                    ..Default::default()
+                },
+            );
+        });
+        let mut deployment = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            (
+                "PROOFMESH_TOOLKIT_CATALOG",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/toolkit-catalog.json"
+                ),
+            ),
+        ]))
+        .expect("deployment configuration");
+        // The REST route authorizes through the read service, so its registry
+        // must carry the same member tokens as the MCP auth service.
+        let registry = ServiceRegistry::new(
+            pm_data::MockRepo::new(runtime_info(&unwired_config())),
+            pm_data::MockSystemRepository::new(runtime_info(&unwired_config())),
+            cfg.clone(),
+            TierConfig::default(),
+        );
+        let read_service: Arc<dyn ReadService> = Arc::new(RegistryService::new(
+            Arc::new(registry),
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "remote".to_string(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        ));
+        let state = |deployment: &HostConfig| {
+            let svc = Arc::new(McpService::new(
+                node_repo.clone(),
+                load_mcp_config(deployment).unwrap(),
+            ));
+            let settings = Arc::new(pm_service::AdminSettingsService::new(
+                MockPlannerRepo::new(),
+                true,
+            ));
+            let host: Arc<dyn McpControlService> =
+                Arc::new(HostMcpService::new(auth_svc.clone(), svc, settings));
+            AppState::new(read_service.clone())
+                .with_mcp_service(Some(host))
+                .with_routes(RouteGroup::ALL.into_iter().collect())
+        };
+
+        let req = |query: &str| {
+            Request::get(format!("/api/toolkit/search?{query}"))
+                .header(header::AUTHORIZATION, "Bearer tok-ada")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let scoped = "query=sieve&task_id=task-1&only_importable=true";
+        let app = build_router(state(&deployment));
+        for query in ["query=sieve", scoped] {
+            let (status, _, body) = call(app.clone(), req(query)).await;
+            assert_eq!(status, StatusCode::OK);
+            let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let kit = &result["entries"][0];
+            assert_eq!(kit["id"], "sieve-kit");
+            assert_eq!(kit["importable_in_task"], query == scoped);
+            assert_eq!(kit["verifier_ready_observed"], false);
+            assert_eq!(kit["reuse_mode"], "reference_or_request_import");
+        }
+        assert_eq!(
+            call(app, req("query=sieve&task_id=absent")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        deployment.fallback_upstream = Some("http://127.0.0.1:1".into());
+        let app = build_router(state(&deployment).with_fallback(Some(Arc::new(Echo))));
+        let (status, headers, _) = call(app.clone(), req(scoped)).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(headers["x-upstream"], "python");
+        for bad in [
+            "task_id=bad%0Aname",
+            "task_id=%20",
+            "limit=0&task_id=task-1",
+            "offset=-1&task_id=task-1",
+            "kind=unknown&task_id=task-1",
+            "only_importable=maybe",
+            "task_id=T&task_id=U",
+        ] {
+            assert_eq!(
+                call(app.clone(), req(&format!("query=sieve&{bad}")))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
+        let credential_text = format!("query=pm_{}&task_id=task-1", "x".repeat(43));
+        assert_eq!(
+            call(app, req(&credential_text)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        deployment.toolkit_catalog = None;
+        let unavailable = build_router(state(&deployment).with_fallback(Some(Arc::new(Echo))));
+        let (status, _, body) = call(unavailable, req(scoped)).await;
+        assert_eq!(status, StatusCode::OK);
+        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result["available"], false);
+        assert_eq!(result["task_id"], "task-1");
     }
 
     #[tokio::test]
@@ -1708,7 +2234,7 @@ mod tests {
                 },
             );
         });
-        let deployment = HostConfig::from_lookup(lookup(&[
+        let mut deployment = HostConfig::from_lookup(lookup(&[
             ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
             (
                 "PROOFMESH_IMPORT_SIGNATURE_INDEX",
@@ -1726,17 +2252,33 @@ mod tests {
             ),
         ]))
         .expect("deployment configuration");
+        deployment.fallback_upstream = Some("http://127.0.0.1:1".into());
         let mcp_svc = Arc::new(McpService::new(
             node_repo,
             load_mcp_config(&deployment).unwrap(),
         ));
-        let host_mcp: Arc<dyn McpControlService> =
-            Arc::new(HostMcpService::new(auth_svc.clone(), mcp_svc, true));
-
         let planner_repo = MockPlannerRepo::new();
+        let operator_settings = Arc::new(pm_service::AdminSettingsService::new(
+            planner_repo.clone(),
+            true,
+        ));
+        let host_mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
+            auth_svc.clone(),
+            mcp_svc,
+            operator_settings.clone(),
+        ));
+        let gateway = Arc::new(pm_service::goldbach::GoldbachGatewayService::new(
+            planner_repo.clone(),
+            planner_repo.clone(),
+            true,
+        ));
         let planner_svc = Arc::new(PlannerWriteService::new(planner_repo));
-        let host_planner: Arc<dyn PlannerControlService> =
-            Arc::new(HostPlannerService::new(auth_svc, planner_svc, "lean"));
+        let host_planner: Arc<dyn PlannerControlService> = Arc::new(HostPlannerService::new(
+            auth_svc,
+            planner_svc,
+            gateway,
+            "lean",
+        ));
 
         let read_service: Arc<dyn ReadService> = mock_registry_service(
             Duration::from_secs(2),
@@ -1909,23 +2451,51 @@ mod tests {
             .contains("list_exploration"));
 
         // 4. Planner create_task -> update_task_policy -> set_node_guidance & routing.
-        let create_req = Request::builder()
-            .method("POST")
-            .uri("/api/tasks")
+        let create_req = || {
+            Request::builder()
+                .method("POST")
+                .uri("/api/tasks")
+                .header(header::AUTHORIZATION, "Bearer tok-plan")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "task_id": "T-e2e",
+                        "root_node_id": "N-e2e",
+                        "module_name": "Conjectures.Test.E2E",
+                        "frozen_statement": "theorem e2e : True",
+                        "priority": 25
+                    })
+                    .to_string(),
+                ))
+                .expect("create req")
+        };
+        let setting = "planner_can_create_tasks";
+        operator_settings
+            .set(setting, 0, &false.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            call(app.clone(), create_req()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let mcp_create = || {
+            Request::post("/mcp")
             .header(header::AUTHORIZATION, "Bearer tok-plan")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                serde_json::json!({
-                    "task_id": "T-e2e",
-                    "root_node_id": "N-e2e",
-                    "module_name": "Conjectures.Test.E2E",
-                    "frozen_statement": "theorem e2e : True",
-                    "priority": 25
-                })
-                .to_string(),
-            ))
-            .expect("create req");
-        let (status, _, body) = call(app.clone(), create_req).await;
+            .body(Body::from(serde_json::json!({"jsonrpc":"2.0", "id":7, "method":"tools/call", "params":{"name":"create_task","arguments":{}}}).to_string())).unwrap()
+        };
+        let (status, _, body) = call(app.clone(), mcp_create()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["code"],
+            -32003
+        );
+        operator_settings
+            .set(setting, 1, &serde_json::Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(call(app.clone(), mcp_create()).await.0, StatusCode::OK);
+        let (status, _, body) = call(app.clone(), create_req()).await;
         assert_eq!(status, StatusCode::CREATED);
         let created: serde_json::Value = serde_json::from_slice(&body).expect("created json");
         assert_eq!(created["task_id"], "T-e2e");

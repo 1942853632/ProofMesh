@@ -1,6 +1,8 @@
 //! Phase 4 PostgreSQL 16 integration tests for `SchemaMigrationRepository` and
-//! `AccountAdminRepository` against the canonical Python-bootstrapped schema.
+//! `AccountAdminRepository` against the canonical Rust-bootstrapped schema.
 
+#[path = "common/bootstrap.rs"]
+mod bootstrap;
 use pm_data::{
     AccountAdminRepository, ClusterRepository, DataError, PgPoolConfig, PgPoolHandle,
     PgRepositories, SchemaMigrationRepository,
@@ -8,8 +10,6 @@ use pm_data::{
 use pm_domain::*;
 use std::{
     env,
-    path::Path,
-    process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -17,7 +17,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     let repo = PgRepositories::new(pool.clone());
 
-    // 1. Schema migrations table was populated by Python ProofMeshDB bootstrap
+    // 1. Schema migrations table was populated by the embedded migration bundle
     let migrations = repo.list_recorded_migrations().await.unwrap();
     assert!(
         migrations
@@ -60,7 +60,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     let attached_agent = repo
         .prover_attach(
             "Ada",
-            "issuer_1",
+            ProverIssuer::Other("issuer_1"),
             1,
             "Ada:prover-1-0001",
             "sess_hash_1",
@@ -74,7 +74,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     let double_err = repo
         .prover_attach(
             "Ada",
-            "issuer_2",
+            ProverIssuer::Other("issuer_2"),
             1,
             "Ada:prover-1-0001",
             "sess_hash_2",
@@ -209,6 +209,95 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     assert!(repo.delete_github_session("gh_sess_1").await.unwrap());
     assert!(!repo.delete_github_session("gh_sess_1").await.unwrap());
 
+    // 5b. GitHub device credential: INSERT + ON CONFLICT(github_id,name,role) DO UPDATE token_hash
+    repo.create_github_device(4242, "laptop", "prover", "dev_tok_a")
+        .await
+        .unwrap();
+    repo.create_github_device(4242, "laptop", "prover", "dev_tok_b")
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM github_devices WHERE github_id = 4242",)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT token_hash FROM github_devices \
+             WHERE github_id = 4242 AND name = 'laptop' AND role = 'prover'",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap(),
+        "dev_tok_b"
+    );
+    repo.create_github_device(4242, "laptop", "draft_verifier", "dev_tok_c")
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM github_devices WHERE github_id = 4242",)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap(),
+        2
+    );
+
+    // 5c. Device-flow repo additions (#416 Cut 2): verifier mutual-exclusion
+    // delete, replacement issuer fence (instances.release_issuer) and the
+    // account pending read.
+    repo.create_github_device(4242, "gpu", "draft_verifier", "dev_tok_draft")
+        .await
+        .unwrap();
+    assert!(repo
+        .delete_github_device(4242, "gpu", "draft_verifier")
+        .await
+        .unwrap());
+    assert!(!repo
+        .delete_github_device(4242, "gpu", "draft_verifier")
+        .await
+        .unwrap());
+
+    repo.create_github_device(4242, "gpu2", "trusted_verifier", "dev_tok_trusted_old")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO prover_instances(member_id, slot, agent_id, enabled, session_hash, issuer_hash, last_seen_at) \
+         VALUES('Fence', 1, 'Fence:prover-1-0001', 1, 'fence_sess', 'dev_tok_trusted_old', 10.0)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    repo.release_github_device_replacement(4242, "gpu2", "trusted_verifier", 3000.0)
+        .await
+        .unwrap();
+    let (session, issuer): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT session_hash, issuer_hash FROM prover_instances WHERE agent_id = 'Fence:prover-1-0001'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(session, None);
+    assert_eq!(issuer, None);
+    // A triple with no device row is a no-op, not an error.
+    repo.release_github_device_replacement(4242, "gpu2", "planner", 3001.0)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO github_requests(github_id, login, member_id, credential_hash, requested_at, request_id, roles) \
+         VALUES(4343, 'pending-gh', 'Pending', 'cred', 1000.0, 'req_1', '[]')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.github_request_member(4343).await.unwrap(),
+        Some("Pending".into())
+    );
+    assert_eq!(repo.github_request_member(9999).await.unwrap(), None);
+
     // 6. Global notice publish (idempotent) + revoke
     let notice = repo
         .publish_global_notice(&PublishNoticeDbParams {
@@ -252,6 +341,8 @@ async fn exercise_account_admin(config: PgPoolConfig) {
         notice.id
     );
 
+    check_activation_atomicity(&pool, &repo).await;
+    check_join_accounting(&pool, &repo).await;
     pool.close().await;
 }
 
@@ -283,31 +374,218 @@ async fn postgres_phase4_account_admin_contract() {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
     };
-    const BOOTSTRAP: &str = "
-import os, sys
-from proofmesh.db import ProofMeshDB
-ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
-";
-    let result = tokio::spawn(async move {
-        let status =
-            Command::new(env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
-                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
-                .env("PYTHONDONTWRITEBYTECODE", "1")
-                .arg("-c")
-                .arg(BOOTSTRAP)
-                .arg(config.schema.as_ref().unwrap())
-                .status()
-                .expect("launch Python schema bootstrapper");
-        assert!(status.success(), "canonical schema bootstrap failed");
-        let schema_name = config.schema.clone().unwrap();
-        exercise_account_admin(config).await;
-        eprintln!("Verified Phase 4 PostgreSQL 16 contract against schema {schema_name}");
-    })
-    .await;
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&config).await;
+            let schema_name = config.schema.clone().unwrap();
+            exercise_account_admin(config).await;
+            eprintln!("Verified Phase 4 PostgreSQL 16 contract against schema {schema_name}");
+        }))
+        .await;
     sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(admin.pool())
         .await
         .unwrap();
     admin.close().await;
     result.unwrap();
+}
+
+async fn check_activation_atomicity(pool: &PgPoolHandle, repo: &PgRepositories) {
+    let db = pool.pool();
+    let member = GitHubMemberRecord {
+        github_id: 7171,
+        member_id: "Activation".into(),
+        roles: vec!["planner".into()],
+        ..Default::default()
+    };
+    sqlx::query(
+        r#"INSERT INTO github_members(github_id, login, member_id, roles, joined_at)
+        VALUES (7171,'test','Activation','["planner"]',0)"#,
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    repo.create_github_session("activate_once", 7171, "test", 100., 5000.)
+        .await
+        .unwrap();
+    repo.create_github_device(7171, "box", "prover", "old_digest")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO prover_instances(member_id,slot,agent_id,enabled,session_hash,issuer_hash,last_seen_at)
+        VALUES('Activation',1,'Activation:prover-1-0001',1,'active_session','old_digest',1.)").execute(db).await.unwrap();
+    let mut devices = [
+        DeviceEnrollment {
+            name: "box".into(),
+            role: "prover".into(),
+            token_hash: "replacement".into(),
+        },
+        DeviceEnrollment {
+            name: "box".into(),
+            role: "planner".into(),
+            token_hash: "replacement".into(),
+        },
+    ];
+    // Force a constraint failure on device two, after the issuer was fenced.
+    assert!(repo
+        .activate_github_devices("activate_once", &member, &devices, 200.)
+        .await
+        .is_err());
+    let before: (String, String, i64) = sqlx::query_as(
+        "SELECT token_hash,session_hash,
+        (SELECT count(*) FROM github_audit WHERE github_id=7171)
+        FROM github_devices JOIN prover_instances ON issuer_hash=token_hash WHERE github_id=7171",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(before, ("old_digest".into(), "active_session".into(), 0));
+    devices[1].token_hash = "another_digest".into();
+    let mut stale = member.clone();
+    stale.roles = vec!["admin".into()];
+    assert!(matches!(
+        repo.activate_github_devices("activate_once", &stale, &devices, 201.)
+            .await,
+        Err(DataError::InvalidGitHubSession)
+    ));
+    let (l, r) = tokio::join!(
+        repo.activate_github_devices("activate_once", &member, &devices, 204.),
+        repo.activate_github_devices("activate_once", &member, &devices, 204.)
+    );
+    assert!(matches!(
+        (l, r),
+        (Ok(()), Err(DataError::InvalidGitHubSession))
+            | (Err(DataError::InvalidGitHubSession), Ok(()))
+    ));
+    let after: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+       (SELECT count(*) FROM github_sessions WHERE github_id=7171),
+       (SELECT count(*) FROM github_devices WHERE github_id=7171),
+       (SELECT count(*) FROM github_audit WHERE github_id=7171 AND action='authorize_device'),
+       (SELECT count(*) FROM prover_instances WHERE issuer_hash='old_digest')",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(after, (0, 2, 2, 0));
+    assert!(matches!(
+        repo.prover_attach(
+            "Activation",
+            ProverIssuer::Device("old_digest"),
+            1,
+            "Activation:prover-1-0001",
+            "stale_session",
+            209.
+        )
+        .await,
+        Err(DataError::InvalidGitHubSession)
+    ));
+    repo.prover_attach(
+        "Activation",
+        ProverIssuer::Device("replacement"),
+        1,
+        "Activation:prover-1-0001",
+        "fresh_session",
+        210.,
+    )
+    .await
+    .unwrap();
+}
+
+async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
+    let db = pool.pool();
+    sqlx::query("INSERT INTO github_sessions(session_hash,github_id,login,expires_at) VALUES ('join-one',9001,'join-demo',5000),('join-two',9001,'join-demo',5000),('other',9002,'other',5000)").execute(db).await.unwrap();
+    let mut join = GitHubJoinParams {
+        bind_only: false,
+        session_hash: "join-one".into(),
+        code_hash: None,
+        open_registration: true,
+        member_id: "JoinDemo".into(),
+        roles: vec!["prover".into()],
+        now: 3000.,
+    };
+    for (session, at) in [("join-one", 5000.), ("absent", 3000.)] {
+        join.session_hash = session.into();
+        join.now = at;
+        let Err(error) = repo.join_github(&join, &[]).await else {
+            panic!("invalid session accepted")
+        };
+        assert!(matches!(error.into_domain(), DomainError::Unauthorized(_)));
+    }
+    join.session_hash = "join-one".into();
+    join.now = 3000.;
+    join.open_registration = false;
+    assert!(matches!(
+        repo.join_github(&join, &[]).await,
+        Err(DataError::NotFound(_))
+    ));
+    join.open_registration = true;
+    // A schema-level advisory lock with the same numeric ID must not block a join.
+    let mut lock = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(9001::bigint)")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), repo.join_github(&join, &[]))
+            .await
+            .unwrap()
+            .unwrap()
+            .roles,
+        ["prover"]
+    );
+    lock.rollback().await.unwrap();
+    join.roles = vec!["planner".into()];
+    assert!(repo.join_github(&join, &[]).await.is_err());
+    repo.create_invite(&InsertInviteParams {
+        invite_id: "join-invite".into(),
+        code_hash: "synthetic-join-code".into(),
+        code_hint: "fixture".into(),
+        role: "planner".into(),
+        roles: vec!["planner".into()],
+        max_uses: 2,
+        expires_at: Some(5000.),
+        created_by: Some("admin".into()),
+        created_at: 2999.,
+        note: "fixture".into(),
+    })
+    .await
+    .unwrap();
+    join.code_hash = Some("synthetic-join-code".into());
+    let other = GitHubJoinParams {
+        bind_only: false,
+        session_hash: "join-two".into(),
+        code_hash: join.code_hash.clone(),
+        open_registration: true,
+        member_id: join.member_id.clone(),
+        roles: join.roles.clone(),
+        now: 3001.,
+    };
+    let (a, b) = tokio::join!(repo.join_github(&join, &[]), repo.join_github(&other, &[]));
+    assert_eq!(a.unwrap().roles, ["planner"]);
+    assert_eq!(b.unwrap().roles, ["planner"]);
+    join.session_hash = "other".into();
+    join.member_id = "joindemo".into();
+    assert!(matches!(
+        repo.join_github(&join, &[]).await,
+        Err(DataError::Conflict(_))
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>(
+            "SELECT uses_count FROM invite_codes WHERE invite_id='join-invite'"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM github_audit WHERE github_id=9001 AND action='grant_planner'"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap(),
+        1
+    );
 }

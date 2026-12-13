@@ -53,7 +53,7 @@ pub trait AccountAdminRepository: Send + Sync {
     async fn prover_attach(
         &self,
         member_id: &str,
-        issuer_hash: &str,
+        issuer: ProverIssuer<'_>,
         slot: i32,
         default_agent_id: &str,
         new_session_hash: &str,
@@ -79,6 +79,11 @@ pub trait AccountAdminRepository: Send + Sync {
     ) -> Result<ProverPulseResult, DataError>;
 
     // Invites & member tokens (/api/invites/redeem, /api/admin/invites*, /api/admin/tokens*)
+    async fn join_github(
+        &self,
+        params: &GitHubJoinParams,
+        reserved_members: &[String],
+    ) -> Result<GitHubMembership, DataError>;
     async fn create_invite(&self, params: &InsertInviteParams) -> Result<InviteRecord, DataError>;
     async fn list_invites(&self, now: f64) -> Result<Vec<InviteRecord>, DataError>;
     async fn revoke_invite(&self, invite_id: &str, now: f64) -> Result<InviteRecord, DataError>;
@@ -104,7 +109,36 @@ pub trait AccountAdminRepository: Send + Sync {
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DataError>;
 
+    async fn promote_github_verifier(
+        &self,
+        actor: &str,
+        input: &PromoteGitHubVerifier,
+        now: f64,
+    ) -> Result<u64, DataError>;
+
     // GitHub OAuth flows, sessions, devices & audit (/auth/github/*)
+    async fn request_binding(
+        &self,
+        session: &str,
+        hash: &str,
+        request_id: &str,
+        members: &LegacyMembers,
+        now: f64,
+    ) -> Result<(), DataError>;
+    async fn manage_github(
+        &self,
+        actor: &str,
+        action: GitHubManagement,
+        members: &LegacyMembers,
+        now: f64,
+    ) -> Result<serde_json::Value, DataError>;
+    async fn github_activity(
+        &self,
+        member: &str,
+        setup: bool,
+        now: f64,
+        stale: f64,
+    ) -> Result<(serde_json::Value, Vec<serde_json::Value>), DataError>;
     async fn create_github_flow(
         &self,
         state_hash: &str,
@@ -125,6 +159,13 @@ pub trait AccountAdminRepository: Send + Sync {
         now: f64,
         expires_at: f64,
     ) -> Result<(), DataError>;
+    async fn activate_github_devices(
+        &self,
+        session_hash: &str,
+        member: &GitHubMemberRecord,
+        devices: &[DeviceEnrollment],
+        now: f64,
+    ) -> Result<(), DataError>;
     async fn delete_github_session(&self, session_hash: &str) -> Result<bool, DataError>;
     async fn list_github_devices(
         &self,
@@ -132,11 +173,19 @@ pub trait AccountAdminRepository: Send + Sync {
     ) -> Result<Vec<GitHubDeviceSummary>, DataError>;
     async fn revoke_github_device(
         &self,
+        session: Option<&str>,
         github_id: i64,
         device_id: i64,
         actor: &str,
         member_id: &str,
         now: f64,
+    ) -> Result<(), DataError>;
+    async fn create_github_device(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+        token_hash: &str,
     ) -> Result<(), DataError>;
     async fn record_github_audit(
         &self,
@@ -146,6 +195,26 @@ pub trait AccountAdminRepository: Send + Sync {
         member_id: Option<&str>,
         now: f64,
     ) -> Result<(), DataError>;
+    /// Delete the opposite verifier device of the same name
+    /// (`device_auth.activate_devices`: raw DELETE, no issuer release, no audit).
+    async fn delete_github_device(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+    ) -> Result<bool, DataError>;
+    /// Fence Prover work from a device token being replaced by re-enrollment
+    /// (`instances.release_issuer` on the previous token of `(github_id, name, role)`).
+    async fn release_github_device_replacement(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+        now: f64,
+    ) -> Result<(), DataError>;
+    /// Pending binding request of a GitHub user (`github_requests.member_id`),
+    /// reported as `pending` by the account read segment.
+    async fn github_request_member(&self, github_id: i64) -> Result<Option<String>, DataError>;
 
     // Global notices (/api/admin/notices*, publish_global_notice, revoke_global_notice)
     async fn publish_global_notice(
@@ -308,6 +377,50 @@ async fn release_prover_agent_tx(
     Ok(())
 }
 
+async fn check_new_member(
+    conn: &mut PgConnection,
+    member: &str,
+    reserved_members: &[String],
+) -> Result<(), DataError> {
+    // Serialize concurrent redemptions that resolve to the same case-insensitive
+    // member_id; member_tokens has no LOWER(member_id) unique constraint.
+    // Use the 2-arg (int4, int4) advisory lock namespace so it is physically isolated
+    // from Python's 1-arg schema-scoped pg_advisory_xact_lock(hashtext(current_schema())).
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pm_member_id'), hashtext(lower($1)))")
+        .bind(member)
+        .execute(&mut *conn)
+        .await?;
+
+    let reserved = reserved_members
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(member));
+    let taken = if reserved {
+        true
+    } else {
+        sqlx::query(
+                "SELECT 1 FROM member_tokens WHERE LOWER(member_id) = LOWER($1) \
+                 UNION ALL SELECT 1 FROM github_requests WHERE LOWER(member_id) = LOWER($1) \
+                 UNION ALL SELECT 1 FROM github_members WHERE LOWER(member_id) = LOWER($1) \
+                 UNION ALL SELECT 1 FROM tasks WHERE LOWER(owner_planner) = LOWER($1) \
+                 UNION ALL SELECT 1 FROM tasks, \
+                     jsonb_array_elements_text(COALESCE(NULLIF(tasks.co_planners, ''), '[]')::jsonb) AS co(val) \
+                     WHERE LOWER(co.val) = LOWER($1) \
+                 LIMIT 1",
+            )
+            .bind(member)
+            .fetch_optional(&mut *conn)
+            .await?
+            .is_some()
+    };
+    if taken {
+        return Err(DataError::Conflict(
+            "member_id is already registered".into(),
+        ));
+    }
+
+    Ok(())
+}
+
 fn decode_roles_json(raw: &str) -> Result<Vec<String>, DataError> {
     serde_json::from_str::<Vec<String>>(raw)
         .map_err(|e| DataError::Decode(format!("invalid roles JSON: {e}")))
@@ -382,6 +495,47 @@ fn decode_notice_row(r: &sqlx::postgres::PgRow) -> Result<SiteNoticeRecord, Data
 // AccountAdminRepository for PgRepositories
 // ---------------------------------------------------------------------------
 
+async fn create_github_device_tx(
+    tx: &mut PgConnection,
+    github_id: i64,
+    name: &str,
+    role: &str,
+    token_hash: &str,
+) -> Result<(), DataError> {
+    sqlx::query(concat!(
+        "INSERT INTO github_devices(github_id, name, role, token_hash) ",
+        "VALUES($1, $2, $3, $4) ",
+        "ON CONFLICT(github_id, name, role) DO UPDATE SET token_hash = excluded.token_hash",
+    ))
+    .bind(github_id)
+    .bind(name)
+    .bind(role)
+    .bind(token_hash)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+async fn release_github_device_replacement_tx(
+    tx: &mut PgConnection,
+    github_id: i64,
+    name: &str,
+    role: &str,
+    now: f64,
+) -> Result<(), DataError> {
+    let old = sqlx::query("SELECT token_hash FROM github_devices WHERE github_id = $1 AND name = $2 AND role = $3 FOR UPDATE")
+            .bind(github_id)
+            .bind(name)
+            .bind(role)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(old) = old {
+        let issuer_hash: String = old.try_get("token_hash")?;
+        release_issuer(tx, &issuer_hash, now).await?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl AccountAdminRepository for PgRepositories {
     async fn set_maintenance(
@@ -455,8 +609,22 @@ impl AccountAdminRepository for PgRepositories {
                 solved_last_hour.insert(agent_id, cnt);
             }
         }
+        let goldbach_points = if activity {
+            let receipt: Option<String> = sqlx::query_scalar(
+                "SELECT value FROM runtime_settings r JOIN github_members g
+                 ON r.name = 'goldbach_points:user:' || g.github_id::text
+                 WHERE g.member_id = $1",
+            )
+            .bind(member_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            receipt.and_then(|value| serde_json::from_str(&value).ok())
+        } else {
+            None
+        };
         tx.commit().await?;
         Ok(ProverSnapshotRaw {
+            goldbach_points,
             instances,
             active_leases,
             solved_last_hour,
@@ -543,13 +711,27 @@ impl AccountAdminRepository for PgRepositories {
     async fn prover_attach(
         &self,
         member_id: &str,
-        issuer_hash: &str,
+        issuer: ProverIssuer<'_>,
         slot: i32,
         default_agent_id: &str,
         new_session_hash: &str,
         now: f64,
     ) -> Result<String, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        // Take the device lock before the slot. A concurrent replacement
+        // either fences this attach or commits first and invalidates the hash.
+        let issuer_hash = match issuer {
+            ProverIssuer::Other(hash) => hash,
+            ProverIssuer::Device(hash) => {
+                let active = sqlx::query("SELECT 1 FROM github_devices d JOIN github_members m USING(github_id)
+                    WHERE d.token_hash=$1 AND m.member_id=$2 AND d.role IN ('prover','planner') FOR SHARE OF d")
+                    .bind(hash).bind(member_id).fetch_optional(&mut *tx).await?;
+                if active.is_none() {
+                    return Err(DataError::InvalidGitHubSession);
+                }
+                hash
+            }
+        };
         let rows = ensure_prover_slots(&mut tx, member_id, default_agent_id, true).await?;
         let row = rows
             .into_iter()
@@ -753,6 +935,148 @@ impl AccountAdminRepository for PgRepositories {
         Ok(record)
     }
 
+    async fn join_github(
+        &self,
+        params: &GitHubJoinParams,
+        reserved_members: &[String],
+    ) -> Result<GitHubMembership, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let session: Option<(i64, String)> = sqlx::query_as(
+            "SELECT github_id,login FROM github_sessions WHERE session_hash=$1 AND expires_at>$2 FOR SHARE",
+        )
+        .bind(&params.session_hash)
+        .bind(params.now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (uid, login) = session.ok_or(DataError::InvalidGitHubSession)?;
+        // Two browser/device sessions can join simultaneously before a member row exists.
+        lock_github_uid(&mut tx, uid).await?;
+        let existing: Option<(String, String)> = sqlx::query_as(
+            "SELECT member_id,roles FROM github_members WHERE github_id=$1 FOR UPDATE",
+        )
+        .bind(uid)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let member = &params.member_id;
+        let current = if let Some((bound, raw)) = &existing {
+            let roles = decode_roles_json(raw)?;
+            if roles.is_empty() {
+                return Err(DataError::NotFound("team membership was removed".into()));
+            }
+            if params.bind_only || bound != member {
+                return Err(DataError::Conflict("GitHub account already bound".into()));
+            }
+            roles
+        } else {
+            if params.bind_only {
+                sqlx::query("DELETE FROM github_requests WHERE github_id=$1")
+                    .bind(uid)
+                    .execute(&mut *tx)
+                    .await?;
+            } else if sqlx::query("SELECT 1 FROM github_requests WHERE github_id=$1")
+                .bind(uid)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_some()
+            {
+                return Err(DataError::Conflict("pending legacy binding".into()));
+            }
+            Vec::new()
+        };
+        let roles = if params.bind_only {
+            let (role, raw): (String, String) = sqlx::query_as(
+                "UPDATE invite_codes SET uses_count=uses_count+1 WHERE code_hash=$1
+                 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>$2)
+                 AND uses_count<max_uses RETURNING role,roles",
+            )
+            .bind(&params.code_hash)
+            .bind(params.now)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| {
+                DataError::NotFound("invalid, expired, or exhausted invite code".into())
+            })?;
+            binding_roles(&role, &decode_roles_json(&raw)?, &params.roles)?
+        } else {
+            extend_member_roles(&current, &params.roles)
+        };
+        if roles.iter().all(|r| current.contains(r)) {
+            return Ok(GitHubMembership {
+                member_id: member.clone(),
+                roles,
+            });
+        }
+        let adding_planner =
+            roles.iter().any(|r| r == "planner") && !current.iter().any(|r| r == "planner");
+        if !params.bind_only && (adding_planner || !params.open_registration) {
+            let denied =
+                || DataError::NotFound("valid invitation required for requested roles".into());
+            let code = params.code_hash.as_ref().ok_or_else(denied)?;
+            // Keep the same lock order as legacy redemption: invitation, then member name.
+            let used = sqlx::query(
+                "UPDATE invite_codes SET uses_count=uses_count+1 WHERE code_hash=$1
+                 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>$2)
+                 AND uses_count<max_uses AND roles::jsonb=jsonb_build_array(role)
+                 AND (role='planner' OR (role='prover' AND NOT $3))",
+            )
+            .bind(code)
+            .bind(params.now)
+            .bind(adding_planner)
+            .execute(&mut *tx)
+            .await?;
+            if used.rows_affected() != 1 {
+                return Err(denied());
+            }
+        }
+        let encoded = json!(roles).to_string();
+        let action = if existing.is_some() {
+            sqlx::query("UPDATE github_members SET roles=$1 WHERE github_id=$2")
+                .bind(encoded)
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?;
+            if adding_planner {
+                "grant_planner"
+            } else {
+                "add_roles"
+            }
+        } else {
+            check_new_member(&mut tx, member, reserved_members).await?;
+            let inserted = sqlx::query(
+                "INSERT INTO github_members(github_id,login,member_id,roles,joined_at)
+                 VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+            )
+            .bind(uid)
+            .bind(login)
+            .bind(member)
+            .bind(encoded)
+            .bind(params.now)
+            .execute(&mut *tx)
+            .await?;
+            if inserted.rows_affected() != 1 {
+                return Err(DataError::Conflict(
+                    "member_id is already registered".into(),
+                ));
+            }
+            "bind"
+        };
+        sqlx::query(
+            "INSERT INTO github_audit(actor,action,github_id,member_id,at) VALUES($1,$2,$3,$4,$5)",
+        )
+        .bind(uid.to_string())
+        .bind(action)
+        .bind(uid)
+        .bind(member)
+        .bind(params.now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(GitHubMembership {
+            member_id: member.clone(),
+            roles,
+        })
+    }
+
     async fn redeem_invite(
         &self,
         params: &RedeemInviteDbParams,
@@ -800,41 +1124,7 @@ impl AccountAdminRepository for PgRepositories {
             resolve_redeemed_roles(&invite_role, params.requested_roles.as_deref())
                 .map_err(|e| DataError::Conflict(e.to_string()))?;
 
-        // Serialize concurrent redemptions that resolve to the same case-insensitive
-        // member_id; member_tokens has no LOWER(member_id) unique constraint.
-        // Use the 2-arg (int4, int4) advisory lock namespace so it is physically isolated
-        // from Python's 1-arg schema-scoped pg_advisory_xact_lock(hashtext(current_schema())).
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pm_member_id'), hashtext(lower($1)))")
-            .bind(&params.member_id)
-            .execute(&mut *tx)
-            .await?;
-
-        let reserved = params
-            .reserved_members
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(&params.member_id));
-        let taken = if reserved {
-            true
-        } else {
-            sqlx::query(
-                "SELECT 1 FROM member_tokens WHERE LOWER(member_id) = LOWER($1) \
-                 UNION ALL SELECT 1 FROM github_members WHERE LOWER(member_id) = LOWER($1) \
-                 UNION ALL SELECT 1 FROM tasks WHERE LOWER(owner_planner) = LOWER($1) \
-                 UNION ALL SELECT 1 FROM tasks, \
-                     jsonb_array_elements_text(COALESCE(NULLIF(tasks.co_planners, ''), '[]')::jsonb) AS co(val) \
-                     WHERE LOWER(co.val) = LOWER($1) \
-                 LIMIT 1",
-            )
-            .bind(&params.member_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some()
-        };
-        if taken {
-            return Err(DataError::Conflict(
-                "member_id is already registered".into(),
-            ));
-        }
+        check_new_member(&mut tx, &params.member_id, &params.reserved_members).await?;
 
         let updated = sqlx::query(
             "UPDATE invite_codes SET uses_count = uses_count + 1 \
@@ -1091,6 +1381,349 @@ impl AccountAdminRepository for PgRepositories {
         Ok(record)
     }
 
+    async fn promote_github_verifier(
+        &self,
+        actor: &str,
+        input: &PromoteGitHubVerifier,
+        now: f64,
+    ) -> Result<u64, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let current: String = sqlx::query_scalar(
+            "SELECT roles FROM github_members WHERE github_id = $1 AND member_id = $2 FOR UPDATE",
+        )
+        .bind(input.github_id)
+        .bind(&input.member_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DataError::NotFound("GitHub membership".into()))?;
+        let roles = input
+            .promoted_roles(&decode_roles_json(&current)?)
+            .map_err(|err| DataError::Conflict(err.to_string()))?;
+        sqlx::query("UPDATE github_members SET roles = $1 WHERE github_id = $2")
+            .bind(json!(roles).to_string())
+            .bind(input.github_id)
+            .execute(&mut *tx)
+            .await?;
+        // Authentication reads the device role on each request. Only the next
+        // authenticated heartbeat can mark a particular Worker as trusted.
+        let promoted = sqlx::query(
+            "UPDATE github_devices SET role = 'trusted_verifier'
+             WHERE github_id = $1 AND role = 'draft_verifier'",
+        )
+        .bind(input.github_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        sqlx::query(
+            "INSERT INTO github_audit(actor, action, github_id, member_id, at)
+             VALUES ($1, 'promote_verifier', $2, $3, $4)",
+        )
+        .bind(actor)
+        .bind(input.github_id)
+        .bind(&input.member_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(promoted)
+    }
+
+    async fn github_activity(
+        &self,
+        member: &str,
+        setup: bool,
+        now: f64,
+        stale: f64,
+    ) -> Result<(serde_json::Value, Vec<serde_json::Value>), DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let mut work = json!({});
+        let predicates = [
+            ("solved", "status='VERIFIED' AND (contributor=$1 OR starts_with(contributor,$1 || ':'))"),
+            ("active", "status='LEASED' AND lease_expires_at>$2 AND (claimed_by=$1 OR starts_with(claimed_by,$1 || ':'))"),
+        ];
+        for (key, predicate) in predicates {
+            let sql = format!(
+                "SELECT task_id,node_id,count(*) OVER() FROM nodes
+                WHERE {predicate} ORDER BY task_id,node_id LIMIT 20"
+            );
+            let mut query = sqlx::query_as::<_, (String, String, i64)>(&sql).bind(member);
+            if key == "active" {
+                query = query.bind(now);
+            }
+            let rows = query.fetch_all(&mut *tx).await?;
+            let nodes = rows
+                .iter()
+                .map(|(task, node, _)| json!({"task_id":task,"node_id":node}))
+                .collect::<Vec<_>>();
+            work[key] = json!({"total":rows.first().map_or(0,|r|r.2),"nodes":nodes});
+        }
+        let workers = if setup {
+            sqlx::query_scalar(
+                "SELECT jsonb_build_object('worker_id',o.worker_id,'jobs_completed',coalesce(w.jobs_completed,0),
+                 'jobs_failed',coalesce(w.jobs_failed,0),'last_heartbeat_at',w.last_heartbeat_at,'online',CASE WHEN w.last_heartbeat_at >= $2 THEN 1 ELSE 0 END)
+                 FROM verifier_worker_owners o LEFT JOIN verifier_workers w USING(worker_id,member_id)
+                 WHERE o.member_id=$1
+                 ORDER BY w.last_heartbeat_at DESC,o.worker_id",
+            )
+            .bind(member).bind(now-stale).fetch_all(&mut *tx).await?
+        } else {
+            vec![]
+        };
+        tx.commit().await?;
+        Ok((work, workers))
+    }
+
+    async fn request_binding(
+        &self,
+        session: &str,
+        hash: &str,
+        request_id: &str,
+        members: &LegacyMembers,
+        now: f64,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let (uid, login): (i64, String) = sqlx::query_as(
+            "SELECT github_id,login
+             FROM github_sessions
+             WHERE session_hash=$1
+             AND expires_at>$2 FOR SHARE",
+        )
+        .bind(session)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DataError::InvalidGitHubSession)?;
+        lock_github_uid(&mut tx, uid).await?;
+        let (member, roles) = eligible(&mut tx, hash, members, now).await?;
+        if sqlx::query(
+            "SELECT 1 FROM github_members WHERE github_id=$1 OR lower(member_id)=lower($2)",
+        )
+        .bind(uid)
+        .bind(&member)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some()
+        {
+            return Err(DataError::Conflict("member already bound".into()));
+        }
+        sqlx::query(
+            "INSERT INTO github_requests(github_id,login,member_id,credential_hash,requested_at,request_id,roles)
+             VALUES($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT(github_id) DO UPDATE
+             SET login=excluded.login, member_id=excluded.member_id,
+             credential_hash=excluded.credential_hash,requested_at=excluded.requested_at, request_id=excluded.request_id,roles=excluded.roles",
+        )
+        .bind(uid)
+        .bind(login)
+        .bind(&member)
+        .bind(hash)
+        .bind(now)
+        .bind(request_id)
+        .bind(json!(roles).to_string())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO github_audit(actor,action,github_id,member_id,at)
+             VALUES($1,'request',$2,$3,$4)",
+        )
+        .bind(uid.to_string())
+        .bind(uid)
+        .bind(member)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn manage_github(
+        &self,
+        actor: &str,
+        action: GitHubManagement,
+        members: &LegacyMembers,
+        now: f64,
+    ) -> Result<serde_json::Value, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let audit = match action {
+            GitHubManagement::List => None,
+            GitHubManagement::Start { session_hash } => {
+                sqlx::query(
+                    "SELECT 1
+                     FROM github_sessions
+                     JOIN github_members USING(github_id)
+                     WHERE session_hash=$1
+                     AND expires_at>$2 AND member_id=$3 AND roles::jsonb ? 'admin' FOR SHARE",
+                )
+                .bind(session_hash)
+                .bind(now)
+                .bind(actor)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(DataError::InvalidGitHubSession)?;
+                sqlx::query(
+                    "INSERT INTO github_policy(singleton,legacy_deadline)
+                     VALUES(1,$1)
+                     ON CONFLICT(singleton) DO UPDATE
+                     SET legacy_deadline=coalesce(github_policy.legacy_deadline,$1)",
+                )
+                .bind(now + 30. * 86400.)
+                .execute(&mut *tx)
+                .await?;
+                Some(("start_migration", None, None))
+            }
+            GitHubManagement::Review {
+                uid,
+                request_id,
+                approve,
+            } => {
+                lock_github_uid(&mut tx, uid).await?;
+                let (member, login, hash, raw): (String, String, String, String) = sqlx::query_as(
+                    "DELETE
+                     FROM github_requests
+                     WHERE github_id=$1 AND request_id=$2
+                     RETURNING member_id,login,credential_hash,roles",
+                )
+                .bind(uid)
+                .bind(request_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| DataError::NotFound("not found".into()))?;
+                if approve {
+                    let (name, roles) =
+                        eligible(&mut tx, &hash, members, now)
+                            .await
+                            .map_err(|e| match e {
+                                DataError::NotFound(_) => DataError::NotFound(
+                                    "legacy credential no longer eligible".into(),
+                                ),
+                                e => e,
+                            })?;
+                    if name != member || roles != decode_roles_json(&raw)? {
+                        return Err(DataError::NotFound(
+                            "legacy credential no longer eligible".into(),
+                        ));
+                    }
+                    sqlx::query(
+                        "INSERT INTO github_members(github_id,login,member_id,roles,joined_at)
+                         VALUES($1,$2,$3,$4,$5)
+                         ON CONFLICT DO NOTHING
+                         RETURNING github_id",
+                    )
+                    .bind(uid)
+                    .bind(login)
+                    .bind(&member)
+                    .bind(raw)
+                    .bind(now)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| DataError::Conflict("member already bound".into()))?;
+                    sqlx::query("DELETE FROM github_requests WHERE lower(member_id)=lower($1)")
+                        .bind(&member)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                Some((
+                    if approve { "bind" } else { "reject" },
+                    Some(uid),
+                    Some(member),
+                ))
+            }
+            GitHubManagement::Membership { uid, roles } => {
+                // AuthService consults legacy_blocked only when a policy row exists
+                // or the Host explicitly enforces migration.
+                sqlx::query(
+                    "INSERT INTO github_policy(singleton) VALUES(1) ON CONFLICT DO NOTHING",
+                )
+                .execute(&mut *tx)
+                .await?;
+                if roles.is_none() {
+                    sqlx::query("DELETE FROM github_sessions WHERE github_id=$1")
+                        .bind(uid)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                let member: String = sqlx::query_scalar(
+                    "UPDATE github_members
+                     SET roles=$1,legacy_blocked=1
+                     WHERE github_id=$2
+                     RETURNING member_id",
+                )
+                .bind(json!(roles.as_deref().unwrap_or_default()).to_string())
+                .bind(uid)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| DataError::NotFound("not found".into()))?;
+                let devices: Vec<String> = sqlx::query_scalar(
+                    "DELETE FROM github_devices WHERE github_id=$1 RETURNING token_hash",
+                )
+                .bind(uid)
+                .fetch_all(&mut *tx)
+                .await?;
+                for hash in devices {
+                    release_issuer(&mut tx, &hash, now).await?;
+                }
+                sqlx::query(
+                    "UPDATE prover_instances
+                     SET session_hash=NULL,issuer_hash=NULL
+                     WHERE member_id=$1",
+                )
+                .bind(&member)
+                .execute(&mut *tx)
+                .await?;
+                Some((
+                    if roles.is_some() { "roles" } else { "remove" },
+                    Some(uid),
+                    Some(member),
+                ))
+            }
+        };
+        if let Some((action, uid, member)) = audit {
+            sqlx::query(
+                "INSERT INTO github_audit(actor,action,github_id,member_id,at)
+                 VALUES($1,$2,$3,$4,$5)",
+            )
+            .bind(actor)
+            .bind(action)
+            .bind(uid)
+            .bind(member)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let mut view: serde_json::Value = sqlx::query_scalar(
+            "SELECT jsonb_build_object(
+             'deadline',(SELECT legacy_deadline
+             FROM github_policy
+             WHERE singleton=1),
+             'members',ARRAY(SELECT to_jsonb(m)
+             FROM github_members m
+             ORDER BY github_id),
+             'requests',ARRAY(SELECT to_jsonb(r) FROM (
+                 SELECT github_id,login,member_id,roles,requested_at,request_id
+                 FROM github_requests ORDER BY github_id
+             ) r),
+             'audit',ARRAY(SELECT to_jsonb(a)
+             FROM github_audit a
+             ORDER BY id DESC LIMIT 50),
+             'legacy',ARRAY(SELECT jsonb_build_object('member_id',member_id,'token_hint',token_hint,'source','invite','last_used_at',last_used_at,'revoked_at',revoked_at)
+             FROM member_tokens
+             ORDER BY member_id))",
+        )
+        .fetch_one(&mut *tx).await?;
+        let usage: Vec<(String, f64)> =
+            sqlx::query_as("SELECT credential_hash,last_used_at FROM github_legacy_usage")
+                .fetch_all(&mut *tx)
+                .await?;
+        let usage: BTreeMap<_, _> = usage.into_iter().collect();
+        for (hash, (member, _)) in members {
+            view["legacy"].as_array_mut().unwrap().push(json!({
+                "member_id":member,"token_hint":"static","source":"static",
+                "last_used_at":usage.get(hash),"revoked_at":null
+            }));
+        }
+        tx.commit().await?;
+        Ok(view)
+    }
     async fn create_github_flow(
         &self,
         state_hash: &str,
@@ -1166,6 +1799,92 @@ impl AccountAdminRepository for PgRepositories {
         Ok(())
     }
 
+    async fn activate_github_devices(
+        &self,
+        session_hash: &str,
+        member: &GitHubMemberRecord,
+        devices: &[DeviceEnrollment],
+        now: f64,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        // DELETE locks the setup session first (same order as join_github).
+        // A competing activation waits, then sees zero rows. Rollback restores it.
+        let consumed = sqlx::query(
+            "DELETE FROM github_sessions WHERE session_hash=$1 AND github_id=$2 AND expires_at>$3",
+        )
+        .bind(session_hash)
+        .bind(member.github_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if consumed.rows_affected() != 1 {
+            return Err(DataError::InvalidGitHubSession);
+        }
+        let raw: String = sqlx::query_scalar(
+            "SELECT roles FROM github_members WHERE github_id=$1 AND member_id=$2 FOR UPDATE",
+        )
+        .bind(member.github_id)
+        .bind(&member.member_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DataError::InvalidGitHubSession)?;
+        let roles = decode_roles_json(&raw)?;
+        let grants = available_roles(&roles);
+        if roles != member.roles
+            || devices.is_empty()
+            || devices.iter().any(|d| !grants.contains(&d.role))
+        {
+            return Err(DataError::InvalidGitHubSession);
+        }
+        for device in devices {
+            if let Some(other) = device.opposite_verifier() {
+                release_github_device_replacement_tx(
+                    &mut tx,
+                    member.github_id,
+                    &device.name,
+                    other,
+                    now,
+                )
+                .await?;
+                sqlx::query(
+                    "DELETE FROM github_devices WHERE github_id=$1 AND name=$2 AND role=$3",
+                )
+                .bind(member.github_id)
+                .bind(&device.name)
+                .bind(other)
+                .execute(&mut *tx)
+                .await?;
+            }
+            release_github_device_replacement_tx(
+                &mut tx,
+                member.github_id,
+                &device.name,
+                &device.role,
+                now,
+            )
+            .await?;
+            create_github_device_tx(
+                &mut tx,
+                member.github_id,
+                &device.name,
+                &device.role,
+                &device.token_hash,
+            )
+            .await?;
+            sqlx::query(
+                "INSERT INTO github_audit(actor, action, github_id, member_id, at)
+                VALUES($1,'authorize_device',$2,$1,$3)",
+            )
+            .bind(&member.member_id)
+            .bind(member.github_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn delete_github_session(&self, session_hash: &str) -> Result<bool, DataError> {
         let started = Instant::now();
         let mut tx = self.pool.begin_read_write().await?;
@@ -1215,6 +1934,7 @@ impl AccountAdminRepository for PgRepositories {
 
     async fn revoke_github_device(
         &self,
+        session: Option<&str>,
         github_id: i64,
         device_id: i64,
         actor: &str,
@@ -1222,6 +1942,22 @@ impl AccountAdminRepository for PgRepositories {
         now: f64,
     ) -> Result<(), DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        if let Some(hash) = session {
+            sqlx::query(
+                "SELECT 1
+                 FROM github_sessions s
+                 JOIN github_members m USING(github_id)
+                 WHERE session_hash=$1 AND github_id=$2
+                 AND expires_at>$3 AND member_id=$4 AND roles::jsonb!='[]'::jsonb FOR SHARE",
+            )
+            .bind(hash)
+            .bind(github_id)
+            .bind(now)
+            .bind(member_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(DataError::InvalidGitHubSession)?;
+        }
         let device = sqlx::query(
             "DELETE FROM github_devices WHERE id = $1 AND github_id = $2 RETURNING token_hash",
         )
@@ -1233,22 +1969,7 @@ impl AccountAdminRepository for PgRepositories {
             return Err(DataError::NotFound(device_id.to_string()));
         };
         let issuer_hash: String = device.try_get("token_hash")?;
-        let agent_rows =
-            sqlx::query("SELECT agent_id FROM prover_instances WHERE issuer_hash = $1")
-                .bind(&issuer_hash)
-                .fetch_all(&mut *tx)
-                .await?;
-        for r in agent_rows {
-            let agent_id: String = r.try_get("agent_id")?;
-            release_prover_agent_tx(&mut tx, &agent_id, now).await?;
-        }
-        sqlx::query(
-            "UPDATE prover_instances SET session_hash = NULL, issuer_hash = NULL \
-             WHERE issuer_hash = $1",
-        )
-        .bind(&issuer_hash)
-        .execute(&mut *tx)
-        .await?;
+        release_issuer(&mut tx, &issuer_hash, now).await?;
         sqlx::query(
             "INSERT INTO github_audit(actor, action, github_id, member_id, at) \
              VALUES($1, 'revoke_device', $2, $3, $4)",
@@ -1259,6 +1980,19 @@ impl AccountAdminRepository for PgRepositories {
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn create_github_device(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+        token_hash: &str,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        create_github_device_tx(&mut tx, github_id, name, role, token_hash).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1285,6 +2019,50 @@ impl AccountAdminRepository for PgRepositories {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn delete_github_device(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+    ) -> Result<bool, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let result = sqlx::query(
+            "DELETE FROM github_devices WHERE github_id = $1 AND name = $2 AND role = $3",
+        )
+        .bind(github_id)
+        .bind(name)
+        .bind(role)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn release_github_device_replacement(
+        &self,
+        github_id: i64,
+        name: &str,
+        role: &str,
+        now: f64,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        release_github_device_replacement_tx(&mut tx, github_id, name, role, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn github_request_member(&self, github_id: i64) -> Result<Option<String>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let value = sqlx::query("SELECT member_id FROM github_requests WHERE github_id = $1")
+            .bind(github_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|r| r.try_get("member_id"))
+            .transpose()?;
+        tx.commit().await?;
+        Ok(value)
     }
 
     async fn publish_global_notice(
@@ -1478,4 +2256,92 @@ impl AccountAdminRepository for PgRepositories {
         tx.commit().await?;
         Ok(notice_id)
     }
+}
+
+pub(crate) fn binding_roles(
+    role: &str,
+    stored: &[String],
+    requested: &[String],
+) -> Result<Vec<String>, DataError> {
+    if !matches!(role, "planner" | "prover") || stored != [role] {
+        return Err(DataError::NotFound(
+            "invite role is no longer available".into(),
+        ));
+    }
+    let (_, mut roles) = resolve_redeemed_roles(role, (!requested.is_empty()).then_some(requested))
+        .map_err(|e| match e {
+            DomainError::Forbidden(msg) => DataError::NotFound(msg),
+            other => DataError::Conflict(other.to_string()),
+        })?;
+    roles.sort();
+    Ok(roles)
+}
+
+async fn eligible(
+    tx: &mut PgConnection,
+    hash: &str,
+    members: &LegacyMembers,
+    now: f64,
+) -> Result<(String, Vec<String>), DataError> {
+    let deadline: Option<f64> =
+        sqlx::query_scalar("SELECT legacy_deadline FROM github_policy WHERE singleton=1 FOR SHARE")
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+    if deadline.is_some_and(|d| d <= now) {
+        return Err(DataError::NotFound("legacy migration window closed".into()));
+    }
+    let denied =
+        || DataError::NotFound("an active named non-admin member token is required".into());
+    let (member, roles) = if let Some(entry) = members.get(hash) {
+        entry.clone()
+    } else {
+        let (member, raw): (String, String) = sqlx::query_as(
+            "SELECT member_id,roles
+             FROM member_tokens
+             WHERE token_hash=$1 AND revoked_at IS NULL FOR SHARE",
+        )
+        .bind(hash)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(denied)?;
+        (member, decode_roles_json(&raw)?)
+    };
+    if member.is_empty() {
+        return Err(denied());
+    }
+    Ok((member, migration_roles(&roles).ok_or_else(denied)?))
+}
+async fn lock_github_uid(tx: &mut PgConnection, uid: i64) -> Result<(), DataError> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('pm_github_uid'),
+             hashtext(current_schema() || ':' || $1::bigint::text))",
+    )
+    .bind(uid)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+async fn release_issuer(
+    tx: &mut PgConnection,
+    issuer_hash: &str,
+    now: f64,
+) -> Result<(), DataError> {
+    let agent_rows =
+        sqlx::query("SELECT agent_id FROM prover_instances WHERE issuer_hash = $1 FOR UPDATE")
+            .bind(issuer_hash)
+            .fetch_all(&mut *tx)
+            .await?;
+    for r in agent_rows {
+        let agent_id: String = r.try_get("agent_id")?;
+        release_prover_agent_tx(tx, &agent_id, now).await?;
+    }
+    sqlx::query(
+        "UPDATE prover_instances SET session_hash = NULL, issuer_hash = NULL \
+                 WHERE issuer_hash = $1",
+    )
+    .bind(issuer_hash)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }

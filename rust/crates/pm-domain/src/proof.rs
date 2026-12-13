@@ -269,6 +269,14 @@ pub struct EnqueueVerificationJobRequest {
     pub now: f64,
 }
 
+/// Read-only identity projection. Never includes results or proof bodies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationJobOwner {
+    pub job_id: String,
+    pub authenticated_member: Option<String>,
+    pub instance_session: Option<String>,
+}
+
 /// Public verification job status & receipt returned by `verify_draft`, `submit_proof`,
 /// and `get_verification_job`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,6 +407,31 @@ pub struct TaskScopeRecord {
     pub allowed_imports: Vec<String>,
     pub trusted_module_versions: String,
     pub overlay_pins: String,
+}
+
+/// Filter parameters for cross-task verified lemma discovery (`search_verified_lemmas`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchVerifiedLemmasQuery {
+    pub tokens: Vec<String>,
+    pub task_id: Option<String>,
+    pub tag: Option<String>,
+    pub only_merged: bool,
+    pub limit: usize,
+}
+
+/// Cluster-verified Lean lemma projection returned by `search_verified_lemmas`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedLemmaRecord {
+    pub task_id: String,
+    pub module_name: String,
+    pub task_status: String,
+    pub tags: Vec<String>,
+    pub node_id: String,
+    pub is_root: bool,
+    pub statement: String,
+    pub imports: Vec<String>,
+    pub contributor: Option<String>,
+    pub verified_body: String,
 }
 
 /// Node projection used by `get_task_overview`.

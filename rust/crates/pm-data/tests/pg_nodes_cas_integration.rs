@@ -9,22 +9,16 @@
 //! 5. Trigger-faithful lease release (`clear_participant_budget` clears budget columns).
 //! 6. Randomized concurrent parent/child/sibling `lock_nodes_ascending` -> ZERO deadlocks (`40P01`).
 
+#[path = "common/bootstrap.rs"]
+mod bootstrap;
 use pm_data::{
     queue_channel_for_schema, DataError, McpReadRepository, NodeWriteRepository, PgPoolConfig,
     PgPoolHandle, PgRepositories, TaskRepository,
 };
 use pm_domain::*;
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
-
-const BOOTSTRAP: &str = "
-import os, sys
-from proofmesh.db import ProofMeshDB
-ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
-";
 
 fn test_dsn() -> Option<String> {
     let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
@@ -37,25 +31,6 @@ fn test_dsn() -> Option<String> {
     }
 }
 
-fn bootstrap_schema(dsn: &str, schema: &str) {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let python = std::env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());
-    let output = Command::new(python)
-        .current_dir(root)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PROOFMESH_DATABASE_URL", dsn)
-        .arg("-c")
-        .arg(BOOTSTRAP)
-        .arg(schema)
-        .output()
-        .expect("launch python canonical schema bootstrap");
-    assert!(
-        output.status.success(),
-        "bootstrap failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[tokio::test]
 async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     let Some(dsn) = test_dsn() else {
@@ -66,7 +41,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         .unwrap_or_default()
         .as_nanos();
     let schema = format!("pm_n3_{}_{}", std::process::id(), nanos % 1_000_000_000);
-    bootstrap_schema(&dsn, &schema);
+    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 20,
@@ -1724,4 +1699,317 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
         .await
         .expect("drop test schema");
     admin.close().await;
+}
+
+/// #410§5: `report_failure` bounds `negative_cache` per node.
+///
+/// A lease-holding worker repeating `report_failure` (release=false, no
+/// submission receipt, so every call inserts a fresh row) may not grow
+/// `negative_cache` without limit: after the 33rd report the node keeps
+/// exactly the newest 32 rows, the oldest (lowest id) is evicted first, and
+/// a sibling node's rows stay untouched (the cap is per `node_id`).
+#[tokio::test]
+async fn postgres_report_failure_negative_cache_cap() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let schema = format!("pm_n4_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 4,
+        acquire_timeout: Duration::from_secs(10),
+        statement_timeout: Some(Duration::from_secs(15)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .expect("connect test schema");
+    let repo = PgRepositories::new(pool.clone())
+        .with_notify_channel(queue_channel_for_schema(Some(&schema)));
+
+    let now = 1_700_000_000.0;
+
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, priority)
+         VALUES ($1, $2, 'True', '[]', 'lean', 10)",
+    )
+    .bind("task_cap")
+    .bind("Cap.Task")
+    .execute(pool.pool())
+    .await
+    .expect("seed task");
+
+    for node_id in ["cap_node", "sibling_node"] {
+        sqlx::query(
+            "INSERT INTO nodes(task_id, node_id, status, statement, imports)
+             VALUES ($1, $2, 'OPEN', 'True', '[]')",
+        )
+        .bind("task_cap")
+        .bind(node_id)
+        .execute(pool.pool())
+        .await
+        .expect("seed open node");
+    }
+
+    // Seed a sibling failure BEFORE the eviction loop: checking a sibling that
+    // is created only afterwards would not constrain the eviction itself
+    // (#487 review).
+    let sibling_lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "sibling_node".into(),
+            agent_id: "ada:sib".into(),
+            member_key: "ada".into(),
+            model_id: "gpt-6.2-astra".into(),
+            model_family: "openai".into(),
+            harness: "codex".into(),
+            harness_version: "1.0".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now,
+        })
+        .await
+        .expect("claim sibling node");
+    let sibling_out = repo
+        .report_failure(&ReportFailureRequest {
+            node_id: "sibling_node".into(),
+            agent_id: "ada:sib".into(),
+            member_key: "ada".into(),
+            model_family: "openai".into(),
+            lease_epoch: Some(sibling_lease.lease_epoch),
+            expected_version: Some(sibling_lease.version),
+            failure_class: "LOCAL_STUCK".into(),
+            strategy_fingerprint: "fp_sib".into(),
+            tried_approach: "simp".into(),
+            lean_error_digest: "unsolved goals".into(),
+            verifiable_fact: "simp failed".into(),
+            recommended_action: "try omega".into(),
+            compiler_fact: "error".into(),
+            compiler_digest: "unsolved goals".into(),
+            release: false,
+            submission_id: None,
+            request_digest: None,
+            now: now + 0.5,
+        })
+        .await
+        .expect("report sibling failure");
+
+    let lease = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "cap_node".into(),
+            agent_id: "ada:cap".into(),
+            member_key: "ada".into(),
+            model_id: "gpt-6.2-astra".into(),
+            model_family: "openai".into(),
+            harness: "codex".into(),
+            harness_version: "1.0".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now,
+        })
+        .await
+        .expect("claim cap node");
+
+    // 33 consecutive report_failure calls while holding the lease.
+    // release=false keeps the node LEASED and no submission receipt is
+    // attached, so every call inserts a fresh negative_cache row.
+    let mut ids = Vec::new();
+    for i in 0..33_i32 {
+        let out = repo
+            .report_failure(&ReportFailureRequest {
+                node_id: "cap_node".into(),
+                agent_id: "ada:cap".into(),
+                member_key: "ada".into(),
+                model_family: "openai".into(),
+                lease_epoch: Some(lease.lease_epoch),
+                expected_version: Some(lease.version),
+                failure_class: "LOCAL_STUCK".into(),
+                strategy_fingerprint: format!("fp_{i}"),
+                tried_approach: "simp".into(),
+                lean_error_digest: "unsolved goals".into(),
+                verifiable_fact: "simp failed".into(),
+                recommended_action: "try omega".into(),
+                compiler_fact: "error".into(),
+                compiler_digest: "unsolved goals".into(),
+                release: false,
+                submission_id: None,
+                request_digest: None,
+                now: now + 1.0 + i as f64,
+            })
+            .await
+            .expect("report failure under lease");
+        assert_eq!(out.status, "LEASED");
+        assert!(!out.replayed);
+        ids.push(out.failure_id);
+    }
+
+    // The cap keeps the newest 32 rows per node: the first insert is evicted.
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM negative_cache WHERE node_id = 'cap_node'")
+            .fetch_one(pool.pool())
+            .await
+            .expect("count cap node rows");
+    assert_eq!(count, 32);
+
+    let remaining: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM negative_cache WHERE node_id = 'cap_node' ORDER BY id")
+            .fetch_all(pool.pool())
+            .await
+            .expect("fetch remaining ids");
+    assert_eq!(remaining.len(), 32);
+    assert!(!remaining.contains(&ids[0]), "oldest row must be evicted");
+    assert_eq!(remaining, ids[1..].to_vec());
+
+    // Per-node isolation: the sibling's pre-existing row survives the eviction
+    // with its original id.
+    let sibling_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM negative_cache WHERE node_id = 'sibling_node' ORDER BY id",
+    )
+    .fetch_all(pool.pool())
+    .await
+    .expect("fetch sibling ids");
+    assert_eq!(
+        sibling_ids,
+        vec![sibling_out.failure_id],
+        "cap is per node_id, sibling must stay untouched"
+    );
+
+    // Clean teardown.
+    pool.close().await;
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .expect("connect admin pool");
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(admin.pool())
+        .await
+        .expect("drop test schema");
+    admin.close().await;
+}
+
+async fn check_shared_leaf_claims(repo: &impl NodeWriteRepository) {
+    let now = 1_700_000_000.0;
+    let open = repo.list_open_nodes("shared", now).await.unwrap();
+    let ids: Vec<_> = open.iter().map(|node| node.node_id.as_str()).collect();
+    assert_eq!(ids, ["child", "pruned-parent"]);
+    let manual = ClaimNodeRequest {
+        node_id: "parent".into(),
+        agent_id: "ada:manual".into(),
+        member_key: "ada".into(),
+        lease_ttl_seconds: 60.0,
+        initial_activity_ttl_seconds: 30.0,
+        now,
+        ..Default::default()
+    };
+    assert!(matches!(
+        repo.claim_node(&manual).await,
+        Err(DataError::Conflict(_))
+    ));
+    let automatic = ClaimNextNodeRequest {
+        task_ids: Some(vec!["shared".into()]),
+        agent_id: "ada:auto".into(),
+        member_key: "ada".into(),
+        lease_ttl_seconds: 60.0,
+        initial_activity_ttl_seconds: 30.0,
+        now,
+        ..Default::default()
+    };
+    let leaf = repo.claim_next_node(&automatic).await.unwrap().unwrap();
+    assert_eq!(leaf.node_id, "child");
+    repo.claim_node(&ClaimNodeRequest {
+        node_id: "pruned-parent".into(),
+        ..manual
+    })
+    .await
+    .unwrap();
+    // A leased child is still active.
+    assert!(repo.claim_next_node(&automatic).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn mock_claims_follow_shared_edges() {
+    use pm_data::{
+        mock::{MockProofNode, MockProofTask},
+        MockNodeWriteRepo,
+    };
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "shared".into(),
+            MockProofTask {
+                task_id: "shared".into(),
+                ..Default::default()
+            },
+        );
+        for (index, id) in ["parent", "child", "pruned-parent", "pruned"]
+            .into_iter()
+            .enumerate()
+        {
+            s.nodes.insert(
+                id.into(),
+                MockProofNode {
+                    node_id: id.into(),
+                    task_id: "shared".into(),
+                    seq: index as i64,
+                    status: if id == "pruned" { "PRUNED" } else { "OPEN" }.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        s.shared_edges
+            .insert(("shared".into(), "parent".into(), "child".into()));
+        s.shared_edges
+            .insert(("shared".into(), "pruned-parent".into(), "pruned".into()));
+    });
+    check_shared_leaf_claims(&repo).await;
+}
+
+#[tokio::test]
+async fn postgres_claims_follow_shared_edges() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!("pm_shared_{}_{nanos}", std::process::id());
+    bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    let repo = PgRepositories::new(pool.clone())
+        .with_notify_channel(queue_channel_for_schema(Some(&schema)));
+    let result = tokio::spawn(async move {
+        sqlx::raw_sql(
+            "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+               VALUES ('shared','Demo.Shared','True','[]','lean');
+             INSERT INTO nodes(task_id,node_id,status,statement,imports) VALUES
+               ('shared','parent','OPEN','True','[]'), ('shared','child','OPEN','True','[]'),
+               ('shared','pruned-parent','OPEN','True','[]'), ('shared','pruned','PRUNED','True','[]');
+             INSERT INTO node_edges(task_id,parent_id,child_id)
+               VALUES ('shared','parent','child'), ('shared','pruned-parent','pruned')",
+        ).execute(pool.pool()).await.unwrap();
+        use pm_data::ClusterRepository;
+        let nodes = repo.dispatch_nodes("shared", 1_700_000_000.0).await.unwrap();
+        let find = |id: &str| nodes.iter().find(|n| n.node_id == id).unwrap();
+        assert_eq!(find("parent").shared_children, ["child"]);
+        assert!(find("pruned-parent").shared_children.is_empty());
+        let summary = repo.list_task_nodes("shared", 1_700_000_000.0).await.unwrap();
+        let parents: Vec<_> = summary.iter().filter(|n| n.has_active_shared_children).map(|n| n.node_id.as_str()).collect();
+        assert_eq!(parents, ["parent"]);
+        check_shared_leaf_claims(&repo).await;
+        pool.close().await;
+    }).await;
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
 }

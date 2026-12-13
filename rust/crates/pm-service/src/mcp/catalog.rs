@@ -10,7 +10,7 @@ pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, call get_decomposi
     Establish the mathematical route, test boundaries and counterexamples, require strict Lean \
     checks, and record difficulty and routing.";
 
-/// 26 Prover MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
+/// 27 Prover MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
 pub const PROVER_TOOLS: &[&str] = &[
     "get_decomposition_guide",
     "list_global_notices",
@@ -24,6 +24,7 @@ pub const PROVER_TOOLS: &[&str] = &[
     "get_allowed_import_signatures",
     "search_task_imports",
     "search_toolkit_catalog",
+    "search_verified_lemmas",
     "list_failure_history",
     "list_open_nodes",
     "list_active_leases",
@@ -126,7 +127,7 @@ pub const COLD_FALLBACK_TOOLS: &[&str] = &[
     "resolve_exploration",
 ];
 
-/// 18 high-frequency Phase 3 & Phase 4 read/proof/collaboration tools natively
+/// 19 high-frequency Phase 3 & Phase 4 read/proof/collaboration tools natively
 /// executed by Rust `McpService`.
 ///
 /// NOTE: `submit_skeleton` and `submit_refinement` intentionally remain routed to
@@ -134,6 +135,16 @@ pub const COLD_FALLBACK_TOOLS: &[&str] = &[
 /// guards, and axiom auditing are wired upstream of `NodeWriteRepository::commit_decomposition`.
 /// The native commit primitives remain testable via explicit `McpRoutingPolicy::new(...)` opt-in.
 pub const DEFAULT_NATIVE_RUST_TOOLS: &[&str] = &[
+    "get_decomposition_guide",
+    "get_model_tiers",
+    "list_failure_history",
+    "list_global_notices",
+    "acknowledge_global_notice",
+    "publish_global_notice",
+    "revoke_global_notice",
+    "propose_replan",
+    "list_replan_proposals",
+    "review_replan_proposal",
     "claim_node",
     "claim_next_node",
     "renew_lease",
@@ -152,6 +163,23 @@ pub const DEFAULT_NATIVE_RUST_TOOLS: &[&str] = &[
     "get_allowed_import_signatures",
     "search_task_imports",
     "search_toolkit_catalog",
+    "search_verified_lemmas",
+    "list_tasks",
+    "get_task_summary",
+    "get_merged_proof",
+    "get_leaderboard",
+    "get_task_credits",
+    "get_dispatch_queue",
+    "get_cluster_verifiers",
+    "create_task",
+    "update_task_policy",
+    "set_node_guidance",
+    "set_node_routing",
+    "set_node_dispatch",
+    "force_release_node",
+    "resolve_failure_aggregate",
+    "replan_node",
+    "review_count_counterexample",
 ];
 
 pub const FAILURE_CLASSES: &[&str] = &[

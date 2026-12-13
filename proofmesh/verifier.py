@@ -16,7 +16,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -24,7 +23,7 @@ from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from .capacity import Capacity, CompileLock, sample_memory
+from .capacity import Capacity, CompileLock, WorkspaceLock, sample_memory
 from .checkpoint_log import emit_checkpoint, is_checkpoint_enabled
 from .guard import (check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene,
                     signature_present, visible_source)
@@ -752,7 +751,7 @@ class Verifier(VerificationChecks):
         if type(max_concurrency) is not int or max_concurrency < 1:
             raise ValueError("max_concurrency must be a positive integer")
         self._compile_slots = Capacity(max_concurrency)
-        self._build_lock = threading.Lock()
+        self.workspace_lock = WorkspaceLock()
         self.lean_bin = lean_bin or os.getenv("PROOFMESH_LEAN_BIN")
         self.goldbach_repo = goldbach_repo
         self.toolkit_dir = toolkit_dir
@@ -868,6 +867,14 @@ class Verifier(VerificationChecks):
         limits = self.slot_limits(l2)
         return ["-M", str(limits["memory_mb"]), "-j", str(limits["threads"]), *LEAN_OPTIONS]
 
+    @contextmanager
+    def workspace_reader(self):
+        # run_once already holds the host compile lock when it dispatches a job.
+        # Take it first here too, then the workspace lock, then a capacity slot
+        # only around actual compilation. Both outer locks permit nested reads.
+        with self.compile_lock.slot(), self.workspace_lock.read():
+            yield
+
     def certificate_export(self, payload, *, root, log, timeout=None):
         """Run a Goldbach certificate pipeline inside this Worker's compile domain.
 
@@ -884,7 +891,7 @@ class Verifier(VerificationChecks):
         # its extra arguments to every ``lean`` invocation it makes.
         argv = [*payload, *self._lean_options(l2=True)]
         outer_timeout = self.l2_timeout if timeout is None else timeout
-        with self.compile_lock.slot(), self._compile_slots:
+        with self.workspace_reader(), self._compile_slots:
             if self.active_sandbox == "bwrap":
                 inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(outer_timeout)
                 command = build_l1_bwrap_command(
@@ -913,7 +920,7 @@ class Verifier(VerificationChecks):
             raise ValueError("invalid module name")
         verify_toolchain_baseline(self, baseline)
         started = time.monotonic()
-        with self._build_lock:
+        with self.compile_lock.slot(), self.workspace_lock.write(), self._compile_slots:
             command = ["lake", "build", f"+{module}:olean"]
             with tempfile.TemporaryFile() as log:
                 code, _ = run_compiler(command, output=log, cwd=self.project_dir,
@@ -982,7 +989,7 @@ class Verifier(VerificationChecks):
                         _compile_evidence.reset(token)
 
                 try:
-                    with self.compile_lock.slot(), self._compile_slots, capture_resource_evidence() as cgroup_evidence:
+                    with self.workspace_reader(), self._compile_slots, capture_resource_evidence() as cgroup_evidence:
                         memory = sample_memory()
                         deadline = start + self.l2_timeout if l2 else None
                         if l2 and target_module:
@@ -1092,7 +1099,7 @@ class Verifier(VerificationChecks):
             # Preserve the reference bytes as a prefix, including its embedded
             # audits, but always elaborate the evaluator's current contract.
             source = self._reference_source(source, trusted_suffix)
-        with self.compile_lock.slot(), self._compile_slots:
+        with self.workspace_reader(), self._compile_slots:
             errors, checked, usage = self._compile(
                 source, False, False, audit_targets=targets, observed=observed, max_heartbeats=max_heartbeats,
                 embedded_audit=declarations if reviewed_source else (),
@@ -1160,18 +1167,30 @@ class Verifier(VerificationChecks):
             return "SEMANTIC_REVIEW_REQUIRED"
         return "COMPILE_FAILED"
 
-    def check_environment(self, *, l2=False, image_id=None, imports=("Lean",)):
+    def check_environment(self, *, l2=False, image_id=None, imports=("Lean",), personal=False):
         """Compile one self-check probe here and report the resolved Lean version."""
         if not imports or any(not re.fullmatch(DECLARATION_NAME, item) for item in imports):
             raise ValueError("invalid verifier probe imports")
-        source = "".join(f"import {item}\n" for item in imports) + (
+        # Module-mode imports avoid loading Mathlib's private declarations on
+        # small participant machines. Do not rewrite members' actual submissions.
+        personal = personal or os.environ.get("PROOFMESH_PARTICIPANT") == "1"
+        source = "module\n" if personal else ""
+        source += "".join(f"import {item}\n" for item in imports)
+        if personal:
+            source += "public "
+        source += (
             'theorem proofMeshSelfcheck : 1 + 1 = 2 := by decide\n'
             '#eval IO.println ("ProofMeshSelfcheckLean:" ++ Lean.versionString)\n'
         )
+        timeout = 20
+        if personal:
+            # Allow cold disk reads in both participant modes. The configured
+            # compile limit and the sandbox resource limits still apply.
+            timeout = 180 if "Mathlib" in imports else 60
         info = {}
-        with self._compile_slots, lean_overlays((), image_id):
+        with self.workspace_reader(), self._compile_slots, lean_overlays((), image_id):
             errors, compiled, _ = self._compile(source, l2, False, "proofMeshSelfcheck", version_info=info,
-                                                deadline=time.monotonic() + 20)
+                                                deadline=time.monotonic() + timeout)
         return errors, compiled, info.get("lean_version")
 
     def _compile(self, source, l2, allow_sorry, audit_target=None, *,
@@ -1383,7 +1402,7 @@ class Verifier(VerificationChecks):
             command = ["lake", "env", "lean", *lean_options, "-R", str(source), "-o", str(olean),
                        str(module_source)]
             local, lean_path = True, tuple(dependencies)
-        with self.compile_lock.slot(), tempfile.TemporaryFile() as diagnostic:
+        with self.workspace_reader(), tempfile.TemporaryFile() as diagnostic:
             code, _ = run_compiler(command, output=diagnostic, cwd=self.project_dir, timeout=outer,
                                    local=local, lean_bin=self.lean_bin, lean_path=lean_path)
             if code:

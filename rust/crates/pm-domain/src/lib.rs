@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// ProofMesh Host compatibility version aligned with `proofmesh/__init__.py`.
-pub const HOST_VERSION: &str = "3.0.0";
+pub const HOST_VERSION: &str = "3.1.0";
 
 /// Service identifier exposed by `/api/health` and `/api/runtime`.
 pub const SERVICE_NAME: &str = "ProofMesh";
@@ -153,13 +153,26 @@ mod tests {
 }
 
 mod account;
+pub mod assembly;
 pub mod checkpoint;
+pub mod event_stream;
+pub mod focus_selection;
+pub mod gateway_catalogue;
+pub mod goldbach_gap;
+pub mod goldbach_outbox;
+pub mod goldbach_policy;
+pub mod goldbach_receipt;
+pub mod goldbach_retry;
+pub mod goldbach_sources;
+pub mod goldbach_sync;
 mod hardware;
 mod metrics;
+pub mod patrol;
 mod planner;
 mod proof;
 mod queue;
 mod records;
+pub mod submission_identity;
 mod verifier;
 pub use account::*;
 pub use checkpoint::*;
@@ -194,7 +207,7 @@ mod record_tests {
 mod workbench;
 pub use workbench::{
     MissingPrerequisite, ModuleSolvability, SolvabilityFailureHistory, TaskCatalogueEntry,
-    TaskQuery, TaskSolvability,
+    TaskNoteQuery, TaskQuery, TaskSolvability, NOTE_KINDS,
 };
 
 mod telemetry;

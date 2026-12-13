@@ -7,9 +7,15 @@ use pm_domain::RuntimeInfo;
 
 pub mod bench;
 pub mod error;
+pub mod event_outbox;
+pub mod goldbach_intent;
+pub mod goldbach_receipt;
+pub mod goldbach_sync;
+pub(crate) mod inventory;
 pub mod migrate;
 pub mod mock;
 pub mod notify;
+pub mod oauth;
 pub mod pool;
 mod quorum;
 pub mod reclaim;
@@ -21,9 +27,11 @@ pub use migrate::{
     migration_checksum, MigrationError, SCHEMA_BUNDLE_FORMAT,
 };
 pub use mock::{
-    MockAccountRepo, MockNodeWriteRepo, MockPlannerRepo, MockQueueRepo, MockRepo, MockVerifierRepo,
+    MockAccountRepo, MockNodeWriteRepo, MockPatrolRepo, MockPatrolState, MockPlannerRepo,
+    MockQueueRepo, MockRepo, MockVerifierRepo,
 };
 pub use notify::{queue_channel_for_schema, PgQueueNotifier, QUEUE_NOTIFY_CHANNEL};
+pub use oauth::*;
 pub use pool::{PgPoolConfig, PgPoolHandle};
 pub use reclaim::LeaseReclaimer;
 pub use repo::*;

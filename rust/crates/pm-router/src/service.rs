@@ -7,11 +7,12 @@
 
 use async_trait::async_trait;
 use pm_domain::{
-    AdminMemberTokenRecord, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
+    AdminMemberTokenRecord, AdminSetting, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
     ClaimedCertificateJob, ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
     CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
-    CreateInviteInput, CreateTaskInput, CreatedInvite, DomainError, ForceReleaseNodeResult,
-    GoldbachCatalogue, HeartbeatCertificateInput, InviteRecord, MaintenanceState, PlannerActor,
+    CreateInviteInput, CreateTaskInput, CreatedInvite, DeviceActivateSpec, DevicePollOutcome,
+    DeviceStartOutcome, DomainError, ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue,
+    HeartbeatCertificateInput, InviteRecord, IssuedDevice, MaintenanceState, PlannerActor,
     ProverAttachResult, ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult,
     PublishNoticeInput, RedeemInviteInput, RedeemedToken, RuntimeInfo, SetNodeGuidanceResult,
     SetNodeRoutingInput, SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord,
@@ -22,6 +23,7 @@ use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pm_service::live::LiveSnapshot;
 use pm_service::mcp::{McpOutcome, McpSession};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Read-only service surface behind the Phase 1 routes and `/metrics` authorization.
 #[async_trait]
@@ -54,6 +56,10 @@ pub trait ReadService: Send + Sync {
         online_window_seconds: f64,
     ) -> Result<LiveSnapshot, DomainError>;
 
+    /// Cross-task leaderboard for `GET /api/leaderboard` (#416 E).
+    async fn leaderboard(&self, now: f64, online_window_seconds: f64)
+        -> Result<Value, DomainError>;
+
     /// Broadcast feed for `GET /api/site-notices`.
     async fn site_notices(
         &self,
@@ -76,6 +82,15 @@ pub trait ReadService: Send + Sync {
         ))
     }
 
+    /// Current agent broadcast feed attached to Worker claim and heartbeat replies.
+    async fn worker_broadcasts(
+        &self,
+        _recipient: Option<&str>,
+        _now: f64,
+    ) -> Result<Option<Value>, DomainError> {
+        Ok(None)
+    }
+
     /// Task catalogue for `GET /api/tasks`.
     async fn list_tasks(
         &self,
@@ -93,6 +108,31 @@ pub trait ReadService: Send + Sync {
     ) -> Result<Value, DomainError> {
         Err(DomainError::ServiceUnavailable(
             "task overview service is not wired".into(),
+        ))
+    }
+
+    /// Task note feed for `GET /api/tasks/{task_id}/notes` (#416 E).
+    async fn task_notes(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        _task_id: &str,
+        _query: &pm_domain::TaskNoteQuery,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "task notes service is not wired".into(),
+        ))
+    }
+
+    /// Cross-task dispatch queue for `GET /api/dispatch/queue` (#416 E).
+    async fn dispatch_queue(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        _query: &pm_service::dispatch::DispatchQuery,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "dispatch queue service is not wired".into(),
         ))
     }
 }
@@ -235,6 +275,9 @@ pub trait McpControlService: Send + Sync {
         now: f64,
     ) -> Result<McpSession, DomainError>;
 
+    /// Annotate only text already released to this session by the upstream.
+    async fn annotate_handoffs(&self, _session: &McpSession, _rows: &mut [Value]) {}
+
     async fn dispatch_mcp(&self, session: &McpSession, message: &Value, now: f64) -> McpOutcome;
 
     async fn enqueue_verification_job(
@@ -250,6 +293,15 @@ pub trait McpControlService: Send + Sync {
         job_id: &str,
         now: f64,
     ) -> Result<Value, DomainError>;
+
+    /// Toolkit catalog search for `GET /api/toolkit/search` (#416 E): the HTTP
+    /// surface of the `search_toolkit_catalog` MCP tool. `params` carries the
+    /// same keys as the MCP tool arguments (query, task_id, kind, stage,
+    /// only_importable, limit, offset) with JSON-typed values.
+    async fn toolkit_search(
+        &self,
+        params: &Value,
+    ) -> Result<pm_service::mcp::ToolkitSearchOutcome, DomainError>;
 }
 
 /// Planner control-plane boundary consumed by `/api/tasks`,
@@ -266,6 +318,34 @@ pub trait PlannerControlService: Send + Sync {
     ) -> Result<AuthContext, DomainError>;
 
     async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError>;
+
+    /// Submission-gateway plan view (`GET /api/admin/goldbach`, #416 A).
+    async fn goldbach_plan(&self) -> Result<Value, DomainError>;
+
+    /// Submission-gateway detail view for one gap
+    /// (`GET /api/admin/goldbach/{gap}`, #416 A).
+    async fn goldbach_gap(
+        &self,
+        gap: &str,
+        submit_format: Option<&str>,
+    ) -> Result<Value, DomainError>;
+
+    /// Submission-gateway report intake (`POST /api/admin/goldbach/report`,
+    /// #416 A second cut).
+    async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError>;
+
+    /// Task certificate view (`GET /api/tasks/{task_id}/certificate`, #416 A
+    /// second cut); `viewer` carries the retired `_task` authorization.
+    async fn goldbach_certificate(
+        &self,
+        task_id: &str,
+        download: bool,
+        viewer: &pm_domain::CertificateViewer,
+    ) -> Result<Value, DomainError>;
+
+    /// Task credits view (`GET /api/tasks/{task_id}/credits`, #416 A second
+    /// cut).
+    async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError>;
 
     async fn create_task(
         &self,
@@ -303,11 +383,37 @@ pub trait PlannerControlService: Send + Sync {
     ) -> Result<ForceReleaseNodeResult, DomainError>;
 }
 
+/// Runtime settings admin boundary consumed by `GET`/`POST /api/admin/settings`
+/// (#416 B admin settings surface). Implemented in the composition root
+/// (`pm-host`) over `pm_service::RuntimeSettingsService`, keeping `pm-router`
+/// free of `pm-data`.
+#[async_trait]
+pub trait SettingsControlService: Send + Sync {
+    async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError>;
+
+    async fn set(
+        &self,
+        name: &str,
+        expected: i64,
+        value: &Value,
+    ) -> Result<AdminSetting, DomainError>;
+}
+
 /// Phase 4 account, Prover instance, invite/token, and admin control service boundary.
 ///
 /// Implemented in the composition root (`pm-host`) so `pm-router` stays free of `pm-data`/`sqlx`.
 #[async_trait]
 pub trait AccountControlService: Send + Sync {
+    async fn join_github(
+        &self,
+        _secret: &str,
+        _input: pm_domain::GitHubJoinInput,
+        _open: bool,
+        _now: f64,
+    ) -> Result<pm_domain::GitHubMembership, DomainError> {
+        Err(account_unwired())
+    }
+
     async fn redeem_invite(
         &self,
         input: RedeemInviteInput,
@@ -391,6 +497,13 @@ pub trait AccountControlService: Send + Sync {
         trusted: bool,
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DomainError>;
+
+    async fn promote_github_verifier(
+        &self,
+        auth: &AuthContext,
+        input: &pm_domain::PromoteGitHubVerifier,
+        now: f64,
+    ) -> Result<u64, DomainError>;
 
     async fn publish_notice(
         &self,
@@ -519,6 +632,14 @@ impl AccountControlService for UnwiredAccountControlService {
     ) -> Result<AdminMemberTokenRecord, DomainError> {
         Err(account_unwired())
     }
+    async fn promote_github_verifier(
+        &self,
+        _auth: &AuthContext,
+        _input: &pm_domain::PromoteGitHubVerifier,
+        _now: f64,
+    ) -> Result<u64, DomainError> {
+        Err(account_unwired())
+    }
     async fn publish_notice(
         &self,
         _auth: &AuthContext,
@@ -543,4 +664,63 @@ impl AccountControlService for UnwiredAccountControlService {
     ) -> Result<MaintenanceState, DomainError> {
         Err(account_unwired())
     }
+}
+
+/// Phase 4 GitHub device-flow boundary (`/auth/github/device/*` plus the
+/// account and membership actions, #416 E).
+///
+/// Implemented in the composition root (`pm-host`) over
+/// `pm_service::GitHubDeviceFlowService`; `pm-router` never sees the outbound
+/// GitHub client or the storage layer.
+#[async_trait]
+pub trait DeviceFlowControlService: Send + Sync {
+    /// `POST /auth/github/device/start` — stateless GitHub device/code proxy.
+    async fn device_start(&self) -> Result<DeviceStartOutcome, DomainError> {
+        Err(device_flow_unwired())
+    }
+    /// `POST /auth/github/device/poll` — device-grant exchange.
+    async fn device_poll(
+        &self,
+        _device_code: &str,
+        _now: f64,
+    ) -> Result<DevicePollOutcome, DomainError> {
+        Err(device_flow_unwired())
+    }
+    /// `POST /auth/github/device/activate` — enroll devices with a setup bearer.
+    async fn device_activate(
+        &self,
+        _bearer: &str,
+        _devices: Vec<DeviceActivateSpec>,
+        _now: f64,
+    ) -> Result<BTreeMap<String, IssuedDevice>, DomainError> {
+        Err(device_flow_unwired())
+    }
+    async fn manage_github(
+        &self,
+        _actor: &str,
+        _bearer: &str,
+        _body: Value,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        Err(device_flow_unwired())
+    }
+    async fn github_account(
+        &self,
+        _bearer: &str,
+        _body: Value,
+        _now: f64,
+    ) -> Result<GitHubAccountRead, DomainError> {
+        Err(device_flow_unwired())
+    }
+}
+
+/// Fail-closed default used when the device flow is not wired; every method
+/// inherits the trait default (503).
+pub struct UnwiredDeviceFlowService;
+
+#[async_trait]
+impl DeviceFlowControlService for UnwiredDeviceFlowService {}
+
+fn device_flow_unwired() -> DomainError {
+    DomainError::ServiceUnavailable("GitHub device flow is not wired".into())
 }

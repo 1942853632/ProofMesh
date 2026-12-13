@@ -23,7 +23,7 @@ from functools import lru_cache, partial
 from http.client import BadStatusLine, HTTPException, IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import Request
 
 from .http_transport import build_opener
@@ -42,7 +42,7 @@ from .verifier import (RESULT_EXECUTION_FIELDS, RESULT_TIMING_FIELDS, AdmissionP
                        _sandbox_timeouts, admission_probe, apply_execution_class, compile_lease, lean_overlays,
                        local_toolchain)
 from .verifier_health import MAX_SELFCHECK_INTERVAL, SELFCHECK_INTERVAL, matching_lean_version, valid_interval
-from .verifier_inventory import local_environment_id, local_inventory, project_inventory
+from .verifier_inventory import inventory_environment_id, local_environment_id, local_inventory, project_inventory
 from .verifier_modules import (BUILD_REF, INVENTORY_FIELDS, MAX_INVENTORY_PARTS, inventory_pages)
 from .worker_protocol import JOB_CLASSES, MEMORY_TIERS, worker_identity, worker_job_classes
 from .worker_version import WORKER_PROTOCOL, WORKER_VERSION
@@ -60,6 +60,16 @@ MAX_HEARTBEAT_BYTES = 8 * 1024 * 1024
 HARDWARE_SAMPLE_INTERVAL = 60.0
 INVENTORY_HEARTBEAT_TIMEOUT = 30
 CERTIFICATE_PROBE_MODULE = "Conjectures.Demo.ProofMeshCertificateProbe"
+PROBE_ERROR_BODY_BYTES = 2048
+PROBE_HOST_TIMEOUT = 30
+
+
+def _read_error_body(exc):
+    """Read a bounded, decoded error body from an HTTPError; empty when unreadable."""
+    try:
+        return exc.read(PROBE_ERROR_BODY_BYTES).decode("utf-8", "replace").strip()
+    except (OSError, ValueError):
+        return ""
 
 
 def probe_primitives():
@@ -165,6 +175,10 @@ class VerifierWorker:
                                  toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout,
                                  allow_unsafe_host_env=False, compile_lock_path=compile_lock_path)
+        # The participant image supports Lean and Mathlib only. Do not advertise
+        # unrelated extension modules from the entire Lean toolchain.
+        self.participant = os.environ.get("PROOFMESH_PARTICIPANT") == "1"
+        self.basic_inventory = self.participant
         self._memory_pressure = MemoryPressure()
         limit = self.verifier.l1_memory_limit.lower()
         limit_bytes = int(limit[:-1]) * (1024**3 if limit.endswith("g") else 1024**2)
@@ -197,12 +211,16 @@ class VerifierWorker:
         self._selfcheck_instance = secrets.token_hex(16)
         self._selfcheck_generation = None
         self._selfcheck_retired = False
+        self._shared_drafts_confirmed = False
         self._selfcheck_due = 0
         self._selfcheck_retry = SELFCHECK_RETRY_MIN
         self._seen_env_cooldown = None
         self.build_enabled = bool(self.baseline_policy) if build is None else build
         if type(self.build_enabled) is not bool or (self.build_enabled and not self.baseline_policy):
             raise ValueError("module builds require a worker policy")
+        if self.participant and not (sandbox_external and tier == "basic" and not admission
+                                     and not self.build_enabled and self.selfcheck_interval):
+            raise ValueError("participant image requires external sandbox, basic self-checks and no admission or builds")
         if admission and (not token or only_own or self.verifier.backend != "lean"):
             raise ValueError("admission requires a Lean backend, a verifier token and member-scoped claims")
         self.url = url.rstrip("/")
@@ -257,6 +275,9 @@ class VerifierWorker:
             with self._opener.open(req, timeout=timeout) as response:
                 return json.load(response)
         except HTTPError as exc:
+            # Keep the Host's own error text: the compatibility probe and operator
+            # diagnostics quote it, and it is gone once the connection closes.
+            exc.probe_body = _read_error_body(exc)
             exc.close()
             raise
 
@@ -373,7 +394,12 @@ class VerifierWorker:
 
     def _heartbeat(self, *, start_selfcheck=False):
         with self._heartbeat_lock:
-            self._send_heartbeat(start_selfcheck=start_selfcheck)
+            try:
+                self._send_heartbeat(start_selfcheck=start_selfcheck)
+            except Exception:
+                with self._lock:
+                    self._shared_drafts_confirmed = False
+                raise
 
     def _hardware_for_heartbeat(self):
         now = time.monotonic()
@@ -389,11 +415,31 @@ class VerifierWorker:
                     LOG.warning("Could not sample worker hardware")
             return self._hardware_sample
 
+    def _heartbeat_inventory(self):
+        if not self.basic_inventory:
+            try:
+                return local_inventory(self.verifier)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                if not (self.only_own and self.tier == "basic" and self.selfcheck_interval
+                        and self.verifier.project_dir and not self.baseline_policy):
+                    raise
+                # A slow extension scan must not prevent the personal Lean probes.
+                # Advertise no extensions for the remainder of this process.
+                LOG.warning("Extension scan failed, checking personal Lean and Mathlib only")
+                self.basic_inventory = True
+        # Use Lake metadata and the installed Mathlib library. Host still
+        # challenges both compilers and validates the reported environment.
+        metadata = local_inventory(self.verifier, required_modules=())
+        library = Path(self.verifier.project_dir) / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"
+        return dict(metadata, mathlib_available=library.is_file())
+
     def _send_heartbeat(self, *, start_selfcheck=False):
         hb_started = time.monotonic()
         capabilities = {"kinds": self.kinds, "image_tier": self.tier, "only_own": self.only_own,
                         "classes": list(self.classes), "reserve_short_slot": self.reserve_short_slot,
                         "build": self.build_enabled}
+        if self.participant and not self.only_own:
+            capabilities["participant_shared_drafts"] = True
         hardware = self._hardware_for_heartbeat()
         if hardware is not None:
             capabilities["hardware"] = hardware
@@ -414,8 +460,9 @@ class VerifierWorker:
             capabilities["mock_static_imports"] = True
         else:
             try:
-                inventory = local_inventory(self.verifier)
+                inventory = self._heartbeat_inventory()
                 capabilities.update(inventory)
+                capabilities["local_environment_id"] = inventory_environment_id(inventory)
                 if self.tier == "heavy":
                     # The single-container model has one local inventory.  The L2
                     # fields mirror it so the current pool matching keeps working;
@@ -428,12 +475,6 @@ class VerifierWorker:
                         capabilities["selfcheck_l2_mathlib_available"] = bool(inventory.get("mathlib_available"))
             except (OSError, subprocess.SubprocessError, ValueError):
                 LOG.warning("Could not scan the verifier project for extension modules")
-            try:
-                identity = environment_identity(self.verifier)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                identity = None
-            if identity:
-                capabilities["local_environment_id"] = identity
         if policy is not None:
             capabilities["modules_baseline_id"] = policy.baseline_id
             if self.tier == "heavy":
@@ -536,6 +577,7 @@ class VerifierWorker:
                 if result is not None and (not self._selfcheck_protocol
                                            or response.get("selfcheck_accepted") == result["id"]):
                     self._selfcheck_reported = result["id"]
+            self._shared_drafts_confirmed = not paged_stalled and response.get("participant_shared_drafts") is True
             feed = response.get("broadcasts", {})
             self._dispatch_paused = feed.get("schedule", {}).get("mode") == "pause"
             self._lock.notify_all()
@@ -543,7 +585,16 @@ class VerifierWorker:
         # complete heartbeat. Direct installations need no readiness file.
         if os.environ.get("PROOFMESH_CONTAINER_READINESS") == "1":
             marker = Path("/tmp/proofmesh-heartbeat")
-            if self._selfcheck_retired or paged_stalled:
+            checked = self._selfcheck_result
+            ready = (not self.participant or (
+                (self.only_own or self._shared_drafts_confirmed)
+                and checked and self._selfcheck_reported == checked["id"]
+                and {"L1", "L1_MATHLIB"} <= checked["checks"].keys()
+                and self._selfcheck_passed() and response.get("health_status") == "HEALTHY"
+                and (response.get("selfcheck_accepted") == checked["id"]
+                     or response.get("selfcheck_confirmed") == checked["id"])
+                and not self._dispatch_paused and not memory_pressure["paused"]))
+            if self._selfcheck_retired or paged_stalled or not ready:
                 marker.unlink(missing_ok=True)
             else:
                 marker.touch()
@@ -554,7 +605,7 @@ class VerifierWorker:
                     self._pending_update = normalize_version(response["host_version"])
 
     def _restart(self):
-        command = [sys.executable, "-m", "proofmesh.cli", "verifier-worker", *self._argv]
+        command = [sys.executable, "-m", "proofmesh.worker", *self._argv]
         # Keep the original cwd for relative CLI paths, but import the verified
         # installation even if the worker was started from an older checkout.
         if os.name == "nt":
@@ -661,6 +712,8 @@ class VerifierWorker:
 
     def _execute(self, job):
         with ExitStack() as stack:
+            if job["backend"] == "lean":
+                stack.enter_context(self.verifier.workspace_reader())
             paths, image_id = self._job_overlays(job, stack)
             stack.enter_context(lean_overlays(paths, image_id))
             fingerprint = job.get("environment_fingerprint")
@@ -812,7 +865,8 @@ class VerifierWorker:
             if planned is not None and identity != planned:
                 raise ValueError("verifier environment changed during the probe round")
             imports = environment["imports"] if environment else ["Lean"]
-            errors, compiled, lean_version = self.verifier.check_environment(l2=l2, image_id=None, imports=imports)
+            errors, compiled, lean_version = self.verifier.check_environment(
+                l2=l2, image_id=None, imports=imports, personal=self.basic_inventory)
             ok = compiled and not errors and lean_version is not None
             if ok and not matching_lean_version(lean_version, environment["toolchain"] if environment else None):
                 errors = ["Resolved Lean version does not match the verifier toolchain"]
@@ -842,12 +896,14 @@ class VerifierWorker:
             if self.tier == "heavy":
                 environments["L2"] = None
         # One inventory scan per round; every probe is stamped with the same identity.
-        try:
-            identity = environment_identity(self.verifier)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            identity = None
-        checks = {path: self._check_compiler(path, environment, identity)
-                  for path, environment in environments.items()}
+        with self.verifier.workspace_reader():
+            try:
+                identity = (inventory_environment_id(self._heartbeat_inventory()) if self.basic_inventory
+                            else environment_identity(self.verifier))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                identity = None
+            checks = {path: self._check_compiler(path, environment, identity)
+                      for path, environment in environments.items()}
         with self._lock:
             self._selfcheck_result = dict(id=challenge["id"] if challenge else uuid.uuid4().hex, checks=checks)
         self._heartbeat()
@@ -944,6 +1000,11 @@ class VerifierWorker:
             if job is None:
                 if not kinds:
                     return False
+                # Older Hosts can treat a trusted participant as an authoritative
+                # worker. Readiness alone does not prevent this claim.
+                with self._lock:
+                    if self.participant and not self.only_own and not self._shared_drafts_confirmed:
+                        return False
                 if claim_id is None:
                     claim_id = uuid.uuid4().hex
                     self._claim_ids.value = claim_id
@@ -1177,6 +1238,7 @@ class VerifierWorker:
             if goldbach.digest(job["source"].encode("utf-8")) != job["source_sha256"]:
                 raise ValueError("certificate source digest does not match the job")
             with ExitStack() as stack:
+                stack.enter_context(self.verifier.workspace_reader())
                 paths, _ = self._job_overlays({**job, "kind": "L1"}, stack, certificate=True)
                 result = goldbach.certificate(self.verifier, job["source"], job["module"], job["statement"],
                                               job["allowed_imports"], overlays=paths)
@@ -1252,6 +1314,7 @@ class VerifierWorker:
         self._selfcheck_instance = secrets.token_hex(16)
         self._selfcheck_generation = None
         self._selfcheck_retired = False
+        self._shared_drafts_confirmed = False
         self._selfcheck_result = None
         self._selfcheck_reported = None
         self._threads = [threading.Thread(target=self._loop, name=f"proofmesh-slot-{i}")
@@ -1392,7 +1455,115 @@ def replay_command():
     """
     if running_zipapp() or Path(sys.argv[0]).suffix.lower() == ".pyz":
         return f"python {shlex.quote(sys.argv[0] or 'worker.pyz')}"
-    return "proofmesh verifier-worker"
+    return "python -m proofmesh.worker"
+
+
+def _probe_url_text(url):
+    """The Host URL as printed in the probe report: no userinfo, no query."""
+    parts = urlsplit(url)
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parts.scheme, netloc, parts.path.rstrip("/"), "", ""))
+
+
+def _probe_http_error(exc):
+    """Describe an HTTPError for the probe report, quoting the Host error body."""
+    detail = {"http_status": exc.code}
+    body = getattr(exc, "probe_body", None)
+    if body is None:
+        body = _read_error_body(exc)
+    if body:
+        detail["body"] = body
+    return detail
+
+
+def _probe_step(call, describe=None):
+    """Run one Host call and return ``(ok, detail)``; HTTP and transport problems do not raise."""
+    try:
+        response = call()
+        detail = {"ok": True}
+        if describe is not None:
+            detail.update(describe(response))
+    except HTTPError as exc:
+        detail = _probe_http_error(exc)
+        detail["ok"] = False
+        return False, detail
+    except (URLError, OSError) as exc:
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        return False, {"ok": False, "error": f"{type(reason).__name__}: {reason}"}
+    except (ValueError, TypeError) as exc:
+        return False, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return True, detail
+
+
+def probe_host(worker, out=None):
+    """Prove that one heartbeat, one admission read and one claim reached the Host.
+
+    ``--once`` cannot answer this question. ``run_once`` returns ``False`` both
+    when the Host answered with no job and when the Worker never sent a claim at
+    all (compile slot busy, memory pressure, unpromoted self-check), and the CLI
+    discards that return value. This probe issues the three requests itself, so a
+    step is green only when the Host really answered it with a 2xx.
+
+    The claim is deliberately limited to this member's own nodes and does not
+    wait, but the Host may still return a job: it is reported and never executed
+    (the Host reclaims the lease when it expires). One JSON document goes to
+    stdout; the return value is the process exit code.
+    """
+    out = sys.stdout if out is None else out
+    admission_path = ("admission?worker_id=" + quote(worker.worker_id, safe="")
+                      + "&tier=" + quote(worker.tier, safe=""))
+    def describe_admission(policy):
+        if not isinstance(policy, dict):
+            raise ValueError("admission policy is not a JSON object")
+        probes = policy.get("probes")
+        return {"baseline_id": policy.get("baseline_id"),
+                "session_seconds": policy.get("session_seconds"),
+                "probe_groups": sorted(probes) if isinstance(probes, dict) else [],
+                "challenge": "admission_challenge" in policy}
+
+    def describe_claim(response):
+        if not isinstance(response, dict) or "job" not in response:
+            raise ValueError("claim response has no job field")
+        if response.get("selfcheck_retired"):
+            raise ValueError("claim rejected: selfcheck_retired")
+        job = response["job"]
+        detail = {"claimed_job": job is not None}
+        if job is not None:
+            detail["job_id"] = job.get("job_id") or job.get("task_id")
+            detail["warning"] = ("the probe claimed a job and will not run it; "
+                                 "the Host reclaims the lease when it expires")
+        return detail
+
+    steps = {}
+    _, steps["heartbeat"] = _probe_step(lambda: worker._heartbeat(), lambda _response: {"answered": True})
+    _, steps["admission"] = _probe_step(lambda: worker._request(admission_path), describe_admission)
+    claim = dict(worker_id=worker.worker_id, backend=worker.verifier.backend,
+                 kinds=list(worker.kinds), classes=list(worker.classes),
+                 wait_seconds=0, only_own=True, claim_id=uuid.uuid4().hex)
+    if worker._selfcheck_generation is not None:
+        claim["instance_id"] = worker._selfcheck_instance
+    if worker._selfcheck_retired:
+        steps["heartbeat"] = {"ok": False, "error": "selfcheck_retired"}
+        steps["claim"] = {"ok": False, "error": "retired instance cannot claim"}
+    else:
+        _, steps["claim"] = _probe_step(
+            lambda: worker._post("jobs/claim", claim, timeout=PROBE_HOST_TIMEOUT), describe_claim)
+
+    report = {
+        "probe": "host_compatibility",
+        "url": _probe_url_text(worker.url),
+        "worker_id": worker.worker_id,
+        "tier": worker.tier,
+        "backend": worker.verifier.backend,
+        "worker_version": WORKER_VERSION,
+        "protocol_version": WORKER_PROTOCOL,
+        "steps": steps,
+        "ok": all(step["ok"] for step in steps.values()),
+    }
+    json.dump(report, out, indent=2, sort_keys=True)
+    out.write("\n")
+    out.flush()
+    return 0 if report["ok"] else 1
 
 
 def parse_worker_arguments(parser, argv):
@@ -1446,6 +1617,9 @@ def worker_parser():
     parser.add_argument("--selfcheck-interval", type=float,
                         help=f"seconds between Lean self-checks (default {SELFCHECK_INTERVAL}, max {MAX_SELFCHECK_INTERVAL}; 0 disables)")
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--probe-host", action="store_true",
+                        help="send one heartbeat, one admission read and one claim to the Host, "
+                             "print per-step JSON and exit non-zero unless all three answered")
     parser.add_argument("--auto-update", action="store_true")
     parser.add_argument("--update-source", help="trusted local directory or HTTPS git repository")
     parser.add_argument("--update-cooldown", type=float, default=300)
@@ -1463,6 +1637,10 @@ def main(argv=None):
     # A preset never overrides a stated flag; ``--print-command`` reports the
     # expanded command without starting anything differently.
     args = parse_worker_arguments(parser, argv)
+    if args.probe_host and args.once:
+        parser.error("--probe-host already sends one heartbeat and one claim; drop --once")
+    if args.probe_host and args.admission:
+        parser.error("--probe-host reads the admission policy itself; drop --admission")
     if args.print_command:
         # What --print-command writes is a log line, an issue report or a unit file,
         # so the URL-bearing options are validated *before* anything is rendered: an
@@ -1487,7 +1665,7 @@ def main(argv=None):
         deprecation_warning("worker:image-flags",
                             "--l1-image/--l2-image were removed from the Worker contract and are inert metadata")
     if args.auto_update and (running_zipapp() or Path(sys.argv[0]).suffix.lower() == ".pyz"):
-        parser.error("worker.pyz cannot self-update; use proofmesh-client worker update")
+        parser.error("worker.pyz cannot self-update; replace the Worker from the Engine release and restart it")
     try:
         config = load_verifier_config(args.config, auto_discover=not args.no_auto_discover)
         if config.get("backend") == "mock":
@@ -1505,6 +1683,8 @@ def main(argv=None):
             value = getattr(args, key)
             if value is not None:
                 options[key] = value
+        if os.environ.get("PROOFMESH_PARTICIPANT") == "1":
+            options["only_own"] = args.only_own is not False
         tier = options.get("tier") or os.getenv(TIER_ENV) or "basic"
         if tier not in TIERS:
             raise ValueError(f"invalid verifier tier {tier!r}: expected basic or heavy")
@@ -1543,6 +1723,8 @@ def main(argv=None):
                                     argv=argv, admission=args.admission, baseline_policy=baseline_policy,
                                     l1_image=args.l1_image, l2_image=args.l2_image,
                                     reexec=restart, backend=backend, **options)
+            if args.probe_host:
+                return probe_host(worker)
             if args.once:
                 worker._heartbeat()
                 worker._drain_and_upgrade()

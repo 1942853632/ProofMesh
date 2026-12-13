@@ -62,11 +62,9 @@ pub struct SchemaMigrationBaseline {
     pub checksum: String,
 }
 
-/// Portable snapshot of the Python PostgreSQL schema and migration history.
-///
-/// Exported by `scripts/export_pg_schema_bundle.py` from `proofmesh.schema`,
-/// `proofmesh.broadcasts`, `proofmesh.pg`, `proofmesh.db` and
-/// `proofmesh.migrations`; committed at `pm-data/src/schema_bundle.json`.
+/// Portable snapshot of the PostgreSQL schema and ordered migration history.
+/// `pm-schema-bundle` reads `proofmesh/schema/sql/manifest.json` and generates
+/// `pm-data/src/schema_bundle.json`, which the Rust Host embeds at compile time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaMigrationBundle {
     pub format: u32,
@@ -119,6 +117,8 @@ pub struct ProverLeaseEntry {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProverSnapshotRaw {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goldbach_points: Option<serde_json::Value>,
     pub instances: Vec<ProverInstanceRow>,
     pub active_leases: Vec<ProverLeaseEntry>,
     pub solved_last_hour: std::collections::BTreeMap<String, i64>,
@@ -140,6 +140,8 @@ pub struct ProverAgentView {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProverInstancesSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goldbach_points: Option<serde_json::Value>,
     pub desired_count: usize,
     pub max_instances: i32,
     pub lease_limit: i64,
@@ -229,6 +231,57 @@ pub struct CreatedInvite {
     pub code: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubJoinInput {
+    pub member_id: String,
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub code: String,
+}
+
+pub struct GitHubJoinParams {
+    /// Account binding accepts raw requested roles (empty inherits the invitation).
+    /// The join endpoint supplies normalized roles and permits adding grants.
+    pub bind_only: bool,
+    pub session_hash: String,
+    pub code_hash: Option<String>,
+    pub open_registration: bool,
+    pub member_id: String,
+    pub roles: Vec<String>,
+    pub now: f64,
+}
+
+#[derive(Serialize)]
+pub struct GitHubMembership {
+    pub member_id: String,
+    pub roles: Vec<String>,
+}
+
+/// Planner and admin already imply Prover. Never replace an existing verifier
+/// clearance or downgrade a primary role when enrolling another device.
+pub fn extend_member_roles(current: &[String], requested: &[String]) -> Vec<String> {
+    let mut roles: BTreeSet<_> = current.iter().cloned().collect();
+    for role in requested {
+        match role.as_str() {
+            "planner" if !roles.contains("admin") => {
+                roles.remove("prover");
+                roles.insert(role.clone());
+            }
+            "prover" if !roles.contains("planner") && !roles.contains("admin") => {
+                roles.insert(role.clone());
+            }
+            "draft_verifier"
+                if !roles.contains("admin") && !roles.iter().any(|role| is_verifier_role(role)) =>
+            {
+                roles.insert(role.clone());
+            }
+            _ => {}
+        }
+    }
+    roles.into_iter().collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RedeemInviteInput {
@@ -302,6 +355,188 @@ pub struct GitHubDeviceSummary {
     pub id: i64,
     pub name: String,
     pub role: String,
+}
+
+// --- GitHub device flow (proofmesh/device_auth.py, #416 E) -------------------
+
+/// Prefix of a role-scoped device credential (`device_auth.PREFIX`).
+pub const GITHUB_DEVICE_TOKEN_PREFIX: &str = "pm_device_";
+/// Prefix of the one-time high-entropy enrollment bearer (`device_auth.SETUP`).
+pub const GITHUB_SETUP_TOKEN_PREFIX: &str = "pm_setup_";
+/// Lifetime of a setup session granted by `device/poll` (Python: `now + 900`).
+pub const GITHUB_SETUP_SESSION_TTL_SECS: f64 = 900.0;
+/// Device-token schema version reported to clients (`device_token_version`).
+pub const GITHUB_DEVICE_TOKEN_VERSION: i64 = 1;
+/// The two verifier device roles (`device_auth.VERIFIER_DEVICES`); a member may
+/// hold at most one of them and enrolling one deletes the opposite same-name row.
+pub const VERIFIER_DEVICE_ROLES: [&str; 2] = ["trusted_verifier", "draft_verifier"];
+/// Full role universe of `available_roles` (`sorted(roles & {...})`).
+pub const DEVICE_ROLE_UNIVERSE: [&str; 4] =
+    ["planner", "prover", "trusted_verifier", "draft_verifier"];
+
+/// `POST /auth/github/device/start` reply — a stateless proxy of GitHub's
+/// device/code endpoint; the Host stores nothing, GitHub holds the state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceStartOutcome {
+    pub device_code: String,
+    pub user_code: String,
+    pub expires_in: i64,
+    pub interval: i64,
+}
+
+/// `POST /auth/github/device/poll` reply — the device-flow state machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DevicePollOutcome {
+    /// GitHub still waits for the user; the client keeps polling.
+    #[serde(rename = "authorization_pending")]
+    Pending,
+    /// GitHub asks the client to poll less often.
+    #[serde(rename = "slow_down")]
+    SlowDown,
+    /// Authorized: hands out the one-time setup bearer and the token schema version.
+    #[serde(rename = "approved")]
+    Approved {
+        setup_token: String,
+        device_token_version: i64,
+    },
+}
+
+/// One device enrollment item of `POST /auth/github/device/activate`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DeviceActivateSpec {
+    pub role: String,
+    pub name: String,
+}
+
+/// A GitHub device must still exist when its Prover slot is attached.
+/// Other issuers include web sessions and static credentials.
+#[derive(Clone, Copy)]
+pub enum ProverIssuer<'a> {
+    Device(&'a str),
+    Other(&'a str),
+}
+
+/// Device write intent. Only the digest crosses the storage boundary.
+pub struct DeviceEnrollment {
+    pub name: String,
+    pub role: String,
+    pub token_hash: String,
+}
+
+impl DeviceEnrollment {
+    pub fn opposite_verifier(&self) -> Option<&'static str> {
+        match self.role.as_str() {
+            "trusted_verifier" => Some("draft_verifier"),
+            "draft_verifier" => Some("trusted_verifier"),
+            _ => None,
+        }
+    }
+}
+
+pub fn available_roles(grants: &[String]) -> Vec<String> {
+    let mut roles: BTreeSet<String> = grants.iter().cloned().collect();
+    if roles.iter().any(|r| r == "planner" || r == "admin") {
+        roles.insert("planner".to_string());
+        roles.insert("prover".to_string());
+    }
+    if roles
+        .iter()
+        .any(|r| r == "admin" || r == "trusted_verifier" || r == "verifier")
+    {
+        roles.insert("draft_verifier".to_string());
+    }
+    if roles.contains("admin") {
+        roles.insert("trusted_verifier".to_string());
+    }
+    roles.retain(|r| DEVICE_ROLE_UNIVERSE.contains(&r.as_str()));
+    roles.into_iter().collect()
+}
+
+/// One issued device credential, the value of `issued[role]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuedDevice {
+    pub token: String,
+    pub member_id: String,
+    pub role: String,
+}
+
+/// Legacy credentials keyed only by SHA-256 digest.
+pub type LegacyMembers = std::collections::BTreeMap<String, (String, Vec<String>)>;
+
+pub fn migration_roles(roles: &[String]) -> Option<Vec<String>> {
+    let (primary, mut roles) = validate_member_roles(roles, None).ok()?;
+    if primary == "admin" {
+        return None;
+    }
+    for role in &mut roles {
+        if is_verifier_role(role) {
+            *role = "draft_verifier".into()
+        }
+    }
+    roles.sort();
+    Some(roles)
+}
+
+pub fn empty_github_work() -> serde_json::Value {
+    serde_json::json!({"active":{"total":0,"nodes":[]},"solved":{"total":0,"nodes":[]}})
+}
+
+pub enum GitHubManagement {
+    List,
+    Start {
+        session_hash: String,
+    },
+    Review {
+        uid: i64,
+        request_id: String,
+        approve: bool,
+    },
+    Membership {
+        uid: i64,
+        roles: Option<Vec<String>>,
+    },
+}
+
+/// Account snapshot returned after reads and writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubAccountRead {
+    pub work: serde_json::Value,
+    pub verifier_history: Vec<serde_json::Value>,
+    pub verifier_mode: String,
+    pub github_id: i64,
+    pub login: String,
+    pub member_id: Option<String>,
+    pub roles: Vec<String>,
+    pub pending: Option<String>,
+    pub devices: Vec<GitHubDeviceSummary>,
+}
+
+/// Snapshot confirmed by an administrator. The server decides the only allowed change.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteGitHubVerifier {
+    pub github_id: i64,
+    pub member_id: String,
+    pub expected_roles: Vec<String>,
+}
+
+impl PromoteGitHubVerifier {
+    pub fn promoted_roles(&self, current: &[String]) -> Result<Vec<String>, DomainError> {
+        if current != self.expected_roles || !current.iter().any(|role| role == "draft_verifier") {
+            return Err(DomainError::Conflict(
+                "refresh the draft verifier membership".into(),
+            ));
+        }
+        validate_member_roles(current, None)?;
+        let mut roles = current.to_vec();
+        for role in &mut roles {
+            if role == "draft_verifier" {
+                *role = "trusted_verifier".into();
+            }
+        }
+        Ok(roles)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -565,6 +800,33 @@ pub fn format_github_web_cookie(value: &str, max_age_secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goldbach_draft_roles_preserve_the_primary_member_role() {
+        let draft = "draft_verifier";
+        assert!(is_verifier_role(draft));
+        let (primary, roles) = validate_member_roles(&[draft.into()], Some(draft)).unwrap();
+        assert_eq!(primary, draft);
+        assert_eq!(roles, [draft]);
+        let (primary, _) = validate_member_roles(&["prover".into(), draft.into()], None).unwrap();
+        assert_eq!(primary, "prover");
+        assert!(matches!(
+            validate_member_roles(&["verifier".into(), draft.into()], None),
+            Err(DomainError::BadRequest(message)) if message == "conflicting verifier roles"
+        ));
+    }
+
+    #[test]
+    fn adding_ordinary_roles_keeps_stronger_grants() {
+        let requested = vec!["prover".to_string(), "draft_verifier".to_string()];
+        for current in [
+            vec!["admin".to_string()],
+            vec!["planner".to_string(), "trusted_verifier".to_string()],
+            vec!["prover".to_string(), "verifier".to_string()],
+        ] {
+            assert_eq!(extend_member_roles(&current, &requested), current);
+        }
+    }
 
     #[test]
     fn member_id_matches_ascii_32_contract() {

@@ -1,4 +1,6 @@
 //! Set PROOFMESH_DATABASE_URL to run against a disposable schema on PostgreSQL 16.
+#[path = "common/bootstrap.rs"]
+mod bootstrap;
 mod common;
 #[path = "common/live_snapshot.rs"]
 mod live_snapshot;
@@ -10,8 +12,6 @@ use pm_domain::{NoticeFeedQuery, TaskListFilter};
 use sqlx::Row;
 use std::{
     env,
-    path::Path,
-    process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -95,6 +95,26 @@ async fn exercise(config: PgPoolConfig) {
     seed(&pool).await;
     let repo = PgRepositories::new(pool.clone());
     common::check(&repo).await;
+    let tasks = repo.dispatch_tasks("lean").await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task_id, "t");
+    let nodes = repo.dispatch_nodes("t", 100.).await.unwrap();
+    assert_eq!(nodes.len(), 5);
+    assert_eq!(
+        nodes
+            .iter()
+            .find(|n| n.node_id == "expired")
+            .unwrap()
+            .status,
+        "OPEN"
+    );
+    assert_eq!(
+        nodes.iter().find(|n| n.node_id == "live").unwrap().status,
+        "LEASED"
+    );
+    assert!(repo.negative_cache_families("t").await.unwrap().is_empty());
+    assert!(repo.skeleton_holes("t").await.unwrap().is_empty());
+    check_note_pages(&pool, &repo).await;
     live_snapshot::consistent_across_write(&pool).await;
 
     // Legacy reads must still complete when projection-only tables are unavailable.
@@ -270,27 +290,15 @@ async fn postgres_read_contract() {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
     };
-    const BOOTSTRAP: &str = "
-import os, sys
-from proofmesh.db import ProofMeshDB
-ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
-";
-    let result = tokio::spawn(async move {
-        let status =
-            Command::new(env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
-                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
-                .env("PYTHONDONTWRITEBYTECODE", "1")
-                .arg("-c")
-                .arg(BOOTSTRAP)
-                .arg(config.schema.as_ref().unwrap())
-                .status()
-                .expect("launch Python schema bootstrapper");
-        assert!(status.success(), "canonical schema bootstrap failed");
-        let schema_name = config.schema.clone().unwrap();
-        exercise(config).await;
-        eprintln!("Verified PostgreSQL 16 contract against schema {schema_name}");
-    })
-    .await;
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&config).await;
+            let schema_name = config.schema.clone().unwrap();
+            exercise(config).await;
+            eprintln!("Verified PostgreSQL 16 contract against schema {schema_name}");
+        }))
+        .await;
     sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(admin.pool())
         .await
@@ -305,26 +313,6 @@ ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close(
 // `src/repo/tasks.rs:34-69` and `src/repo/nodes/claim.rs:363-378` all start
 // `pool.begin_read_only()`), so a caller cannot join that transaction and attempt a
 // write inside it. The invariant is asserted the only way left: from the outside.
-
-/// Boot the canonical DDL into `config.schema` through its Python owner, the same
-/// bootstrapper `pg_planner_settings_integration.rs:263-276` uses.
-fn bootstrap_schema(config: &PgPoolConfig) {
-    const BOOTSTRAP: &str = "
-import os, sys
-from proofmesh.db import ProofMeshDB
-ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
-";
-    let status =
-        Command::new(env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .arg("-c")
-            .arg(BOOTSTRAP)
-            .arg(config.schema.as_ref().expect("schema"))
-            .status()
-            .expect("launch Python schema bootstrapper");
-    assert!(status.success(), "canonical schema bootstrap failed");
-}
 
 /// `(table, row count, content digest)` for every ordinary table in this schema.
 ///
@@ -468,13 +456,15 @@ async fn postgres_hot_read_paths_write_nothing() {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
     };
-    let result = tokio::spawn(async move {
-        bootstrap_schema(&config);
-        let schema_name = config.schema.clone().unwrap();
-        hot_reads_write_nothing(config).await;
-        eprintln!("Verified no-write hot read contract against schema {schema_name}");
-    })
-    .await;
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&config).await;
+            let schema_name = config.schema.clone().unwrap();
+            hot_reads_write_nothing(config).await;
+            eprintln!("Verified no-write hot read contract against schema {schema_name}");
+        }))
+        .await;
     sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(admin.pool())
         .await
@@ -563,13 +553,15 @@ async fn postgres_hot_read_paths_survive_a_read_only_session() {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
     };
-    let result = tokio::spawn(async move {
-        bootstrap_schema(&config);
-        let schema_name = config.schema.clone().unwrap();
-        hot_reads_survive_read_only_session(config).await;
-        eprintln!("Verified read-only-session hot read contract against schema {schema_name}");
-    })
-    .await;
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&config).await;
+            let schema_name = config.schema.clone().unwrap();
+            hot_reads_survive_read_only_session(config).await;
+            eprintln!("Verified read-only-session hot read contract against schema {schema_name}");
+        }))
+        .await;
     sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(admin.pool())
         .await
@@ -713,13 +705,15 @@ async fn postgres_member_lease_prefix_is_literal() {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
     };
-    let result = tokio::spawn(async move {
-        bootstrap_schema(&config);
-        let schema_name = config.schema.clone().unwrap();
-        member_lease_prefix_is_literal(config).await;
-        eprintln!("Verified member-lease literal-prefix contract against schema {schema_name}");
-    })
-    .await;
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&config).await;
+            let schema_name = config.schema.clone().unwrap();
+            member_lease_prefix_is_literal(config).await;
+            eprintln!("Verified member-lease literal-prefix contract against schema {schema_name}");
+        }))
+        .await;
     sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(admin.pool())
         .await
@@ -756,4 +750,49 @@ async fn member_lease_prefix_is_literal(config: PgPoolConfig) {
     let plain = repo.list_active_leases("axb", 100.).await.unwrap();
     assert_eq!(plain.len(), 1);
     assert_eq!(plain[0].node_id, "lease_wildcard");
+}
+
+async fn check_note_pages(pool: &PgPoolHandle, repo: &PgRepositories) {
+    assert_eq!(
+        repo.list_task_notes("t", 2, None, None, None)
+            .await
+            .unwrap()
+            .1,
+        0
+    );
+    sqlx::query("INSERT INTO task_notes(task_id,node_id,author_member,author_role,kind,authority,content,created_at)
+        VALUES ('t',NULL,'a','prover','question','peer','first',1),
+               ('t','root','a','prover','proof_idea','peer','second',2),
+               ('t','root','a','prover','proof_idea','peer','third',3),
+               ('t','done','a','planner','planner_broadcast','authoritative','fourth',4)")
+        .execute(pool.pool()).await.unwrap();
+    let (page, latest) = repo
+        .list_task_notes("t", 2, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!((&*page[0].content, &*page[1].content), ("third", "fourth"));
+    assert_eq!(latest, page[1].note_id);
+    let (page, high) = repo
+        .list_task_notes("t", 1, Some(0), Some("proof_idea"), Some("root"))
+        .await
+        .unwrap();
+    assert_eq!(page[0].content, "second");
+    assert_eq!(high, latest);
+    let (rest, _) = repo
+        .list_task_notes("t", 2, Some(page[0].note_id), None, Some("root"))
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].content, "third");
+    let (empty, high) = repo
+        .list_task_notes("t", 1, Some(latest), None, None)
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(high, latest);
+    assert_eq!(
+        repo.note_node_task("root").await.unwrap().as_deref(),
+        Some("t")
+    );
+    assert_eq!(repo.note_node_task("absent").await.unwrap(), None);
 }

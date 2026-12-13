@@ -15,6 +15,7 @@ use pm_service::{
     },
 };
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 fn auth_for(member: &str, role: &str) -> AuthContext {
     AuthContext {
@@ -41,7 +42,7 @@ fn tool_json(reply: &Value) -> Value {
 
 #[test]
 fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
-    assert_eq!(PROVER_TOOLS.len(), 26);
+    assert_eq!(PROVER_TOOLS.len(), 27);
     assert_eq!(PLANNER_TOOLS.len(), 21);
     assert_eq!(RESEARCH_TOOLS.len(), 10);
     assert_eq!(RESEARCH_PLANNER_TOOLS.len(), 5);
@@ -49,13 +50,14 @@ fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
     assert_eq!(ADMIN_TOOLS.len(), 2);
 
     let prover = tools_for_role("prover", false, ExplorationDiscovery::Disabled, true);
-    assert_eq!(prover.len(), 26);
+    assert_eq!(prover.len(), 27);
+    assert!(prover.contains(&"search_verified_lemmas"));
     assert!(!prover.contains(&"create_task"));
     assert!(!prover.contains(&"publish_global_notice"));
 
     // Planner without allow_agent_approve_replan hides review_replan_proposal.
     let planner = tools_for_role("planner", false, ExplorationDiscovery::Disabled, true);
-    assert_eq!(planner.len(), 26 + 21 - 1);
+    assert_eq!(planner.len(), 27 + 21 - 1);
     assert!(!planner.contains(&"review_replan_proposal"));
     assert!(planner.contains(&"create_task"));
 
@@ -67,7 +69,7 @@ fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
 
     // Admin sees prover + planner + admin tools.
     let admin = tools_for_role("admin", true, ExplorationDiscovery::Disabled, true);
-    assert_eq!(admin.len(), 26 + 21 + 2);
+    assert_eq!(admin.len(), 27 + 21 + 2);
     assert!(admin.contains(&"publish_global_notice"));
 
     // Research session sees SCOPED_TOOLS (8) + get_decomposition_guide = 9.
@@ -124,7 +126,7 @@ fn cold_domains_always_route_to_python_fallback() {
         default_policy.route("submit_refinement"),
         McpToolRoute::FallbackPython
     );
-    assert_eq!(DEFAULT_NATIVE_RUST_TOOLS.len(), 18);
+    assert_eq!(DEFAULT_NATIVE_RUST_TOOLS.len(), 45);
 }
 
 #[tokio::test]
@@ -468,6 +470,8 @@ async fn native_mcp_proof_lifecycle_and_disconnect_replay() {
     ));
     assert_eq!(reclaimed["lease_epoch"], 2);
     assert_eq!(reclaimed["draft_checkpoint"], "by trivial");
+    assert!(reclaimed.get("checkpoint_note").is_none());
+    assert!(reclaimed.get("checkpoint_warning").is_none());
 
     let fail_out = tool_json(&unwrap_reply(
         svc.dispatch(
@@ -519,6 +523,134 @@ async fn native_mcp_proof_lifecycle_and_disconnect_replay() {
         .await,
     ));
     assert_eq!(listed["notes"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn report_failure_compiler_observations_are_cleaned_and_bounded() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                priority: 50,
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n1".into(),
+            MockProofNode {
+                node_id: "n1".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal : True := by sorry".into(),
+                seq: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let svc = McpService::new(repo.clone(), McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 2_000.0;
+    let oversized_fact = "x".repeat(4097);
+
+    // Claim the node so report_failure passes the lease check.
+    let claimed = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n1", "agent_id": "ada:2"}
+            }}),
+            now + 10.0,
+        )
+        .await,
+    ));
+    assert_eq!(claimed["lease_epoch"], 1);
+
+    // Bidi/zero-width/control characters are stripped before the observation
+    // lands in the negative cache (#410).
+    let clean_out = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "report_failure",
+                "arguments": {
+                    "node_id": "n1",
+                    "agent_id": "ada:2",
+                    "lease_epoch": 1,
+                    "failure_class": "LOCAL_STUCK",
+                    "compiler_fact": "err\u{202E}or\u{200B}put\u{0007}line",
+                    "compiler_digest": "ab\u{200B}cd\u{FEFF}",
+                    "release": true
+                }
+            }}),
+            now + 20.0,
+        )
+        .await,
+    ));
+    assert_eq!(clean_out["released"], true);
+    let recorded = repo.recorded_failures();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].1.compiler_fact, "errorputline");
+    assert_eq!(recorded[0].1.compiler_digest, "abcd");
+
+    // Oversized observations are rejected instead of being stored.
+    let claimed_again = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "claim_node",
+                "arguments": {"node_id": "n1", "agent_id": "ada:2"}
+            }}),
+            now + 30.0,
+        )
+        .await,
+    ));
+    assert_eq!(claimed_again["lease_epoch"], 2);
+    let rejected = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "report_failure",
+                "arguments": {
+                    "node_id": "n1",
+                    "agent_id": "ada:2",
+                    "lease_epoch": 2,
+                    "failure_class": "LOCAL_STUCK",
+                    "compiler_fact": oversized_fact,
+                    "release": true
+                }
+            }}),
+            now + 40.0,
+        )
+        .await,
+    );
+    assert_eq!(rejected["result"]["isError"], true);
+    assert_eq!(repo.recorded_failures().len(), 1);
+
+    // The fields stay optional: omitting them still reports the failure.
+    let omitted = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "report_failure",
+                "arguments": {
+                    "node_id": "n1",
+                    "agent_id": "ada:2",
+                    "lease_epoch": 2,
+                    "failure_class": "LOCAL_STUCK",
+                    "release": true
+                }
+            }}),
+            now + 50.0,
+        )
+        .await,
+    ));
+    assert_eq!(omitted["released"], true);
+    let recorded = repo.recorded_failures();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[1].1.compiler_fact, "");
+    assert_eq!(recorded[1].1.compiler_digest, "");
 }
 
 #[test]
@@ -632,6 +764,12 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
         .await,
     ));
     let epoch = claimed["lease_epoch"].as_i64().unwrap();
+    assert!(claimed["checkpoint_note"]
+        .as_str()
+        .unwrap()
+        .contains("no reusable checkpoint code"));
+    assert!(claimed.get("checkpoint_status").is_none());
+    assert!(claimed.get("checkpoint_warning").is_none());
 
     let draft_job = tool_json(&unwrap_reply(
         svc.dispatch(
@@ -667,6 +805,16 @@ async fn native_mcp_verification_jobs_skeleton_and_refinement_flow() {
         .await,
     );
     assert_eq!(bob_poll["error"]["code"], -32003);
+    // #644: the denial carries guidance, not just the block itself.
+    let denial_msg = bob_poll["error"]["message"].as_str().unwrap();
+    assert!(
+        denial_msg.contains("belongs to another caller"),
+        "{denial_msg}"
+    );
+    assert!(
+        denial_msg.contains("private to the submitting caller"),
+        "{denial_msg}"
+    );
 
     let ada_poll = tool_json(&unwrap_reply(
         svc.dispatch(
@@ -870,6 +1018,17 @@ async fn input_validation_parity_tokens_paired_submission_fragments_and_modules(
         false
     )
     .is_err());
+    for fragment in [
+        "local instance : Inhabited Unit := ⟨()⟩",
+        "section S\nlocal noncomputable instance : Inhabited Unit := ⟨()⟩\nend S",
+        "/- ok -/\ntheorem goal : True := by trivial",
+    ] {
+        assert!(
+            check_scoped_fragment(fragment, "helpers", false).is_ok(),
+            "{fragment}"
+        );
+    }
+    assert!(check_scoped_fragment("-/ orphan terminator", "helpers", false).is_err());
     assert!(visible_lean_source("a -/ b").is_err());
     assert!(visible_lean_source("/- ok -/ b").is_ok());
     assert!(visible_lean_source("-- -/ inside a line comment\nb").is_ok());
@@ -1362,8 +1521,11 @@ async fn native_get_task_overview_enforces_planner_rbac_and_projects_bundle() {
 async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_and_grh() {
     use pm_domain::{
         OverviewFailureAggregateRecord, OverviewNegativeCacheRecord, OverviewProposalRecord,
+        PublicVerificationJobRecord, ReportFailureRequest,
     };
 
+    let readable_job = "vj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let blocked_job = "vj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let repo = MockNodeWriteRepo::new();
     repo.seed(|s| {
         s.tasks.insert(
@@ -1422,6 +1584,29 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
         );
         s.shared_edges
             .insert(("t-rich".into(), "n-ce".into(), "n-shared".into()));
+        for (job_id, member_id) in [(readable_job, "pl"), (blocked_job, "other")] {
+            s.public_jobs.insert(
+                job_id.into(),
+                (
+                    String::new(),
+                    PublicVerificationJobRecord {
+                        job_id: job_id.into(),
+                        status: "SUCCEEDED".into(),
+                        authenticated_member: Some(member_id.into()),
+                        ..Default::default()
+                    },
+                ),
+            );
+        }
+        s.failures.push((
+            40,
+            ReportFailureRequest {
+                node_id: "n-ce".into(),
+                failure_class: "STATEMENT_FALSE".into(),
+                expected_version: Some(1),
+                ..Default::default()
+            },
+        ));
         for idx in 0..5_i64 {
             s.negative_cache_entries.push(OverviewNegativeCacheRecord {
                 id: 40 + idx,
@@ -1429,7 +1614,7 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
                 version: 1,
                 failure_class: "STATEMENT_FALSE".into(),
                 strategy_fingerprint: format!("fp{idx}"),
-                tried_approach: "try".into(),
+                tried_approach: format!("try {readable_job} and {blocked_job}; ignore vj_bad"),
                 lean_error_digest: "err".into(),
                 verifiable_fact: "fact".into(),
                 recommended_action: "act".into(),
@@ -1535,8 +1720,40 @@ async fn native_get_task_overview_projects_counterexamples_aggregates_proposals_
     assert_eq!(node["shared_child_ids"], json!(["n-shared"]));
     assert_eq!(node["count_counterexamples"][0]["failure_id"], 40);
     assert_eq!(node["negative_cache"].as_array().unwrap().len(), 4);
+    let job_refs = node["negative_cache"][0]["verification_job_refs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(job_refs.len(), 2);
+    assert!(job_refs
+        .iter()
+        .any(|entry| { entry["job_id"] == readable_job && entry["caller_readable"] == true }));
+    assert!(job_refs
+        .iter()
+        .any(|entry| { entry["job_id"] == blocked_job && entry["caller_readable"] == false }));
+    let history_refs = payload["failure_history"][0]["verification_job_refs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(history_refs.len(), 2);
+    assert!(history_refs
+        .iter()
+        .any(|entry| { entry["job_id"] == readable_job && entry["caller_readable"] == true }));
+    assert!(history_refs
+        .iter()
+        .any(|entry| { entry["job_id"] == blocked_job && entry["caller_readable"] == false }));
+    // #487: negative_cache is only written by report_failure, so its
+    // compiler observations are member-self-reported: they render under
+    // [AGENT-HYPOTHESIS] and must never carry the [COMPILER-VERIFIED] label.
+    assert!(node["negative_cache"][0]
+        .get("[COMPILER-VERIFIED]")
+        .is_none());
     assert!(
-        node["negative_cache"][0]["[COMPILER-VERIFIED]"]["verifiable_fact"]
+        node["negative_cache"][0]["[AGENT-HYPOTHESIS]"]["compiler_fact"]
+            .as_str()
+            .unwrap()
+            .contains("PM_UNTRUSTED_")
+    );
+    assert!(
+        node["negative_cache"][0]["[AGENT-HYPOTHESIS]"]["compiler_digest"]
             .as_str()
             .unwrap()
             .contains("PM_UNTRUSTED_")
@@ -2309,6 +2526,22 @@ async fn assemblable_fails_closed_for_entire_graph_when_dependency_cycle_exists(
         );
         s.shared_edges
             .insert(("t-pr".into(), "n-pruned-parent".into(), "n-active".into()));
+        for (id, child, seq) in [
+            ("n-branch", "n-active", 3),
+            ("n-leaf", "n-pruned-parent", 4),
+        ] {
+            s.nodes.insert(
+                id.into(),
+                MockProofNode {
+                    node_id: id.into(),
+                    task_id: "t-pr".into(),
+                    seq,
+                    ..Default::default()
+                },
+            );
+            s.shared_edges
+                .insert(("t-pr".into(), id.into(), child.into()));
+        }
     });
     let svc_pruned = McpService::new(repo_pruned, McpConfig::default());
     let ov_pruned = tool_json(&unwrap_reply(
@@ -2325,11 +2558,570 @@ async fn assemblable_fails_closed_for_entire_graph_when_dependency_cycle_exists(
             )
             .await,
     ));
-    let active_node = ov_pruned["nodes"]
-        .as_array()
+    let find = |id: &str| {
+        ov_pruned["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node_id"] == id)
+            .unwrap()
+    };
+    assert_eq!(ov_pruned["solvability"]["open_nodes"], 1);
+    let blocked = |id: &str| {
+        find(id)["solvability"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "node is not dispatchable")
+    };
+    assert!(blocked("n-branch"));
+    assert!(!blocked("n-leaf"));
+    assert_eq!(
+        find("n-leaf")["shared_child_ids"],
+        json!(["n-pruned-parent"])
+    );
+    assert_eq!(find("n-active")["assemblable"], true);
+}
+
+// #644: claims without reusable checkpoint code carry an additive note, and
+// save_checkpoint without code warns the saver. Both keys are additive; the
+// block on cross-caller jobs stays untouched.
+#[tokio::test]
+async fn claim_and_checkpoint_annotate_missing_reusable_code() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                priority: 50,
+                ..Default::default()
+            },
+        );
+        // No checkpoint at all.
+        s.nodes.insert(
+            "n1".into(),
+            MockProofNode {
+                node_id: "n1".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal : True := by sorry".into(),
+                planner_guidance: "see vj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                seq: 1,
+                ..Default::default()
+            },
+        );
+        // Checkpoint WITH code stays clean.
+        s.nodes.insert(
+            "n2".into(),
+            MockProofNode {
+                node_id: "n2".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal2 : True := by sorry".into(),
+                seq: 2,
+                draft_checkpoint: Some("theorem goal2 := by exact trivial".into()),
+                ..Default::default()
+            },
+        );
+        // Remaining open node for the claim_next_node annotation.
+        s.nodes.insert(
+            "n3".into(),
+            MockProofNode {
+                node_id: "n3".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal3 : True := by sorry".into(),
+                seq: 3,
+                ..Default::default()
+            },
+        );
+    });
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let call = |name: &str, mut args: Value| {
+        args["agent_id"] = json!("ada:1");
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        });
+        let svc = &svc;
+        let prover = &prover;
+        async move { tool_json(&unwrap_reply(svc.dispatch(prover, &request, 2_000.0).await)) }
+    };
+
+    let open = call("list_open_nodes", json!({"task_id":"t1"})).await;
+    assert_eq!(
+        open["nodes"][0]["verification_job_refs"][0]["caller_readable"],
+        false
+    );
+    // claim_node on a node without code: annotated.
+    let leased = call("claim_node", json!({"node_id": "n1"})).await;
+    assert_eq!(
+        leased["verification_job_refs"],
+        open["nodes"][0]["verification_job_refs"]
+    );
+    assert_eq!(leased["lease_epoch"], 1);
+    assert!(leased["checkpoint_note"].as_str().is_some());
+    assert!(leased.get("checkpoint_warning").is_none());
+
+    // claim_node on a node WITH code: no annotation, code untouched.
+    let clean = call("claim_node", json!({"node_id": "n2"})).await;
+    assert_eq!(
+        clean["draft_checkpoint"],
+        "theorem goal2 := by exact trivial"
+    );
+    assert!(clean.get("checkpoint_note").is_none());
+    assert!(clean.get("checkpoint_warning").is_none());
+    let blank = call(
+        "save_checkpoint",
+        json!({"node_id":"n2","code":"  ","release":true}),
+    )
+    .await;
+    assert!(blank["checkpoint_warning"]
+        .as_str()
         .unwrap()
-        .iter()
-        .find(|n| n["node_id"] == "n-active")
-        .unwrap();
-    assert_eq!(active_node["assemblable"], true);
+        .contains("retained"));
+    let resumed = call("claim_node", json!({"node_id":"n2"})).await;
+    assert_eq!(resumed["draft_checkpoint"], clean["draft_checkpoint"]);
+    assert!(resumed.get("checkpoint_note").is_none());
+
+    // save_checkpoint without code warns the saver. (lease_epoch pairs with
+    // submission_id on this tool; omit both here.)
+    let warned = call("save_checkpoint", json!({"node_id": "n1", "code": ""})).await;
+    assert!(warned["checkpoint_warning"].as_str().is_some());
+
+    // save_checkpoint with code stays clean.
+    let saved = call(
+        "save_checkpoint",
+        json!({
+            "node_id": "n2",
+            "code": "theorem goal2 := by exact trivial",
+        }),
+    )
+    .await;
+    assert!(saved.get("checkpoint_warning").is_none());
+
+    // claim_next_node carries the same annotation on its lease.
+    let next = call("claim_next_node", json!({})).await;
+    assert_eq!(next["dispatched"], true);
+    assert_eq!(next["node_id"], "n3");
+    assert!(next["checkpoint_note"].as_str().is_some());
+    assert!(next.get("checkpoint_warning").is_none());
+}
+
+#[tokio::test]
+async fn prover_handoff_uses_one_bounded_owner_query_and_preserves_unavailable_refs() {
+    let repo = MockNodeWriteRepo::new();
+    let svc = McpService::new(repo.clone(), McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let mut rows = vec![json!({"note":"no references"})];
+    svc.annotate_handoffs(&prover, &mut rows).await;
+    let mut rows: Vec<_> = (0..129)
+        .map(|i| json!({"note":format!("vj_{i:032x}")}))
+        .collect();
+    svc.annotate_handoffs(&prover, &mut rows[..1]).await;
+    svc.annotate_handoffs(&prover, &mut rows).await;
+    repo.seed(|s| assert_eq!(s.owner_batches, vec![1, 128]));
+    assert_eq!(rows[127]["verification_job_refs_truncated"], false);
+    assert_eq!(rows[128]["verification_job_refs_truncated"], true);
+    repo.fail_next(pm_data::DataError::Unavailable("test".into()));
+    svc.annotate_handoffs(&prover, &mut rows[..1]).await;
+    assert_eq!(rows[0]["verification_job_refs_truncated"], true);
+    assert_eq!(rows[0]["verification_job_refs"], json!([]));
+}
+
+#[tokio::test]
+async fn native_search_verified_lemmas_discovers_and_ranks_cluster_tools() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "L-tool-kloosterman".into(),
+            MockProofTask {
+                task_id: "L-tool-kloosterman".into(),
+                module_name: "Conjectures.Tools.KloostermanWeil".into(),
+                status: "MERGED".into(),
+                tags: vec!["tool-kit".into(), "sieve-parity".into()],
+                ..Default::default()
+            },
+        );
+        s.tasks.insert(
+            "L-active-dispersion".into(),
+            MockProofTask {
+                task_id: "L-active-dispersion".into(),
+                module_name: "Conjectures.Goldbach.Dispersion".into(),
+                status: "ACTIVE".into(),
+                tags: vec!["sieve-parity".into()],
+                ..Default::default()
+            },
+        );
+        s.tasks.insert(
+            "L-archived-old".into(),
+            MockProofTask {
+                task_id: "L-archived-old".into(),
+                module_name: "Conjectures.Old.Archived".into(),
+                status: "ARCHIVED".into(),
+                tags: vec!["tool-kit".into()],
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "tool_weil_root".into(),
+            MockProofNode {
+                node_id: "tool_weil_root".into(),
+                task_id: "L-tool-kloosterman".into(),
+                parent_node_id: None,
+                statement: "∀ p : ℕ, p.Prime → kloostermanBound p ≤ 2 * Real.sqrt p".into(),
+                imports: vec!["Mathlib".into()],
+                status: "VERIFIED".into(),
+                contributor: Some("alice".into()),
+                verified_body: Some("by exact stepanov_bombieri_bound".into()),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "disp_leaf_verified".into(),
+            MockProofNode {
+                node_id: "disp_leaf_verified".into(),
+                task_id: "L-active-dispersion".into(),
+                parent_node_id: Some("disp_root".into()),
+                statement: "∀ p : ℕ, kloostermanBound p ≤ p".into(),
+                imports: vec!["Mathlib".into()],
+                status: "VERIFIED".into(),
+                contributor: Some("bob".into()),
+                verified_body: Some("by simp".into()),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "disp_leaf_open".into(),
+            MockProofNode {
+                node_id: "disp_leaf_open".into(),
+                task_id: "L-active-dispersion".into(),
+                parent_node_id: Some("disp_root".into()),
+                statement: "∀ p : ℕ, kloostermanBound p ≤ 1".into(),
+                imports: vec!["Mathlib".into()],
+                status: "OPEN".into(),
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "archived_verified".into(),
+            MockProofNode {
+                node_id: "archived_verified".into(),
+                task_id: "L-archived-old".into(),
+                parent_node_id: None,
+                statement: "∀ p : ℕ, kloostermanBound p ≤ 2".into(),
+                imports: vec!["Mathlib".into()],
+                status: "VERIFIED".into(),
+                ..Default::default()
+            },
+        );
+    });
+
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 1_000.0;
+
+    // Cross-task search ranks tool-kit + MERGED root first, ignores OPEN & ARCHIVED nodes.
+    let res = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": {
+                        "query": "kloostermanBound",
+                        "include_proof": true
+                    }
+                }
+            }),
+            now,
+        )
+        .await,
+    ));
+    assert_eq!(res["total_matches"], 2);
+    assert_eq!(res["returned"], 2);
+    assert_eq!(res["results"][0]["node_id"], "tool_weil_root");
+    assert_eq!(res["results"][0]["task_status"], "MERGED");
+    assert_eq!(res["results"][0]["contributor"], "alice");
+    assert_eq!(
+        res["results"][0]["proof_snippet"],
+        "by exact stepanov_bombieri_bound"
+    );
+    assert_eq!(res["results"][1]["node_id"], "disp_leaf_verified");
+
+    // Tag & only_merged filters narrow down to reusable merged tool-kit lemmas.
+    let filtered = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": {
+                        "query": "kloostermanBound sqrt",
+                        "tag": "tool-kit",
+                        "only_merged": true
+                    }
+                }
+            }),
+            now,
+        )
+        .await,
+    ));
+    assert_eq!(filtered["total_matches"], 1);
+    assert_eq!(filtered["results"][0]["task_id"], "L-tool-kloosterman");
+    assert!(filtered["results"][0].get("proof_snippet").is_none());
+
+    // Credential token in query is rejected.
+    let cred = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_verified_lemmas",
+                    "arguments": { "query": "pmi_aaaaaaaaaaaaaaaaaaaaaaaa" }
+                }
+            }),
+            now,
+        )
+        .await,
+    );
+    assert_eq!(cred["result"]["isError"], true);
+}
+
+#[tokio::test]
+async fn native_search_toolkit_catalog_supports_literature_and_provenance_caveats() {
+    use pm_service::mcp::toolkit::ToolkitCatalog;
+
+    let catalog = Arc::new(
+        ToolkitCatalog::from_json_str(
+            &json!({
+                "schema_version": 1,
+                "revision": "0123456789abcdef0123456789abcdef01234567",
+                "source_repo": "https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit",
+                "lean_toolchain": "leanprover/lean4:v4.36.0",
+                "mathlib_rev": null,
+                "entries": [
+                    {
+                        "id": "tensor-softmax-kit",
+                        "kind": "kit",
+                        "stage": "verify",
+                        "summary": "Pure-Mathlib soft-max and CAT(0) midpoint kit",
+                        "import": "GoldbachCircleToolkit.TensorAdelicSoftMaxKit"
+                    },
+                    {
+                        "id": "openai-2026-arithmetic-tensor-geometry",
+                        "kind": "literature",
+                        "title": "Arithmetic tensor geometry",
+                        "summary": "Dual-error Frobenius and 2^q cut-rank stability engine",
+                        "track": "frontier",
+                        "year": 2026,
+                        "domains": ["additive-combinatorics-moments"],
+                        "methods": ["bilinear-type-ii", "cat0-midpoint"],
+                        "related_toolkit_modules": ["TensorAdelicSoftMaxKit"],
+                        "audit_status": "VERIFIED_WITH_CAVEATS",
+                        "provenance_tier": "HIGH_RISK_PREPRINT_OR_AI",
+                        "unrefereed": true,
+                        "key_results": ["Theorem 2.1 robust cut-rank threshold"],
+                        "digest_path": "docs/literature/digests/openai-2026-arithmetic-tensor-geometry.md"
+                    },
+                    {
+                        "id": "classic-vaughan-1977",
+                        "kind": "literature",
+                        "title": "Sommes trigonometriques sur les nombres premiers",
+                        "summary": "Classical Vaughan identity for bilinear decomposition",
+                        "track": "classic",
+                        "year": 1977,
+                        "domains": ["circle-method"],
+                        "methods": ["vaughan-identity"],
+                        "audit_status": "VERIFIED",
+                        "unrefereed": false
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("valid catalog with literature"),
+    );
+
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t-lit".into(),
+            MockProofTask {
+                task_id: "t-lit".into(),
+                module_name: "Task.Lit".into(),
+                allowed_imports: vec!["GoldbachCircleToolkit.TensorAdelicSoftMaxKit".into()],
+                ..Default::default()
+            },
+        );
+    });
+    let svc = McpService::new(repo, McpConfig::default().with_toolkit_catalog(catalog));
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+
+    // Filtering by kind=literature returns caveated mode for unrefereed AI preprints.
+    let ai_lit = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_toolkit_catalog",
+                    "arguments": {"query": "cat0-midpoint", "kind": "literature"}
+                }
+            }),
+            100.0,
+        )
+        .await,
+    ));
+    let ai_entries = ai_lit["entries"].as_array().unwrap();
+    assert_eq!(ai_entries.len(), 1);
+    assert_eq!(
+        ai_entries[0]["id"],
+        "openai-2026-arithmetic-tensor-geometry"
+    );
+    assert_eq!(ai_entries[0]["reuse_mode"], "literature_caveated");
+
+    // Refereed classic literature reports literature_reference.
+    let classic = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_toolkit_catalog",
+                    "arguments": {"query": "vaughan-identity", "kind": "literature"}
+                }
+            }),
+            100.0,
+        )
+        .await,
+    ));
+    let classic_entries = classic["entries"].as_array().unwrap();
+    assert_eq!(classic_entries.len(), 1);
+    assert_eq!(classic_entries[0]["unrefereed"], false);
+    assert_eq!(classic_entries[0]["id"], "classic-vaughan-1977");
+    assert_eq!(classic_entries[0]["reuse_mode"], "literature_reference");
+
+    // only_importable=true excludes literature entries cleanly.
+    let imp_only = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_toolkit_catalog",
+                    "arguments": {
+                        "query": "TensorAdelicSoftMaxKit",
+                        "task_id": "t-lit",
+                        "only_importable": true
+                    }
+                }
+            }),
+            100.0,
+        )
+        .await,
+    ));
+    let imp_entries = imp_only["entries"].as_array().unwrap();
+    assert_eq!(imp_entries.len(), 1);
+    assert_eq!(imp_entries[0]["id"], "tensor-softmax-kit");
+
+    // Reject invalid literature entries (path escape in digest_path, out-of-range year).
+    let bad_path = ToolkitCatalog::from_json_str(
+        &json!({
+            "schema_version": 1,
+            "revision": "0123456789abcdef0123456789abcdef01234567",
+            "source_repo": "https://github.com/ProofMesh-org/ProofMesh",
+            "lean_toolchain": "leanprover/lean4:v4.36.0",
+            "mathlib_rev": null,
+            "entries": [{
+                "id": "bad-lit",
+                "kind": "literature",
+                "title": "Bad",
+                "summary": "Bad path",
+                "digest_path": "../secret.md"
+            }]
+        })
+        .to_string(),
+    );
+    assert!(bad_path.is_err());
+
+    let bad_year = ToolkitCatalog::from_json_str(
+        &json!({
+            "schema_version": 1,
+            "revision": "0123456789abcdef0123456789abcdef01234567",
+            "source_repo": "https://github.com/ProofMesh-org/ProofMesh",
+            "lean_toolchain": "leanprover/lean4:v4.36.0",
+            "mathlib_rev": null,
+            "entries": [{
+                "id": "bad-year-lit",
+                "kind": "literature",
+                "title": "Bad year",
+                "summary": "Out of range year",
+                "year": 999
+            }]
+        })
+        .to_string(),
+    );
+    assert!(bad_year.is_err());
+}
+
+#[test]
+fn literature_flag_alone_survives_validation_and_compaction() {
+    use pm_service::mcp::toolkit::ToolkitCatalog;
+
+    let mut payload = json!({
+        "schema_version": 1,
+        "revision": "0123456789abcdef0123456789abcdef01234567",
+        "source_repo": "https://github.com/ProofMesh-org/ProofMesh",
+        "lean_toolchain": "leanprover/lean4:v4.36.0",
+        "mathlib_rev": null,
+        "entries": [{
+            "kind": "literature",
+            "id": "preprint",
+            "title": "Draft",
+            "summary": "Working paper",
+            "unrefereed": true,
+            "digest_path": "docs/draft.md"
+        }]
+    });
+    for compact in [false, true] {
+        if compact {
+            let results: Vec<_> = (0..10).map(|i| format!("{i}{}", "x".repeat(900))).collect();
+            payload["entries"][0]["key_results"] = json!(results);
+            payload["entries"][0]["audit_status"] = json!("VERIFIED");
+            payload["entries"][0]["provenance_tier"] = json!("ARXIV_PREPRINT");
+        }
+        let catalog = ToolkitCatalog::from_json_str(&payload.to_string()).unwrap();
+        let index = Default::default();
+        let result = catalog
+            .search(
+                "preprint", None, None, &index, None, None, None, false, 1, 0,
+            )
+            .unwrap();
+        let hit = &result["entries"][0];
+        assert_eq!(hit["unrefereed"], true);
+        assert_eq!(hit["reuse_mode"], "literature_caveated");
+        assert_eq!(hit["digest_path"], "docs/draft.md");
+        if compact {
+            assert_eq!(hit["compacted"], true);
+            assert_eq!(hit["audit_status"], "VERIFIED");
+            assert_eq!(hit["provenance_tier"], "ARXIV_PREPRINT");
+        }
+    }
+    payload["entries"][0]["unrefereed"] = json!("yes");
+    assert!(ToolkitCatalog::from_json_str(&payload.to_string()).is_err());
 }

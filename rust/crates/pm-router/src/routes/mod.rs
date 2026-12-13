@@ -4,10 +4,14 @@
 //! or the upstream Host directly.
 
 pub mod account;
+pub mod auth;
+pub mod dispatch;
+pub mod github;
 pub mod health;
 pub mod live;
 pub mod mcp;
 pub mod metrics;
+pub mod oauth;
 pub mod planner;
 pub mod runtime;
 pub mod tasks;
@@ -21,6 +25,39 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 
 use crate::extract::etag_matches_headers;
+
+/// A notice read must not fail or stall an already committed MCP or Worker reply.
+async fn pending_broadcasts(
+    state: &crate::AppState,
+    recipient: Option<&str>,
+    now: f64,
+) -> Option<Value> {
+    let feed = state.service().worker_broadcasts(recipient, now);
+    let feed = match tokio::time::timeout(std::time::Duration::from_millis(100), feed).await {
+        Ok(Ok(Some(feed))) => feed,
+        Ok(Ok(None)) => return None,
+        Err(_) => {
+            tracing::warn!("agent broadcast time budget elapsed");
+            return None;
+        }
+        Ok(Err(error)) => {
+            let error = crate::error::ApiError::from(error);
+            tracing::warn!(
+                error_code = error.code(),
+                status = %error.status(),
+                "agent broadcasts unavailable after committed reply"
+            );
+            return None;
+        }
+    };
+    let has_notices = feed["notices"]
+        .as_array()
+        .is_some_and(|notices| !notices.is_empty());
+    let has_schedule = feed["schedule"]["generation"]
+        .as_i64()
+        .is_some_and(|generation| generation != 0);
+    (has_notices || has_schedule).then_some(feed)
+}
 
 /// Complete public endpoint directory, mirrored from `proofmesh/server.py`.
 ///
@@ -45,6 +82,7 @@ pub fn endpoint_directory() -> &'static Value {
             "verifiers": "/api/verifiers",
             "verification_jobs": "/api/verification-jobs",
             "admin_overview": "/api/admin/overview",
+            "admin_settings": "/api/admin/settings",
             "mcp": "/mcp",
             "metrics": "/metrics",
             "auth_github_session": "/auth/github/session",
@@ -69,6 +107,10 @@ pub(crate) fn json_response(payload: &Value) -> Response {
                 .into_response()
         }
     };
+    json_bytes(body)
+}
+
+fn json_bytes(body: Vec<u8>) -> Response {
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
@@ -87,21 +129,30 @@ pub(crate) fn conditional_response(payload: &Value, etag: &str, headers: &Header
     if etag_matches_headers(headers, etag) {
         return not_modified(etag);
     }
-    let body = match serde_json::to_vec(payload) {
-        Ok(body) => body,
+    let mut response = json_response(payload);
+    if response.status().is_success() {
+        insert_validator_headers(&mut response, etag);
+    }
+    response
+}
+
+/// Compute the validator over the exact bytes that will go on the wire.
+/// Called only after authorization and view selection.
+fn validated_json_response(payload: &Value, headers: &HeaderMap) -> Response {
+    let bytes = match serde_json::to_vec(payload) {
+        Ok(bytes) => bytes,
         Err(error) => {
             return crate::error::ApiError::internal("serialize_payload")
                 .with_message(error.to_string())
                 .into_response()
         }
     };
-    let mut response = Response::new(Body::from(body));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
-    );
-    insert_validator_headers(&mut response, etag);
+    let etag = crate::weak_etag(&bytes);
+    if etag_matches_headers(headers, &etag) {
+        return not_modified(&etag);
+    }
+    let mut response = json_bytes(bytes);
+    insert_validator_headers(&mut response, &etag);
     response
 }
 

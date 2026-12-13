@@ -704,6 +704,11 @@ pub(super) async fn report_failure(
         .fetch_one(&mut *tx)
         .await?;
 
+    sqlx::query(EVICT_NEGATIVE_CACHE_OVER_CAP)
+        .bind(&req.node_id)
+        .execute(&mut *tx)
+        .await?;
+
     if req.release {
         sqlx::query(RELEASE_NODE_TO_OPEN)
             .bind(&req.node_id)
@@ -948,6 +953,12 @@ const HAS_ACTIVE_CHILD: &str = "
 SELECT EXISTS(
     SELECT 1 FROM nodes
     WHERE parent_node_id = $1 AND status <> 'PRUNED'
+    UNION ALL
+    SELECT 1
+    FROM node_edges edge
+    JOIN nodes child
+      ON child.task_id = edge.task_id AND child.node_id = edge.child_id
+    WHERE edge.parent_id = $1 AND child.status <> 'PRUNED'
 )";
 
 const COUNT_UNSATISFIED_DEPS: &str = "
@@ -982,6 +993,13 @@ WITH candidate AS (
       AND NOT EXISTS (
           SELECT 1 FROM nodes c
           WHERE c.parent_node_id = n.node_id AND c.status <> 'PRUNED'
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM node_edges edge
+          JOIN nodes c
+            ON c.task_id = edge.task_id AND c.node_id = edge.child_id
+          WHERE edge.task_id = n.task_id AND edge.parent_id = n.node_id AND c.status <> 'PRUNED'
       )
       AND NOT EXISTS (
           SELECT 1
@@ -1037,6 +1055,13 @@ WHERE n.task_id = $1
   AND NOT EXISTS (
       SELECT 1 FROM nodes c
       WHERE c.parent_node_id = n.node_id AND c.status <> 'PRUNED'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM node_edges edge
+      JOIN nodes c
+        ON c.task_id = edge.task_id AND c.node_id = edge.child_id
+      WHERE edge.task_id = n.task_id AND edge.parent_id = n.node_id AND c.status <> 'PRUNED'
   )
 ORDER BY n.seq ASC";
 
@@ -1097,6 +1122,21 @@ INSERT INTO negative_cache(
     model_family, compiler_fact, compiler_digest
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 RETURNING id";
+
+// #410§5: bound the failure-guidance cache per node. report_failure keeps the
+// newest 32 negative_cache rows for a node and evicts the oldest (lowest id),
+// so a lease-holding worker cannot grow negative_cache without limit. The
+// per-node cap is the author's stated 口径 (#410 "每节点 ≤ 32"); newest-first
+// keeps the current version's recent observations and drops stale ones first.
+const EVICT_NEGATIVE_CACHE_OVER_CAP: &str = "
+DELETE FROM negative_cache
+WHERE node_id = $1
+  AND id NOT IN (
+    SELECT id FROM negative_cache
+    WHERE node_id = $1
+    ORDER BY id DESC
+    LIMIT 32
+  )";
 
 const RELEASE_NODE_TO_OPEN: &str = "
 UPDATE nodes

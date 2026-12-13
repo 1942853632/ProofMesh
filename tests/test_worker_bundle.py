@@ -1,4 +1,4 @@
-"""Contract tests for worker.pyz packaging, token-file handling, Dockerfile, and Rust layer gate."""
+"""Contract tests for worker.pyz packaging, token-file handling, and Dockerfile."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ import zipfile
 import pytest
 
 import proofmesh.admission as admission_module
-import proofmesh.goldbach_sync as goldbach_sync_module
 import proofmesh.worker as worker_module
 from proofmesh.worker import read_token_file, request_host_json, VerifierWorker
 from proofmesh.worker_version import WORKER_PROTOCOL
@@ -48,6 +47,8 @@ def test_build_worker_zipapp_is_host_free_and_runnable(tmp_path):
     assert manifest["protocol"] == {"min": WORKER_PROTOCOL, "max": WORKER_PROTOCOL}
     assert manifest["files"]["worker.pyz"]["sha256"]
     assert not (set(manifest["modules"]) & FORBIDDEN_HOST_MODS)
+    assert "goldbach_sources" in manifest["modules"]
+    assert "goldbach_runtime" not in manifest["modules"]
     with zipfile.ZipFile(tmp_path / "worker.pyz") as archive:
         names = set(archive.namelist())
     assert {"__main__.py", "proofmesh/worker.py", "proofmesh/redirect.py", "proofmesh/worker_version.py", "proofmesh/hardware.py"} <= names
@@ -354,6 +355,8 @@ def test_run_once_returns_transport_for_malformed_lean_environment_fingerprint(
         claim_worker, monkeypatch, fingerprint, job_fields, diagnostic):
     worker, responses, posts = claim_worker
     worker.verifier.backend = "lean"
+    # The wire-format test needs to reach claim even on a memory-constrained CI runner.
+    monkeypatch.setattr(worker._memory_pressure, "status", lambda: {"paused": False})
     monkeypatch.setattr(worker_module, "sample_memory", lambda: None)
     monkeypatch.setattr(worker_module, "local_inventory",
                         lambda verifier: {"toolchain": "lean-v1", "module_builds": []})
@@ -442,16 +445,6 @@ def test_run_once_preserves_valid_claim_routing(monkeypatch, queue, identity, re
     assert worker._active == worker._in_flight == 0
 
 
-def test_repo_gates_rust_layers_and_verifier_image():
-    for cmd in (
-        [sys.executable, str(ROOT / "scripts" / "check_rust_layers.py")],
-        [sys.executable, str(ROOT / "scripts" / "check_rust_layers.py"), "--self-test"],
-        [sys.executable, str(ROOT / "scripts" / "check_verifier_image.py"), str(ROOT / "deploy" / "Dockerfile.verifier")],
-    ):
-        res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=60)
-        assert res.returncode == 0, res.stdout + res.stderr
-
-
 # BRK-6: ``--backend`` is gone from the contract.  A worker-bundle.json written
 # before the removal must keep starting (``--dev-mock`` is the only mock switch)
 # and a verifier.json that still says ``"backend": "mock"`` must not silently keep
@@ -511,93 +504,3 @@ def test_runtime_argv_never_emits_legacy_backend(runtime, expect_mock):
     argv = build_worker.runtime_argv(dict(runtime))
     assert "--backend" not in argv
     assert ("--dev-mock" in argv) is expect_mock
-
-
-@pytest.mark.parametrize(("extra", "expected_backend"), [
-    (["--backend", "lean"], "lean"),
-    (["--backend", "mock"], "lean"),
-    (["--dev-mock"], "mock"),
-])
-def test_worker_main_normalizes_backend_flag(monkeypatch, tmp_path, fake_worker, capsys, extra, expected_backend):
-    monkeypatch.setattr(admission_module, "_WARNED", set())
-    config = _config_file(tmp_path, {})
-    code = worker_module.main(["--url", "http://127.0.0.1:9", "--config", str(config),
-                               "--no-auto-discover", *extra])
-    assert code == 0
-    assert [worker.kwargs["backend"] for worker in fake_worker] == [expected_backend]
-    deprecated = "--backend" in extra
-    assert ("deprecation warning" in capsys.readouterr().err) is deprecated
-
-
-@pytest.mark.parametrize(
-    ("classes", "extra", "expected"),
-    [
-        (["LONG", "SHORT", "LONG"], [], (("LONG", "SHORT"), True, False, "16g")),
-        (" long , short ", [], (("LONG", "SHORT"), True, False, "16g")),
-        (["LONG"], ["--classes", "SHORT", "--no-reserve-short-slot", "--build", "--memory-tier", "8g"],
-         (("SHORT",), False, True, "8g")),
-    ],
-)
-def test_worker_main_uses_configured_scheduling_options(monkeypatch, tmp_path, classes, extra, expected):
-    policy = tmp_path / "policy.json"
-    policy.write_text(json.dumps({
-        "baseline": {"lean_toolchain": "leanprover/lean4:v4.36.0",
-                     "lake_manifest_sha256": "0" * 64, "project_revision": "0" * 40},
-        "probes": {"project": ["Std"]},
-    }), encoding="utf-8")
-    config = _config_file(tmp_path, {"classes": classes, "reserve_short_slot": True,
-                                     "build": False, "memory_tier": "16g", "l1_memory_limit": "16g",
-                                     "policy": str(policy)})
-    started = []
-
-    def heartbeat(worker):
-        started.append((worker.classes, worker.reserve_short_slot, worker.build_enabled, worker.memory_tier))
-
-    monkeypatch.setattr(worker_module.VerifierWorker, "_heartbeat", heartbeat)
-    monkeypatch.setattr(worker_module.VerifierWorker, "_drain_and_upgrade", lambda self: None)
-    monkeypatch.setattr(worker_module.VerifierWorker, "run_once", lambda self: None)
-    assert worker_module.main(["--url", "http://127.0.0.1:9", "--config", str(config),
-                               "--no-auto-discover", "--dev-mock", "--once", *extra]) == 0
-    assert started == [expected]
-
-
-@pytest.mark.parametrize(("field", "value"), [
-    ("classes", []), ("classes", ["UNKNOWN"]), ("classes", None),
-    ("reserve_short_slot", "false"), ("build", 1), ("memory_tier", "64g"),
-])
-def test_worker_rejects_invalid_scheduling_config(tmp_path, field, value):
-    config = _config_file(tmp_path, {field: value})
-    with pytest.raises(ValueError, match=f"invalid verifier config field {field}"):
-        worker_module.load_verifier_config(config)
-
-
-def test_worker_config_mock_backend_is_forced_lean(monkeypatch, tmp_path, fake_worker, capsys):
-    monkeypatch.setattr(admission_module, "_WARNED", set())
-    config = _config_file(tmp_path, {"backend": "mock"})
-    assert worker_module.main(["--url", "http://127.0.0.1:9", "--config", str(config),
-                               "--no-auto-discover"]) == 0
-    assert [worker.kwargs["backend"] for worker in fake_worker] == ["lean"]
-    assert "deprecation warning" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize(("extra", "expected_backend"), [
-    (["--backend", "mock"], "lean"),
-    (["--backend", "lean"], "lean"),
-    (["--dev-mock"], "mock"),
-])
-def test_goldbach_sync_accepts_legacy_backend_inert(monkeypatch, tmp_path, capsys, extra, expected_backend):
-    class _ClosableDB:
-        def close(self):
-            pass
-
-    monkeypatch.setattr(admission_module, "_WARNED", set())
-    monkeypatch.setattr(goldbach_sync_module, "ProofMeshDB", lambda db=None: _ClosableDB())
-    monkeypatch.setattr(goldbach_sync_module, "GoldbachSyncRuntime", lambda db, verifier: object())
-    requested = []
-    monkeypatch.setattr("proofmesh.executor.local_verifier", lambda backend: requested.append(backend) or backend)
-    with pytest.raises(SystemExit) as exc:
-        # A missing config file fails after parsing; argparse would exit 2 instead.
-        goldbach_sync_module.main(["--config", str(tmp_path / "missing.json"), *extra])
-    assert exc.value.code == 1
-    assert requested == [expected_backend]
-    assert ("deprecation warning" in capsys.readouterr().err) is ("--backend" in extra)

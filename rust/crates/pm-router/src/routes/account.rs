@@ -1,6 +1,6 @@
 //! Phase 4 HTTP route handlers for invites, Prover instances (`/api/me/agents/*`),
 //! and admin control endpoints (`/api/admin/invites*`, `/api/admin/tokens*`,
-//! `/api/admin/notices*`, `/api/admin/maintenance`).
+//! `/api/admin/notices*`, `/api/admin/maintenance`, `/api/admin/settings`).
 //!
 //! Strictly free of storage drivers and HTTP clients; delegates exclusively through
 //! [`crate::AccountControlService`] and [`crate::ReadService`].
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use crate::error::ApiError;
 use crate::extract::{bearer_token, credentials, now_seconds, parse_pairs, query_value};
 use crate::routes::json_response;
-use crate::AppState;
+use crate::{AppState, SettingsControlService};
 
 const ACCOUNT_JSON_LIMIT: usize = 4096;
 const ADMIN_JSON_LIMIT: usize = 64 * 1024;
@@ -58,7 +58,7 @@ impl InviteAttempts {
     }
 }
 
-async fn read_json_body<T: for<'de> Deserialize<'de>>(
+pub(super) async fn read_json_body<T: for<'de> Deserialize<'de>>(
     request: Request,
     limit: usize,
 ) -> Result<T, ApiError> {
@@ -98,7 +98,7 @@ async fn authorize_member(
     Ok(auth)
 }
 
-async fn authorize_admin(
+pub(super) async fn authorize_admin(
     state: &AppState,
     headers: &HeaderMap,
     now: f64,
@@ -135,10 +135,10 @@ fn ok_json<T: serde::Serialize>(value: &T) -> Response {
 // POST /api/invites/redeem
 // ---------------------------------------------------------------------------
 
-pub async fn redeem_invite(State(state): State<AppState>, request: Request) -> Response {
-    if request.method() != Method::POST {
-        return crate::fallback::proxy(State(state), request).await;
-    }
+/// Shared per-IP attempt limiter (20 per 60s) used by `/api/invites/redeem`
+/// and the GitHub auth routes (old `server.py:1039` puts both on the same
+/// `allow_invite_attempt` gate).
+pub(crate) fn allow_attempt(state: &AppState, request: &Request) -> bool {
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -157,12 +157,47 @@ pub async fn redeem_invite(State(state): State<AppState>, request: Request) -> R
     } else {
         peer
     };
-    if !state
+    state
         .invite_attempts
         .lock()
         .expect("invite attempt limiter")
         .allow(ip, Instant::now())
+}
+
+// An unbound GitHub cookie cannot access the member-only runtime endpoint.
+pub async fn join_policy(State(state): State<AppState>) -> Response {
+    ok_json(&json!({"open_registration": state.runtime_flags().open_registration}))
+}
+
+pub async fn join_github(State(state): State<AppState>, request: Request) -> Response {
+    if !allow_attempt(&state, &request) {
+        return ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too many join attempts")
+            .into_response();
+    }
+    let pm_service::auth::Credentials::Bearer(secret) = credentials(request.headers()) else {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "GitHub login required").into_response();
+    };
+    let secret = secret.to_owned();
+    let input = match read_json_body(request, ACCOUNT_JSON_LIMIT).await {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let open = state.runtime_flags().open_registration == Some(true);
+    match state
+        .account_service()
+        .join_github(&secret, input, open, now_seconds())
+        .await
     {
+        Ok(member) => status_json(StatusCode::OK, &member),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+pub async fn redeem_invite(State(state): State<AppState>, request: Request) -> Response {
+    if request.method() != Method::POST {
+        return crate::fallback::proxy(State(state), request).await;
+    }
+    if !allow_attempt(&state, &request) {
         return ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many invite attempts; try again later",
@@ -489,6 +524,29 @@ pub async fn admin_token_revoke(
     }
 }
 
+pub async fn promote_github_verifier(State(state): State<AppState>, request: Request) -> Response {
+    if request.method() != Method::POST {
+        return crate::fallback::proxy(State(state), request).await;
+    }
+    let now = now_seconds();
+    let auth = match authorize_admin(&state, request.headers(), now).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    let input = match read_json_body(request, ACCOUNT_JSON_LIMIT).await {
+        Ok(input) => input,
+        Err(err) => return err.into_response(),
+    };
+    match state
+        .account_service()
+        .promote_github_verifier(&auth, &input, now)
+        .await
+    {
+        Ok(count) => ok_json(&json!({"promoted_devices": count})),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TrustPayload {
@@ -643,5 +701,60 @@ pub async fn admin_maintenance(State(state): State<AppState>, request: Request) 
     {
         Ok(m) => ok_json(&m),
         Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET/POST /api/admin/settings (#416 B admin runtime-settings surface)
+// ---------------------------------------------------------------------------
+
+fn require_settings_service(state: &AppState) -> Result<&dyn SettingsControlService, ApiError> {
+    state
+        .settings()
+        .ok_or_else(|| ApiError::service_unavailable("settings_service_not_wired"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminSettingsPayload {
+    key: String,
+    expected: i64,
+    value: Value,
+}
+
+/// Read or update operator controls. JSON null restores the process startup value.
+pub async fn admin_settings(State(state): State<AppState>, request: Request) -> Response {
+    match *request.method() {
+        Method::GET => {
+            if let Err(err) = authorize_admin(&state, request.headers(), now_seconds()).await {
+                return err.into_response();
+            }
+            let settings = match require_settings_service(&state) {
+                Ok(service) => service,
+                Err(err) => return err.into_response(),
+            };
+            match settings.list_settings().await {
+                Ok(items) => ok_json(&items),
+                Err(err) => ApiError::from(err).into_response(),
+            }
+        }
+        Method::POST => {
+            if let Err(err) = authorize_admin(&state, request.headers(), now_seconds()).await {
+                return err.into_response();
+            }
+            let body: AdminSettingsPayload = match read_json_body(request, ADMIN_JSON_LIMIT).await {
+                Ok(v) => v,
+                Err(err) => return err.into_response(),
+            };
+            let settings = match require_settings_service(&state) {
+                Ok(service) => service,
+                Err(err) => return err.into_response(),
+            };
+            match settings.set(&body.key, body.expected, &body.value).await {
+                Ok(record) => ok_json(&record),
+                Err(err) => ApiError::from(err).into_response(),
+            }
+        }
+        _ => crate::fallback::proxy(State(state), request).await,
     }
 }

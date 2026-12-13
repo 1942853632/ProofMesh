@@ -219,6 +219,32 @@ pub struct MockQueueState {
 }
 
 impl MockQueueState {
+    fn has_worker_capacity(&self, worker_id: &str, now: f64) -> bool {
+        let Some(worker) = self.workers.get(worker_id) else {
+            // Standalone queue fixtures can omit the worker registry.
+            return true;
+        };
+        let live = |owner: Option<&str>, status: &str, expires: Option<f64>| {
+            owner == Some(worker_id) && status == "CLAIMED" && expires.is_some_and(|t| t > now)
+        };
+        let leased = self
+            .verification_jobs
+            .iter()
+            .filter(|j| live(j.worker_id.as_deref(), &j.status, j.lease_expires_at))
+            .count()
+            + self
+                .certificate_jobs
+                .iter()
+                .filter(|j| live(j.worker_id.as_deref(), &j.status, j.lease_expires_at))
+                .count()
+            + self
+                .module_build_jobs
+                .iter()
+                .filter(|j| live(j.worker_id.as_deref(), &j.status, j.lease_expires_at))
+                .count();
+        worker.active_jobs < worker.max_concurrency && leased < worker.max_concurrency as usize
+    }
+
     fn inc_worker_slot(&mut self, worker_id: &str) {
         if let Some(worker) = self.workers.get_mut(worker_id) {
             worker.active_jobs = (worker.active_jobs + 1).min(worker.max_concurrency);
@@ -288,6 +314,9 @@ impl VerifierQueueRepository for MockQueueRepo {
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError> {
         self.with_state(|s| {
+            if !s.has_worker_capacity(&req.worker_id, req.now) {
+                return Ok(None);
+            }
             let voter_id = req
                 .worker_member_id
                 .as_deref()
@@ -302,7 +331,8 @@ impl VerifierQueueRepository for MockQueueRepo {
                     j.status == "QUEUED"
                         && j.backend == req.backend
                         && (!req.drafts_only || j.trust_tier == "DRAFT")
-                        && (!req.only_own
+                        // This repository has no task visibility data for cross-member claims.
+                        && (!(req.only_own || req.participant_shared_drafts)
                             || (j.trust_tier == "DRAFT"
                                 && req.worker_member_id.is_some()
                                 && j.preferred_member_id == req.worker_member_id))
@@ -501,6 +531,9 @@ impl VerifierQueueRepository for MockQueueRepo {
         req: &ClaimCertificateJobRequest,
     ) -> Result<Option<ClaimedCertificateJob>, DataError> {
         self.with_state(|s| {
+            if !s.has_worker_capacity(&req.worker_id, req.now) {
+                return Ok(None);
+            }
             let idx = s
                 .certificate_jobs
                 .iter()
@@ -620,6 +653,9 @@ impl VerifierQueueRepository for MockQueueRepo {
         req: &ClaimModuleBuildJobRequest,
     ) -> Result<Option<ClaimedModuleBuildJob>, DataError> {
         self.with_state(|s| {
+            if !s.has_worker_capacity(&req.worker_id, req.now) {
+                return Ok(None);
+            }
             let idx = s
                 .module_build_jobs
                 .iter()

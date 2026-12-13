@@ -1,6 +1,7 @@
-//! Zero-dependency JSONL checkpoint sink layer for `pm-host`.
+//! Checkpoint output and optional durable node archive for `pm-host`.
 //!
-//! Activated exclusively when `PROOFMESH_CHECKPOINT_LOG` is truthy (`1`/`true`/`yes`/`on`).
+//! Legacy output is enabled by `PROOFMESH_CHECKPOINT_LOG`. On Unix, `PROOFMESH_ARCHIVE_DIR`
+//! independently enables normalized archive output.
 //! Captures `request_id` from active `pm_req` tracing spans, enriches `pm_checkpoint`
 //! events emitted anywhere in `pm-router` / `pm-service` / `pm-data` / `pm-host`,
 //! tags slow stages (`PROOFMESH_CHECKPOINT_SLOW_MS`), and writes single-line JSONL
@@ -28,6 +29,8 @@ use tracing_subscriber::registry::LookupSpan;
 pub struct CheckpointSinkConfig {
     pub enabled: bool,
     pub path: Option<PathBuf>,
+    pub archive_dir: Option<PathBuf>,
+    pub archive_budget: Option<String>,
     pub slow_ms: f64,
 }
 
@@ -58,6 +61,10 @@ impl CheckpointSinkConfig {
             .unwrap_or(DEFAULT_CHECKPOINT_SLOW_MS);
         Self {
             enabled,
+            archive_dir: lookup("PROOFMESH_ARCHIVE_DIR")
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from),
+            archive_budget: lookup("PROOFMESH_ARCHIVE_BUDGET_BYTES"),
             path,
             slow_ms,
         }
@@ -134,7 +141,9 @@ impl Visit for CheckpointJsonVisitor {
 pub struct CheckpointLayer {
     enabled: Arc<AtomicBool>,
     slow_ms: f64,
-    writer: Arc<Mutex<SinkWriter>>,
+    writer: Option<Mutex<SinkWriter>>,
+    #[cfg(unix)]
+    pub(crate) archive: Option<Arc<Mutex<pm_host::archive::Archive>>>,
 }
 
 impl CheckpointLayer {
@@ -161,11 +170,64 @@ impl CheckpointLayer {
         } else {
             SinkWriter::Stderr
         };
+        #[cfg(unix)]
+        let archive = if let Some(dir) = &config.archive_dir {
+            let budget = config
+                .archive_budget
+                .as_deref()
+                .map(str::parse::<u64>)
+                .transpose()
+                .map_err(io::Error::other)?
+                .unwrap_or(pm_host::archive::DEFAULT_BUDGET);
+            Some(Arc::new(Mutex::new(pm_host::archive::Archive::open(
+                dir, budget,
+            )?)))
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        if config.archive_dir.is_some() || config.archive_budget.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "archive requires a Unix filesystem",
+            ));
+        }
         Ok(Self {
-            enabled: Arc::new(AtomicBool::new(config.enabled)),
+            enabled: Arc::new(AtomicBool::new(
+                config.enabled || config.archive_dir.is_some(),
+            )),
             slow_ms: config.slow_ms,
-            writer: Arc::new(Mutex::new(writer)),
+            writer: config.enabled.then(|| Mutex::new(writer)),
+            #[cfg(unix)]
+            archive,
         })
+    }
+
+    #[cfg(unix)]
+    pub fn start_maintenance(&self) {
+        let Some(archive) = self.archive.as_ref().map(Arc::downgrade) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                let Some(handle) = archive.upgrade() else {
+                    break;
+                };
+                let outcome = tokio::task::spawn_blocking(move || {
+                    handle
+                        .lock()
+                        .map_err(|_| io::Error::other("archive mutex poisoned"))?
+                        .maintain()
+                })
+                .await;
+                if !matches!(outcome, Ok(Ok(()))) {
+                    eprintln!("pm_archive maintenance_failed {outcome:?}");
+                }
+            }
+        });
     }
 
     /// Returns a per-layer filter so `CheckpointLayer` only inspects spans and
@@ -243,8 +305,20 @@ where
         });
 
         let line = self.enrich_line(&raw, span_rid.as_deref());
-        if let Ok(mut guard) = self.writer.lock() {
-            guard.write_line(&line);
+        if let Some(writer) = &self.writer {
+            if let Ok(mut guard) = writer.lock() {
+                guard.write_line(&line);
+            }
+        }
+        #[cfg(unix)]
+        if let Some(archive) = &self.archive {
+            let result = archive
+                .lock()
+                .map_err(|_| io::Error::other("archive mutex poisoned"))
+                .and_then(|mut guard| guard.append(line.as_bytes()));
+            if let Err(err) = result {
+                eprintln!("pm_archive append_unconfirmed {err}");
+            }
         }
     }
 }
@@ -254,6 +328,87 @@ mod tests {
     use super::*;
     use pm_domain::checkpoint::{CheckpointEvent, CheckpointOutcome};
     use tracing_subscriber::layer::SubscriberExt;
+
+    #[test]
+    fn disabled_creates_nothing_and_enabled_persists_only_redacted_failure() {
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!(
+            "pm-checkpoint-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("events.jsonl");
+        for enabled in [false, true] {
+            let cfg = CheckpointSinkConfig::from_lookup(|key| match key {
+                CHECKPOINT_ENABLED_ENV if enabled => Some("1".into()),
+                CHECKPOINT_PATH_ENV => Some(path.to_str().unwrap().into()),
+                CHECKPOINT_SLOW_MS_ENV => Some("50".into()),
+                _ => None,
+            });
+            assert_eq!(cfg.enabled, enabled);
+            assert_eq!(cfg.slow_ms, 50.);
+            assert_eq!(cfg.path.as_ref(), Some(&path));
+            let sink = CheckpointLayer::from_config(&cfg).unwrap();
+            tracing::subscriber::with_default(tracing_subscriber::registry().with(sink), || {
+                let ev = CheckpointEvent::new("worker", "verifier_queue", "worker.slot.complete")
+                    .outcome(CheckpointOutcome::Error)
+                    .elapsed_ms(123.456)
+                    .job_id(Some("vj_1234"))
+                    .worker_id(Some("w-1"))
+                    .error_code(Some(
+                        "Bearer fixture-only dsn=postgresql://u:synthetic@db/pm",
+                    ))
+                    .anomaly("complete_409_conflict")
+                    .anomaly("complete_409_conflict")
+                    .detail_kv("token", json!("raw-canary"))
+                    .detail_kv("kproof", json!("binary-canary"))
+                    .detail_kv("note", json!("session pm_web_fixture123 \u{202e} rtl"))
+                    .detail_kv("http_status", json!(409));
+                tracing::info!(target:CHECKPOINT_TARGET,checkpoint_json=%ev.to_json_line());
+            });
+            if !enabled {
+                assert!(!root.exists());
+            }
+        }
+        let line = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(line.lines().count(), 1);
+        let record: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(record["schema"], pm_domain::checkpoint::CHECKPOINT_SCHEMA);
+        assert_eq!(record["outcome"], "error");
+        assert_eq!(record["elapsed_ms"], 123.46);
+        assert_eq!(record["slow"], true);
+        assert_eq!(
+            record["anomaly_flags"],
+            json!(["complete_409_conflict", "slow_stage"])
+        );
+        for key in ["token", "kproof"] {
+            assert_eq!(record["detail"][key], "<REDACTED>");
+        }
+        assert_eq!(record["detail"]["http_status"], 409);
+        for private in [
+            "raw-canary",
+            "binary-canary",
+            "fixture-only",
+            "synthetic",
+            "fixture123",
+            "\u{202e}",
+        ] {
+            assert!(!line.contains(private));
+        }
+        assert!(record["error_code"]
+            .as_str()
+            .unwrap()
+            .contains("postgresql://u:<REDACTED>@db/pm"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn captures_span_request_id_and_tags_slow_stage() {
@@ -267,6 +422,8 @@ mod tests {
         let path = dir.join("checkpoints.jsonl");
         let cfg = CheckpointSinkConfig {
             enabled: true,
+            archive_dir: None,
+            archive_budget: None,
             path: Some(path.clone()),
             slow_ms: 50.0,
         };
@@ -298,6 +455,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn optional_archive_accepts_enriched_checkpoints_without_legacy_file() {
+        use std::os::unix::fs::DirBuilderExt;
+        let directory = std::env::temp_dir().join(format!(
+            "pm-archive-layer-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let config = CheckpointSinkConfig::from_lookup(|name| {
+            (name == "PROOFMESH_ARCHIVE_DIR").then(|| directory.to_string_lossy().into_owned())
+        });
+        let subscriber =
+            tracing_subscriber::registry().with(CheckpointLayer::from_config(&config).unwrap());
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("pm_req", request_id = "synthetic-request");
+            let _entered = span.enter();
+            let event = CheckpointEvent::new("host", "synthetic", "sample");
+            tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %event.to_json_line());
+        });
+        let path = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "open"))
+            .unwrap();
+        let raw = std::fs::read_to_string(path).unwrap();
+        let row: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(row["schema"], "pm.event.v2");
+        assert!(row["stored_ms"].is_u64());
+        assert_eq!(row["request_id"].as_str().unwrap().len(), 64);
+        assert!(!raw.contains("synthetic-request"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     struct CaptureTargetsLayer {
         targets: Arc<Mutex<Vec<String>>>,
     }
@@ -325,6 +523,8 @@ mod tests {
         let disabled_targets = Arc::new(Mutex::new(Vec::new()));
         let disabled_cfg = CheckpointSinkConfig {
             enabled: false,
+            archive_dir: None,
+            archive_budget: None,
             path: None,
             slow_ms: 250.0,
         };
@@ -361,6 +561,8 @@ mod tests {
         let enabled_targets = Arc::new(Mutex::new(Vec::new()));
         let enabled_cfg = CheckpointSinkConfig {
             enabled: true,
+            archive_dir: None,
+            archive_budget: None,
             path: Some(path.clone()),
             slow_ms: 250.0,
         };

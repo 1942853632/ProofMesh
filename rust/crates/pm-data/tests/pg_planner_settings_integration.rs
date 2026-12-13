@@ -1,18 +1,60 @@
 //! Phase 4 Slice 2 PostgreSQL 16 integration tests for `RuntimeSettingsRepository` (#336)
-//! and `PlannerWriteRepository` against the canonical Python-bootstrapped schema.
+//! and `PlannerWriteRepository` against the canonical Rust-bootstrapped schema.
 
+#[path = "common/bootstrap.rs"]
+mod bootstrap;
 use pm_data::{
-    DataError, PgPoolConfig, PgPoolHandle, PgRepositories, PlannerWriteRepository,
-    RuntimeSettingsRepository,
+    DataError, GoldbachEvidenceRepository, GoldbachReadRepository, PgPoolConfig, PgPoolHandle,
+    PgRepositories, PlannerWriteRepository, RuntimeSettingsRepository,
 };
 use pm_domain::*;
 use sqlx::Row;
 use std::{
     env,
-    path::Path,
-    process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+// Hold an uncommitted revocation until PostgreSQL confirms the writer is
+// waiting for it. A plain join would still see Bob's old authorization.
+async fn assert_revoked<T>(
+    pool: &PgPoolHandle,
+    write: impl std::future::Future<Output = Result<T, DomainError>>,
+) {
+    sqlx::query(r#"UPDATE tasks SET co_planners = '["Bob"]' WHERE task_id = 'L-goldbach-pg-1'"#)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let mut revoke = pool.begin_read_write().await.unwrap();
+    sqlx::query("UPDATE tasks SET co_planners = '[]' WHERE task_id = 'L-goldbach-pg-1'")
+        .execute(&mut *revoke)
+        .await
+        .unwrap();
+
+    tokio::pin!(write);
+    let blocked = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *revoke)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        _ = &mut write => panic!("planner write bypassed the pending revocation"),
+        result = tokio::time::timeout(Duration::from_secs(4), blocked) => {
+            result.expect("planner write did not wait for the task lock");
+        }
+    }
+    revoke.commit().await.unwrap();
+    assert!(matches!(write.await, Err(DomainError::Forbidden(_))));
+}
 
 async fn exercise_planner_and_settings(config: PgPoolConfig) {
     let pool = PgPoolHandle::connect(&config).await.unwrap();
@@ -77,6 +119,137 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
         .await
         .unwrap();
     assert_eq!(task.status, "ACTIVE");
+
+    // The production gateway compares merge_version numerically and reads
+    // details even before the first verified artifact exists.
+    let detail = repo
+        .goldbach_task_snapshot("L-goldbach-pg-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.merge_version, 0);
+    assert_eq!(detail.root, "root_pg_1");
+    assert!(detail.dispatch_enabled);
+    assert!(!detail.certificate_ready && detail.source.is_none());
+    assert!(repo
+        .goldbach_task_snapshot("L-missing")
+        .await
+        .unwrap()
+        .is_none());
+
+    // Exercise the production bytea digest and readiness expressions, then
+    // prove a later merge cannot reuse the previous artifact.
+    sqlx::query("UPDATE tasks SET merged_source='synthetic',merge_version=2 WHERE task_id='L-goldbach-pg-1'")
+        .execute(pool.pool()).await.unwrap();
+    sqlx::query("INSERT INTO certificate_jobs(task_id,merge_version,source_sha256,baseline_id,baseline_json,status,created_at,artifact,artifact_sha256,dependency_json)
+        VALUES ('L-goldbach-pg-1',2,encode(sha256(convert_to('synthetic','UTF8')),'hex'),'fixture','{}','READY',1,$1,encode(sha256($1),'hex'),'[]')")
+        .bind(b"KPRF\x01fixture".as_slice()).execute(pool.pool()).await.unwrap();
+    let ready = repo
+        .goldbach_task_snapshot("L-goldbach-pg-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready.merge_version, 2);
+    assert!(ready.certificate_ready);
+    assert_eq!(ready.source.as_deref(), Some("synthetic"));
+    let id = "L-goldbach-pg-1";
+    let certificate = repo.goldbach_certificate_row(id).await.unwrap().unwrap();
+    assert_eq!(certificate.job_merge_version, Some(2));
+    assert_eq!(
+        repo.goldbach_certificate_artifact(&certificate)
+            .await
+            .unwrap()
+            .unwrap(),
+        b"KPRF\x01fixture"
+    );
+    // Vary one input at a time, including a wrong magic with a matching digest.
+    let valid = b"KPRF\x01fixture".as_slice();
+    for (artifact, digest_ok, source_ok, version, dependencies, expected) in [
+        (None, true, true, 2, "[]", false),
+        (Some(b"wrong format".as_slice()), true, true, 2, "[]", false),
+        (Some(valid), false, true, 2, "[]", false),
+        (Some(valid), true, false, 2, "[]", false),
+        (Some(valid), true, true, 1, "[]", false),
+        (Some(valid), true, true, 2, "not JSON", false),
+        (Some(valid), true, true, 2, "{}", false),
+        (Some(valid), true, true, 2, "null", false),
+        (Some(valid), true, true, 2, "[]", true),
+    ] {
+        sqlx::query("UPDATE certificate_jobs SET artifact=$1,artifact_sha256=CASE WHEN $2 AND $1::bytea IS NOT NULL THEN encode(sha256($1),'hex') ELSE $6 END,
+            source_sha256=CASE WHEN $3 THEN $7 ELSE repeat('0',64) END,merge_version=$4,dependency_json=$5 WHERE task_id=$8")
+            .bind(artifact).bind(digest_ok).bind(source_ok).bind(version).bind(dependencies)
+            .bind(if artifact.is_none() {certificate.job_artifact_sha256.clone().unwrap()} else {"0".repeat(64)})
+            .bind(&certificate.job_source_sha256).bind(id).execute(pool.pool()).await.unwrap();
+        let view = repo.goldbach_task_snapshot(id).await.unwrap().unwrap();
+        assert_eq!(view.certificate_ready, expected);
+        for format in ["kproof", "lean"] {
+            assert_eq!(
+                view.source_for_format(format, true),
+                ready.source.as_deref().filter(|_| expected)
+            );
+        }
+        assert_eq!(view.source_for_format("kproof", false), None);
+    }
+    assert!(repo.goldbach_task_exists(id).await.unwrap());
+    assert!(!repo.goldbach_task_exists("L-missing").await.unwrap());
+    assert!(repo.goldbach_credit_rows(id).await.unwrap().is_empty());
+    sqlx::query("INSERT INTO verifier_modules(module_name,version_sha256,source,toolchain,dependencies,static_imports) VALUES ('Fixture',repeat('a',64),'synthetic','fixture','[]','[]')").execute(pool.pool()).await.unwrap();
+    let overlay = repo
+        .goldbach_module_manifest("Fixture", &"a".repeat(64))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(overlay.content_sha256.len(), 64);
+    let mut wrong = certificate.clone();
+    wrong.owner_planner = Some("different".into());
+    assert!(repo
+        .goldbach_certificate_artifact(&wrong)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query("UPDATE certificate_jobs SET artifact=$1 WHERE task_id=$2")
+        .bind(b"KPRF\x01corrupt".as_slice())
+        .bind(id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(repo
+        .goldbach_certificate_artifact(&certificate)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query("UPDATE certificate_jobs SET artifact=$1 WHERE task_id=$2")
+        .bind(b"KPRF\x01fixture".as_slice())
+        .bind(id)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET merge_version=3 WHERE task_id='L-goldbach-pg-1'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let stale = repo
+        .goldbach_task_snapshot("L-goldbach-pg-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stale.certificate_ready && stale.source.is_none());
+    assert!(repo
+        .goldbach_certificate_artifact(&certificate)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query("DELETE FROM certificate_jobs WHERE task_id='L-goldbach-pg-1'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "UPDATE tasks SET merged_source=NULL,merge_version=0 WHERE task_id='L-goldbach-pg-1'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
 
     // Outsider Eve is blocked inside the FOR UPDATE transaction
     assert!(matches!(
@@ -219,6 +392,51 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
         .unwrap();
         tx.commit().await.unwrap();
     }
+    let bob = PlannerActor {
+        role: "planner".into(),
+        member_id: Some("Bob".into()),
+    };
+    assert_revoked(&pool, repo.set_node_guidance(&bob, "root_pg_1", "stale")).await;
+    assert_revoked(
+        &pool,
+        repo.set_node_routing(&SetNodeRoutingDbParams {
+            actor: bob.clone(),
+            node_id: "root_pg_1".into(),
+            difficulty: Some("easy".into()),
+            min_tier: None,
+            preferred_tier: None,
+        }),
+    )
+    .await;
+    assert_revoked(
+        &pool,
+        repo.set_node_dispatch(&SetNodeDispatchDbParams {
+            actor: bob.clone(),
+            node_ids: vec!["root_pg_1".into(), "child_pg_1".into()],
+            paused: true,
+            reason: "stale".into(),
+            category: "HARD_WALL".into(),
+            force_release: true,
+            actor_label: "Bob".into(),
+            now: 2999.0,
+        }),
+    )
+    .await;
+    assert_revoked(
+        &pool,
+        repo.force_release_node(&bob, "root_pg_1", "stale", 2999.0),
+    )
+    .await;
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT planner_guidance='split by parity' AND difficulty='hard' AND status='LEASED'
+          AND NOT EXISTS (SELECT 1 FROM dispatch_events)
+         FROM nodes WHERE node_id='root_pg_1'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(unchanged);
+
     let disp = repo
         .set_node_dispatch(&SetNodeDispatchDbParams {
             actor: alice.clone(),
@@ -260,6 +478,11 @@ async fn exercise_planner_and_settings(config: PgPoolConfig) {
         .unwrap();
         tx.commit().await.unwrap();
     }
+    assert_revoked(
+        &pool,
+        repo.reject_replan_proposal(&bob, "prop_pg_1", "Bob", "stale", 3024.0),
+    )
+    .await;
     assert!(matches!(
         repo.reject_replan_proposal(&eve, "prop_pg_1", "Eve", "hijack", 3025.0)
             .await
@@ -310,27 +533,15 @@ async fn postgres_phase4_planner_and_runtime_settings_contract() {
         statement_timeout: Some(Duration::from_secs(5)),
         ..PgPoolConfig::new(dsn).with_schema(schema.clone())
     };
-    const BOOTSTRAP: &str = "
-import os, sys
-from proofmesh.db import ProofMeshDB
-ProofMeshDB(dsn=os.environ['PROOFMESH_DATABASE_URL'], schema=sys.argv[1]).close()
-";
-    let result = tokio::spawn(async move {
-        let status =
-            Command::new(env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into()))
-                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
-                .env("PYTHONDONTWRITEBYTECODE", "1")
-                .arg("-c")
-                .arg(BOOTSTRAP)
-                .arg(config.schema.as_ref().unwrap())
-                .status()
-                .expect("launch Python schema bootstrapper");
-        assert!(status.success(), "canonical schema bootstrap failed");
-        let schema_name = config.schema.clone().unwrap();
-        exercise_planner_and_settings(config).await;
-        eprintln!("Verified Phase 4 Slice 2 PG 16 contract against schema {schema_name}");
-    })
-    .await;
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&config).await;
+            let schema_name = config.schema.clone().unwrap();
+            exercise_planner_and_settings(config).await;
+            eprintln!("Verified Phase 4 Slice 2 PG 16 contract against schema {schema_name}");
+        }))
+        .await;
     sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
         .execute(admin.pool())
         .await

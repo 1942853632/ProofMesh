@@ -9,11 +9,19 @@
 
 pub mod account;
 pub mod auth;
+pub mod dispatch;
+pub mod goldbach;
 pub mod live;
 pub mod mcp;
+pub mod oauth;
+pub mod patrol;
 pub mod planner;
 pub mod verifier;
 pub mod workbench;
+pub use account::device::{
+    available_roles, enrollment_token, GitHubApiError, GitHubDeviceApi, GitHubDeviceFlowService,
+    GitHubDeviceHttpClient, GitHubProfile, GitHubTokenExchange,
+};
 pub use account::{
     AdminControlService, GitHubAccountService, InviteTokenService, ProverInstanceService,
     SchemaMigrationService,
@@ -21,7 +29,8 @@ pub use account::{
 pub use auth::AuthService;
 pub use live::LiveService;
 pub use mcp::McpService;
-pub use planner::{PlannerWriteService, RuntimeSettingsService};
+pub use patrol::{run_result_patrol, PatrolRunReport, PatrolStatusUpgrade};
+pub use planner::{AdminSettingsService, PlannerWriteService, RuntimeSettingsService};
 pub use verifier::VerifierService;
 pub use workbench::WorkbenchService;
 
@@ -47,11 +56,11 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
         credentials: auth::StaticTokenConfig,
         tiers: live::tiers::TierConfig,
     ) -> Self {
-        let live = LiveService::new(repo.clone(), system, &credentials, tiers);
+        let live = LiveService::new(repo.clone(), system, &credentials, tiers.clone());
         Self {
             auth: AuthService::new(repo.clone(), credentials),
             live,
-            workbench: WorkbenchService::new(repo),
+            workbench: WorkbenchService::new(repo, tiers),
         }
     }
 }

@@ -119,7 +119,8 @@ pub(super) fn project<R, S: SystemRepository>(
             "jobs_failed_env":w.jobs_failed_env, "jobs_failed_resource":w.jobs_failed_resource, "jobs_failed_transport":w.jobs_failed_transport,
             "avg_compile_ms":average, "total_compile_seconds":w.total_compile_ms as f64 / 1000.0,
             "update_available":caps["protocol_version"].is_null() && older_version(&w.worker_version,&runtime.version),
-            "only_own":!w.trusted || caps["only_own"].as_bool().unwrap_or(false),
+            "participant_shared_drafts":caps["participant_shared_drafts"] == true,
+            "only_own":(!w.trusted && caps["participant_shared_drafts"] != true) || caps["only_own"] == true,
         });
         let owner = w.member_id.is_some() && w.member_id == viewer_member;
         if !public && (admin || owner) {
@@ -184,6 +185,13 @@ pub(super) fn project<R, S: SystemRepository>(
         &mut groups.by_member,
     ] {
         dimension.retain(|key, _| scrub(key, &svc.secrets) == *key);
+    }
+    // Public board contract (#482): verifier worker identities stay private.
+    // by_worker keys are raw worker_ids from verification_attempts, so the
+    // public projection drops the dimension entirely; by_class is public and
+    // by_member attribution is shown on the public leaderboard.
+    if public {
+        groups.by_worker.clear();
     }
     telemetry
         .attempt_classes
@@ -264,7 +272,15 @@ pub(super) fn project<R, S: SystemRepository>(
         .filter_map(|w| w["worker_id"].as_str())
         .collect();
     if !outdated.is_empty() {
-        alerts.push(json!({"severity":"info","code":"WORKER_OUTDATED","message":format!("验证节点可升级：{}", outdated.join("、"))}));
+        // Public snapshots must not carry member host keys (#482): the
+        // upgrade prompt is an operator action list, so aggregate it.
+        alerts.push(
+            json!({"severity":"info","code":"WORKER_OUTDATED","message":if public {
+                format!("验证节点可升级：{} 个节点", outdated.len())
+            } else {
+                format!("验证节点可升级：{}", outdated.join("、"))
+            }}),
+        );
     }
     let pending = outcomes["pending_replan_proposals"].as_i64().unwrap_or(0);
     if pending > 0 {
@@ -289,7 +305,14 @@ pub(super) fn project<R, S: SystemRepository>(
         .map(|l| l.node_id.as_str())
         .collect();
     if !expiring.is_empty() {
-        alerts.push(json!({"severity":"info","code":"EXPIRING_LEASES","message":format!("请及时续租或交接：{}",expiring.join("、"))}));
+        // Same as WORKER_OUTDATED: internal node ids stay private (#482).
+        alerts.push(
+            json!({"severity":"info","code":"EXPIRING_LEASES","message":if public {
+                format!("请及时续租或交接：{} 个租约", expiring.len())
+            } else {
+                format!("请及时续租或交接：{}", expiring.join("、"))
+            }}),
+        );
     }
     let runtime = json!({
         "version":runtime.version,"server_time":now,"host_started_at":started,
@@ -309,7 +332,22 @@ pub(super) fn project<R, S: SystemRepository>(
         "verifiers":verifiers,
     });
     let mut leaderboards = report.leaderboards;
-    leaderboards["verifiers"] = json!(workers);
+    if public {
+        // 公开榜单契约（#482）：公开投影不暴露成员 worker 标识——移除原始
+        // worker_id，保留成员归属、在线/可升级状态与统计；私有视图仍列操作标识。
+        let redacted: Vec<Value> = workers
+            .into_iter()
+            .map(|mut row| {
+                if let Some(obj) = row.as_object_mut() {
+                    obj.remove("worker_id");
+                }
+                row
+            })
+            .collect();
+        leaderboards["verifiers"] = json!(redacted);
+    } else {
+        leaderboards["verifiers"] = json!(workers);
+    }
     Ok(json!({
         "model_tiers_summary":svc.tier_summary,"maintenance":raw.maintenance.enabled,"schedule":policy,
         "runtime":runtime, "online":online, "outcomes":outcomes, "alerts":alerts, "tasks_summary":tasks,

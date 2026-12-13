@@ -2,18 +2,22 @@
 //! and contribution sessions are stored in insertion order.
 pub mod account;
 pub mod nodes;
+pub mod patrol;
 pub mod planner;
 pub mod queue;
 pub mod verifier_workers;
 use crate::{
-    repo::schedule, AuthRepository, ClusterRepository, DataError, MetricsRepository,
-    SystemRepository, TaskRepository,
+    repo::schedule, AuthRepository, ClusterRepository, DataError, GoldbachCandidate,
+    GoldbachCertificateRow, GoldbachCreditRow, GoldbachEvidenceRepository, GoldbachModuleManifest,
+    GoldbachReadRepository, GoldbachTaskSnapshot, MetricsRepository, SystemRepository,
+    TaskRepository,
 };
 pub use account::{MockAccountRepo, MockAccountState};
 use async_trait::async_trait;
 pub use nodes::{
     MockNodeWriteRepo, MockNodeWriteState, MockProofNode, MockProofTask, MockWorkerJob,
 };
+pub use patrol::{MockPatrolRepo, MockPatrolState};
 pub use planner::{MockPlannerRepo, MockPlannerState};
 use pm_domain::*;
 pub use queue::{
@@ -337,6 +341,32 @@ impl ClusterRepository for MockRepo {
     async fn health_check(&self) -> Result<(), DataError> {
         self.read(|_| ())
     }
+
+    async fn dispatch_tasks(&self, _backend: &str) -> Result<Vec<DispatchTaskRow>, DataError> {
+        // Inert dispatch projection for mock tests; the PostgreSQL suite
+        // covers the real queue queries.
+        Ok(Vec::new())
+    }
+
+    async fn dispatch_nodes(
+        &self,
+        _task_id: &str,
+        _now: f64,
+    ) -> Result<Vec<DispatchNodeRow>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn negative_cache_families(
+        &self,
+        _task_id: &str,
+    ) -> Result<Vec<(String, String)>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn skeleton_holes(&self, _task_id: &str) -> Result<Vec<SkeletonHoleReceipt>, DataError> {
+        Ok(Vec::new())
+    }
+
     async fn maintenance(&self) -> Result<MaintenanceState, DataError> {
         self.read(|s| s.maintenance.clone())
     }
@@ -436,6 +466,60 @@ impl ClusterRepository for MockRepo {
     }
 }
 #[async_trait]
+impl GoldbachReadRepository for MockRepo {
+    // The mock keeps the gateway surface inert; the PostgreSQL suite covers
+    // the real projection (candidate ordering, readiness flags, KProof bounds).
+    async fn goldbach_candidates(&self) -> Result<Vec<GoldbachCandidate>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn goldbach_task_snapshot(
+        &self,
+        _task_id: &str,
+    ) -> Result<Option<GoldbachTaskSnapshot>, DataError> {
+        Ok(None)
+    }
+}
+
+#[async_trait]
+impl GoldbachEvidenceRepository for MockRepo {
+    // Inert gateway evidence surface for mock tests; the real projections are
+    // exercised against PostgreSQL 16 where the suite provides a database.
+    async fn goldbach_credit_rows(
+        &self,
+        _task_id: &str,
+    ) -> Result<Vec<GoldbachCreditRow>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn goldbach_task_exists(&self, _task_id: &str) -> Result<bool, DataError> {
+        Ok(false)
+    }
+
+    async fn goldbach_certificate_row(
+        &self,
+        _task_id: &str,
+    ) -> Result<Option<GoldbachCertificateRow>, DataError> {
+        Ok(None)
+    }
+
+    async fn goldbach_certificate_artifact(
+        &self,
+        _snapshot: &GoldbachCertificateRow,
+    ) -> Result<Option<Vec<u8>>, DataError> {
+        Ok(None)
+    }
+
+    async fn goldbach_module_manifest(
+        &self,
+        _module_name: &str,
+        _version_sha256: &str,
+    ) -> Result<Option<GoldbachModuleManifest>, DataError> {
+        Ok(None)
+    }
+}
+
+#[async_trait]
 impl TaskRepository for MockRepo {
     async fn task_summaries(
         &self,
@@ -460,6 +544,21 @@ impl TaskRepository for MockRepo {
         now: f64,
     ) -> Result<Vec<NodeSummaryRecord>, DataError> {
         self.read(|s| s.nodes(task_id, now))
+    }
+
+    async fn list_task_notes(
+        &self,
+        _task_id: &str,
+        _limit: i64,
+        _since_id: Option<i64>,
+        _kind: Option<&str>,
+        _node_id: Option<&str>,
+    ) -> Result<(Vec<pm_domain::TaskNote>, i64), DataError> {
+        Ok((Vec::new(), 0))
+    }
+
+    async fn note_node_task(&self, _node_id: &str) -> Result<Option<String>, DataError> {
+        Ok(None)
     }
 }
 #[async_trait]

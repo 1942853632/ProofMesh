@@ -148,6 +148,243 @@ async fn certificate_renewal_and_completion_require_the_members_own_heavy_sessio
 }
 
 #[tokio::test]
+async fn heartbeat_pages_acknowledge_then_publish_complete_inventory() {
+    use serde_json::{json, Value};
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let caller = trusted_caller("alice");
+    let initial = heartbeat_req("w-pages", "2.14.0", r#"{"modules":["Old"]}"#);
+    svc.record_heartbeat(&caller, &initial, 100.0)
+        .await
+        .unwrap();
+    let id = "ab".repeat(16);
+    let build = format!("Batteries@{}", "ab".repeat(32));
+    let page = |index, modules: Value| {
+        heartbeat_req(
+            "w-pages",
+            "2.14.0",
+            &json!({
+                "inventory_batch": {"id":id,"index":index,"total":2},
+                "modules": modules, "module_builds": [build, build], "certificate_modules": [],
+                "local_environment_id": format!("sha256:{}", "ab".repeat(32)),
+                "profile_inventory_at": 9999,
+                "mathlib_available": true, "selfcheck": {"interval_seconds": 60, "result": null}
+            })
+            .to_string(),
+        )
+    };
+    let pending = svc
+        .record_heartbeat(&caller, &page(0, json!(["Z", "Batteries", "Z"])), 110.0)
+        .await
+        .unwrap();
+    assert_eq!(pending.inventory_batch.as_deref(), Some(id.as_str()));
+    assert!(pending.selfcheck.is_empty());
+    let previous = repo.get_worker("w-pages", 110.0).await.unwrap().unwrap();
+    assert_eq!(previous.last_heartbeat_at, 100.0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&previous.capabilities_json).unwrap()["modules"],
+        json!(["Old"])
+    );
+    let done = svc
+        .record_heartbeat(
+            &caller,
+            &page(1, json!(["A", "Z", "Mathlib", "Mathlib.Data"])),
+            120.0,
+        )
+        .await
+        .unwrap();
+    assert!(done.inventory_batch.is_none());
+    assert_eq!(
+        done.selfcheck["selfcheck_challenge"]["environments"]["L1_MATHLIB"]["imports"],
+        json!(["Lean", "Batteries", "Mathlib"])
+    );
+    let published = repo.get_worker("w-pages", 120.0).await.unwrap().unwrap();
+    let caps: Value = serde_json::from_str(&published.capabilities_json).unwrap();
+    assert_eq!(published.last_heartbeat_at, 120.0);
+    assert_eq!(caps["modules"], json!(["A", "Batteries", "Z"]));
+    assert_eq!(caps["module_builds"], json!([build]));
+    assert_eq!(caps["profile_inventory_at"], 120.0);
+    assert_eq!(caps["certificate_modules"], json!([]));
+    assert!(caps.get("inventory_batch").is_none());
+}
+
+#[tokio::test]
+async fn worker_can_claim_after_publishing_more_than_one_page_of_modules() {
+    use serde_json::json;
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let caller = trusted_caller("alice");
+    let id = "b".repeat(32);
+    let modules: Vec<_> = (0..16_384).map(|i| format!("Module{i}")).collect();
+    for (index, names) in [modules, vec!["LastModule".into()]].into_iter().enumerate() {
+        let caps =
+            json!({"inventory_batch": {"id": id, "index": index, "total": 2}, "modules": names});
+        svc.record_heartbeat(
+            &caller,
+            &heartbeat_req("large", "2.14.0", &caps.to_string()),
+            100.0,
+        )
+        .await
+        .unwrap();
+    }
+    let worker = repo.get_worker("large", 101.0).await.unwrap().unwrap();
+    let caps: serde_json::Value = serde_json::from_str(&worker.capabilities_json).unwrap();
+    assert_eq!(caps["modules"].as_array().unwrap().len(), 16_385);
+    repo.seed_queue(|queue| {
+        queue.verification_jobs.push(MockVerificationJob {
+            job_id: "job".into(),
+            ..Default::default()
+        })
+    });
+    let claim = ClaimJobInput {
+        worker_id: "large".into(),
+        backend: "lean".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        svc.claim_verification_job(&caller, &claim, 101.0)
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id,
+        "job"
+    );
+}
+
+#[tokio::test]
+async fn expired_or_superseded_pages_do_not_replace_published_inventory() {
+    use serde_json::json;
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let owner = trusted_caller("alice");
+    let page = |id: &str, index, name| {
+        let caps = json!({
+            "modules": [name],
+            "inventory_batch": {"id": id.repeat(32), "index": index, "total": 2}
+        });
+        heartbeat_req("worker", "2.14.0", &caps.to_string())
+    };
+    let single = heartbeat_req("worker", "2.14.0", r#"{"modules":["Old"]}"#);
+    svc.record_heartbeat(&owner, &single, 100.0).await.unwrap();
+    svc.record_heartbeat(&owner, &page("a", 0, "Abandoned"), 101.0)
+        .await
+        .unwrap();
+    assert!(svc
+        .record_heartbeat(&trusted_caller("bob"), &page("a", 1, "Foreign"), 102.0)
+        .await
+        .is_err());
+    svc.record_heartbeat(&owner, &page("b", 0, "Valid"), 103.0)
+        .await
+        .unwrap();
+    assert!(svc
+        .record_heartbeat(&owner, &page("a", 1, "Late"), 104.0)
+        .await
+        .is_err());
+    assert!(svc
+        .record_heartbeat(&owner, &page("b", 1, "Expired"), 403.0)
+        .await
+        .is_err());
+    svc.record_heartbeat(&owner, &page("c", 0, "Discarded"), 404.0)
+        .await
+        .unwrap();
+    svc.record_heartbeat(&owner, &single, 405.0).await.unwrap();
+    assert!(svc
+        .record_heartbeat(&owner, &page("c", 1, "Late"), 406.0)
+        .await
+        .is_err());
+    let w = repo.get_worker("worker", 406.0).await.unwrap().unwrap();
+    assert_eq!(w.last_heartbeat_at, 405.0);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&w.capabilities_json).unwrap()["modules"],
+        json!(["Old"])
+    );
+}
+
+#[tokio::test]
+async fn a_replacement_instance_cannot_complete_another_instances_batch() {
+    use serde_json::json;
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let caller = trusted_caller("alice");
+    let page = |index, instance: &str| {
+        let caps = json!({
+            "modules": [format!("Page{index}")],
+            "inventory_batch": {"id": "a".repeat(32), "index": index, "total": 2},
+            "selfcheck": {"interval_seconds": 30, "result": null},
+            "selfcheck_instance": instance.repeat(32)
+        });
+        heartbeat_req("worker", "2.14.0", &caps.to_string())
+    };
+    let ack = svc
+        .record_heartbeat(&caller, &page(0, "b"), 100.0)
+        .await
+        .unwrap();
+    assert!(ack.inventory_batch.is_some());
+    assert!(svc
+        .record_heartbeat(&caller, &page(1, "c"), 101.0)
+        .await
+        .is_err());
+    let final_page = svc
+        .record_heartbeat(&caller, &page(1, "b"), 102.0)
+        .await
+        .unwrap();
+    assert!(final_page.inventory_batch.is_none());
+    assert_eq!(final_page.selfcheck["selfcheck_generation"], 1);
+    let active = svc
+        .record_heartbeat(&caller, &page(0, "b"), 103.0)
+        .await
+        .unwrap();
+    assert!(active.inventory_batch.is_some());
+    let replacement = svc
+        .record_heartbeat(&caller, &page(0, "c"), 104.0)
+        .await
+        .unwrap();
+    assert!(replacement.inventory_batch.is_some());
+    let promoted = svc
+        .record_heartbeat(&caller, &page(1, "c"), 105.0)
+        .await
+        .unwrap();
+    assert_eq!(promoted.selfcheck["selfcheck_generation"], 2);
+    let retired = svc
+        .record_heartbeat(&caller, &page(0, "b"), 106.0)
+        .await
+        .unwrap();
+    assert!(retired.inventory_batch.is_none());
+    assert_eq!(retired.selfcheck["selfcheck_retired"], true);
+}
+
+#[tokio::test]
+async fn invalid_inventory_pages_cannot_publish_a_heartbeat() {
+    use serde_json::json;
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let caller = trusted_caller("alice");
+    let id = "b".repeat(32);
+    for caps in [
+        json!({"inventory_batch": {"id": "wrong", "index": 0, "total": 2}}),
+        json!({"inventory_batch": {"id": id, "index": true, "total": 2}}),
+        json!({"inventory_batch": {"id": id, "index": 2, "total": 2}}),
+        json!({"inventory_batch": {"id": id, "index": 0, "total": 257}}),
+        json!({"l2_modules": ["Bad..Name"]}),
+        json!({"certificate_modules": "Batteries"}),
+        json!({"l2_module_builds": [format!("Valid@{}", "F".repeat(64))]}),
+        json!({"certificate_module_builds": [42]}),
+        json!({"modules": vec!["A"; 16_385]}),
+    ] {
+        let req = heartbeat_req("invalid-page", "2.14.0", &caps.to_string());
+        assert!(matches!(
+            svc.record_heartbeat(&caller, &req, 100.0).await,
+            Err(DomainError::BadRequest(_))
+        ));
+    }
+    assert!(repo
+        .get_worker("invalid-page", 100.0)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn heartbeat_validates_roles_protocol_version_and_sanitizes_capabilities() {
     let repo = MockVerifierRepo::new();
     let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
@@ -237,6 +474,19 @@ async fn heartbeat_sanitizes_hardware_and_preserves_last_sample() {
     assert_eq!(hardware["memory"]["total_bytes"], 64_000_000_000u64);
     assert!(hardware.get("unknown").is_none());
     assert_eq!(stored.hardware_at, Some(4_900.0));
+
+    let mut delayed = valid.clone();
+    delayed.capabilities_json = valid
+        .capabilities_json
+        .replace("4900.0", "4800.0")
+        .replace("EPYC", "old");
+    svc.record_heartbeat(&alice, &delayed, now + 0.5)
+        .await
+        .unwrap();
+    let stored = repo.get_worker("w-hw", now + 0.5).await.unwrap().unwrap();
+    assert_eq!(stored.last_heartbeat_at, now + 0.5);
+    assert_eq!(stored.hardware_at, Some(4900.0));
+    assert_eq!(stored.hardware.unwrap()["cpu"]["model"], "EPYC");
 
     // A later heartbeat without hardware keeps the last good sample.
     let no_hw = heartbeat_req("w-hw", "2.14.0", r#"{"protocol_version":2}"#);
@@ -627,6 +877,193 @@ async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown
     assert_eq!(events[0].event, "WORKER_AUTO_COOLDOWN");
 }
 
+async fn claimed_fixture(
+    kind: &str,
+    backend: &str,
+    tier: &str,
+) -> (
+    VerifierService<MockVerifierRepo>,
+    MockVerifierRepo,
+    WorkerCaller,
+    CompleteJobInput,
+) {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "mock", HealthPolicyConfig::default());
+    let caller = trusted_caller("alice");
+    let mut heartbeat = heartbeat_req(
+        "w",
+        "2.14.0",
+        r#"{"protocol_version":2,"kinds":["L1","L2","AXIOMS"]}"#,
+    );
+    heartbeat.backend = backend.into();
+    heartbeat.memory_tier = "32g".into();
+    heartbeat.available_memory_bytes = Some(32 * 1024 * 1024 * 1024);
+    svc.record_heartbeat(&caller, &heartbeat, 100.0)
+        .await
+        .unwrap();
+    repo.seed_queue(|queue| {
+        queue.verification_jobs.push(MockVerificationJob {
+            job_id: "job".into(),
+            kind: kind.into(),
+            backend: backend.into(),
+            memory_tier: tier.into(),
+            max_attempts: 2,
+            created_at: 99.0,
+            ..Default::default()
+        });
+    });
+    let job = svc
+        .claim_verification_job(
+            &caller,
+            &ClaimJobInput {
+                worker_id: "w".into(),
+                backend: backend.into(),
+                ..Default::default()
+            },
+            100.0,
+        )
+        .await
+        .unwrap()
+        .expect("claim the synthetic job");
+    let input = CompleteJobInput {
+        job_id: job.job_id,
+        worker_id: job.worker_id,
+        lease_epoch: job.lease_epoch,
+        report: VerifyResultReport {
+            ok: true,
+            guard_ok: true,
+            backend: backend.into(),
+            ..Default::default()
+        },
+    };
+    (svc, repo, caller, input)
+}
+
+#[tokio::test]
+async fn completion_uses_the_claimed_job_even_after_a_backend_change() {
+    let (svc, _, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
+    let mut heartbeat = heartbeat_req("w", "2.14.0", r#"{"protocol_version":2}"#);
+    heartbeat.backend = "mock".into();
+    svc.record_heartbeat(&caller, &heartbeat, 101.0)
+        .await
+        .unwrap();
+    for backend in ["mock", "lean"] {
+        input.report.backend = backend.into();
+        assert!(matches!(
+            svc.complete_verification_job(&caller, &input, 102.0).await,
+            Err(DomainError::BadRequest(_))
+        ));
+    }
+    // Both invalid receipts leave the lease intact for a corrected report.
+    input.report.compiler_checked = true;
+    assert!(
+        svc.complete_verification_job(&caller, &input, 103.0)
+            .await
+            .unwrap()
+            .effective_ok
+    );
+}
+
+#[tokio::test]
+async fn completion_honors_l2_docker_and_mock_receipts() {
+    let (svc, _, caller, mut input) = claimed_fixture("L2", "lean", "16g").await;
+    input.report.compiler_checked = true;
+    assert!(matches!(
+        svc.complete_verification_job(&caller, &input, 101.0).await,
+        Err(DomainError::BadRequest(_))
+    ));
+    input.report.backend = "docker".into();
+    assert!(
+        svc.complete_verification_job(&caller, &input, 102.0)
+            .await
+            .unwrap()
+            .effective_ok
+    );
+    let (svc, _, caller, input) = claimed_fixture("L1", "mock", "8g").await;
+    assert!(
+        svc.complete_verification_job(&caller, &input, 101.0)
+            .await
+            .unwrap()
+            .effective_ok
+    );
+}
+
+#[tokio::test]
+async fn nested_oom_does_not_retry_below_the_maximum_tier_without_escalation() {
+    for (kind, tier, expected) in [
+        ("L1", "8g", "FAILED"),
+        ("L1", "32g", "QUEUED"),
+        ("L2", "16g", "QUEUED"),
+    ] {
+        let (svc, repo, caller, mut input) = claimed_fixture(kind, "lean", tier).await;
+        input.report.ok = false;
+        if kind == "L2" {
+            input.report.backend = "docker".into();
+        }
+        input.report.resource_limits = Some(serde_json::Map::from_iter([(
+            "compile_cgroup_oom_kill".into(),
+            serde_json::json!(1),
+        )]));
+        let outcome = svc
+            .complete_verification_job(&caller, &input, 101.0)
+            .await
+            .unwrap();
+        assert_eq!(outcome.execution_class, Some(ExecutionClass::ResourceLimit));
+        assert!(outcome.confirmed_oom);
+        repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, expected));
+    }
+}
+
+#[tokio::test]
+async fn non_oom_resource_limit_uses_retry_budget() {
+    let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
+    input.report.ok = false;
+    input.report.diagnostic = "compiler exited with status 124".into();
+    let outcome = svc
+        .complete_verification_job(&caller, &input, 101.0)
+        .await
+        .unwrap();
+    assert_eq!(outcome.execution_class, Some(ExecutionClass::ResourceLimit));
+    assert!(!outcome.confirmed_oom);
+    let retry = svc
+        .claim_verification_job(
+            &caller,
+            &ClaimJobInput {
+                worker_id: "w".into(),
+                backend: "lean".into(),
+                ..Default::default()
+            },
+            102.0,
+        )
+        .await
+        .unwrap()
+        .expect("one attempt remains");
+    assert_eq!(retry.job_id, input.job_id);
+    assert_eq!(retry.lease_epoch, input.lease_epoch + 1);
+    input.lease_epoch = retry.lease_epoch;
+    svc.complete_verification_job(&caller, &input, 103.0)
+        .await
+        .unwrap();
+    repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, "FAILED"));
+}
+
+#[tokio::test]
+async fn replica_votes_do_not_spend_the_resource_retry_budget() {
+    let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
+    repo.seed_queue(|q| {
+        let job = &mut q.verification_jobs[0];
+        job.attempts = job.max_attempts;
+        job.required_replicas = 2;
+        job.replica_members.push("another-member".into());
+    });
+    input.report.ok = false;
+    input.report.diagnostic = "time limit exceeded".into();
+    svc.complete_verification_job(&caller, &input, 101.0)
+        .await
+        .unwrap();
+    repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, "QUEUED"));
+}
+
 #[tokio::test]
 async fn certificate_admission_and_trusted_build_guards_work() {
     let repo = MockVerifierRepo::new();
@@ -917,6 +1354,37 @@ fn classification_handles_oom_lean_diag_and_transport() {
     assert_eq!(oom.execution_class, Some(ExecutionClass::ResourceLimit));
     assert!(oom.confirmed_oom);
     assert!(oom.retryable);
+
+    let standalone_oom = classify_verify_result(&VerifyResultReport {
+        ok: false,
+        guard_ok: true,
+        backend: "lean".into(),
+        compiler_checked: true,
+        diagnostic: "compiler terminated: OOM".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        standalone_oom.execution_class,
+        Some(ExecutionClass::ResourceLimit)
+    );
+    assert!(!standalone_oom.confirmed_oom);
+    assert!(standalone_oom.retryable);
+
+    for text in ["exit 1370", "room", "some_oom_blowup_suffix"] {
+        let report = VerifyResultReport {
+            guard_ok: true,
+            compiler_checked: true,
+            diagnostic: text.into(),
+            ..Default::default()
+        };
+        let outcome = classify_verify_result(&report);
+        assert_eq!(
+            outcome.execution_class,
+            Some(ExecutionClass::LeanDiag),
+            "{text}"
+        );
+        assert!(!outcome.confirmed_oom);
+    }
 
     let diag = classify_verify_result(&VerifyResultReport {
         ok: false,

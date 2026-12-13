@@ -5,7 +5,7 @@ use crate::repo::{
     is_awaiting_worker, is_caller_authorized_for_job, is_implicit_recoverable,
     is_resumable_failed_job, merge_settled_worker_verdict, NodeBudgetSnapshot, WorkerJobVerdict,
 };
-use crate::{DataError, McpReadRepository, NodeWriteRepository};
+use crate::{DataError, McpProverRepository, McpReadRepository, NodeWriteRepository};
 use async_trait::async_trait;
 use pm_domain::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +34,9 @@ pub struct MockProofTask {
     pub merged_source: Option<String>,
     pub merge_error: Option<String>,
 }
+
+#[async_trait]
+impl McpProverRepository for MockNodeWriteRepo {}
 
 impl Default for MockProofTask {
     fn default() -> Self {
@@ -87,6 +90,8 @@ pub struct MockProofNode {
     pub hypothesis_changes: Option<String>,
     pub has_assembly_body: Option<bool>,
     pub has_glue: Option<bool>,
+    pub contributor: Option<String>,
+    pub verified_body: Option<String>,
 }
 
 impl Default for MockProofNode {
@@ -117,6 +122,8 @@ impl Default for MockProofNode {
             hypothesis_changes: None,
             has_assembly_body: None,
             has_glue: None,
+            contributor: None,
+            verified_body: None,
         }
     }
 }
@@ -141,6 +148,7 @@ pub struct MockNodeWriteState {
     pub tasks: BTreeMap<String, MockProofTask>,
     pub nodes: BTreeMap<String, MockProofNode>,
     pub shared_edges: BTreeSet<(String, String, String)>,
+    pub owner_batches: Vec<usize>,
     pub public_jobs: BTreeMap<String, (String, PublicVerificationJobRecord)>,
     /// Auxiliary metadata per `job_id`: `(member_id, agent_id, request_json, seq)`.
     pub public_job_meta: BTreeMap<String, (String, String, Option<String>, u64)>,
@@ -184,6 +192,11 @@ impl MockNodeWriteRepo {
         self.seed(|s| s.fault = Some(err));
     }
 
+    pub fn recorded_failures(&self) -> Vec<(i64, ReportFailureRequest)> {
+        let guard = self.state.lock().expect("mock node write lock poisoned");
+        guard.failures.clone()
+    }
+
     fn with_state<T>(
         &self,
         f: impl FnOnce(&mut MockNodeWriteState) -> Result<T, DataError>,
@@ -210,6 +223,13 @@ impl MockNodeWriteRepo {
             .nodes
             .values()
             .any(|n| n.parent_node_id.as_deref() == Some(node_id) && n.status != "PRUNED")
+            || state.shared_edges.iter().any(|(task, parent, child)| {
+                parent == node_id
+                    && state
+                        .nodes
+                        .get(child)
+                        .is_some_and(|n| &n.task_id == task && n.status != "PRUNED")
+            })
     }
 
     fn deps_satisfied(state: &MockNodeWriteState, deps: &[String]) -> bool {
@@ -1065,6 +1085,24 @@ impl NodeWriteRepository for MockNodeWriteRepo {
         })
     }
 
+    async fn verification_job_owners(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<VerificationJobOwner>, DataError> {
+        self.with_state(|state| {
+            state.owner_batches.push(ids.len());
+            Ok(ids
+                .iter()
+                .filter_map(|id| state.public_jobs.get(id))
+                .map(|(_, job)| VerificationJobOwner {
+                    job_id: job.job_id.clone(),
+                    authenticated_member: job.authenticated_member.clone(),
+                    instance_session: job.instance_session.clone(),
+                })
+                .collect())
+        })
+    }
+
     async fn get_verification_job(
         &self,
         job_id: &str,
@@ -1555,7 +1593,7 @@ impl McpReadRepository for MockNodeWriteRepo {
                         preferred_tier: n.preferred_tier.clone(),
                         claimed_by: n.claimed_by.clone(),
                         lease_expires_at: n.lease_expires_at,
-                        contributor: None,
+                        contributor: n.contributor.clone(),
                         model_id: "unknown".into(),
                         model_family: None,
                         harness: None,
@@ -1662,6 +1700,53 @@ impl McpReadRepository for MockNodeWriteRepo {
                 focus_paused,
                 exploration: state.exploration_settings.get(task_id).cloned(),
             }))
+        })
+    }
+
+    async fn search_verified_lemmas(
+        &self,
+        query: &SearchVerifiedLemmasQuery,
+    ) -> Result<Vec<VerifiedLemmaRecord>, DataError> {
+        self.with_state(|state| {
+            let mut items = Vec::new();
+            for node in state.nodes.values() {
+                if node.status != "VERIFIED" {
+                    continue;
+                }
+                if let Some(ref tid) = query.task_id {
+                    if node.task_id != *tid {
+                        continue;
+                    }
+                }
+                let Some(task) = state.tasks.get(&node.task_id) else {
+                    continue;
+                };
+                if task.status == "ARCHIVED" {
+                    continue;
+                }
+                if query.only_merged && task.status != "MERGED" {
+                    continue;
+                }
+                let module_name = if task.module_name.is_empty() {
+                    format!("Task_{}", task.task_id)
+                } else {
+                    task.module_name.clone()
+                };
+                items.push(VerifiedLemmaRecord {
+                    task_id: task.task_id.clone(),
+                    module_name,
+                    task_status: task.status.clone(),
+                    tags: task.tags.clone(),
+                    node_id: node.node_id.clone(),
+                    is_root: node.parent_node_id.is_none(),
+                    statement: node.statement.clone(),
+                    imports: node.imports.clone(),
+                    contributor: node.contributor.clone(),
+                    verified_body: node.verified_body.clone().unwrap_or_default(),
+                });
+            }
+            items.sort_by(|a, b| (&a.task_id, &a.node_id).cmp(&(&b.task_id, &b.node_id)));
+            Ok(items)
         })
     }
 }

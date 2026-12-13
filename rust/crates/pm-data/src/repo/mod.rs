@@ -4,8 +4,10 @@ mod auth;
 mod capacity;
 mod cluster;
 mod contribution;
+mod goldbach;
 mod metrics;
 mod nodes;
+mod patrol;
 mod planner;
 mod rows;
 mod tasks;
@@ -13,11 +15,17 @@ mod telemetry;
 mod verifier_jobs;
 mod verifier_workers;
 use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
+pub(crate) use account::binding_roles;
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
+pub use goldbach::{
+    GoldbachCandidate, GoldbachCertificateRow, GoldbachCreditRow, GoldbachEvidenceRepository,
+    GoldbachModuleManifest, GoldbachReadRepository, GoldbachTaskSnapshot,
+};
 pub use metrics::MetricsRepository;
-pub use nodes::{McpReadRepository, NodeWriteRepository};
+pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
+pub use patrol::PatrolRepository;
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
 use rows::DecodeRow;
@@ -26,7 +34,7 @@ pub use tasks::TaskRepository;
 pub use verifier_jobs::VerifierQueueRepository;
 pub use verifier_workers::{
     HeartbeatResult, HeartbeatTransition, SelfcheckSnapshot, SelfcheckUpdate,
-    VerifierWorkerRepository,
+    VerificationJobContext, VerifierWorkerRepository,
 };
 
 pub(crate) use nodes::{

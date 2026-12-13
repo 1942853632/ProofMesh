@@ -10,7 +10,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-MAX_PROOF_BYTES = 2 * 1024 * 1024  # 2 MiB platform limit
+from .goldbach_contract import MAX_SOURCE_FILE_BYTES, MODULE
+
+MAX_PROOF_BYTES = 2 * 1024 * 1024  # Internal Lean fragments and legacy certificate sources
 MAX_COMMUNITY_IMPORTS = 32
 
 _BOUND_L = r"(?<![A-Za-z0-9_])"
@@ -235,20 +237,28 @@ def check_lean_source(
     forbid_global_simp: bool = False,
     target_module: str | None = None,
     max_community_imports: int = MAX_COMMUNITY_IMPORTS,
+    single_file: bool = False,
 ) -> GuardResult:
     """Validate Lean source text against Goldbach's static file-guard rules."""
     if type(max_community_imports) is not int or not 1 <= max_community_imports <= 1024:
         raise ValueError("max_community_imports must be an integer from 1 to 1024")
     errors: list[str] = []
     findings: list[dict] = []
-    raw = source.encode("utf-8")
-    if not raw:
+    byte_count = len(source.encode("utf-8"))
+    if not byte_count:
         return GuardResult(ok=False, errors=["proof file is empty"])
-    if len(raw) > MAX_PROOF_BYTES:
-        return GuardResult(
-            ok=False,
-            errors=[f"proof file exceeds {MAX_PROOF_BYTES} bytes (2 MiB)"],
-        )
+    final_merge = (not single_file and require_theorem and not allow_sorry and forbid_global_simp
+                   and allowed_imports is not None and target_module and MODULE.fullmatch(target_module))
+    if not final_merge and byte_count > MAX_PROOF_BYTES:
+        return GuardResult(False, [f"proof file exceeds {MAX_PROOF_BYTES} bytes (2 MiB)"])
+    if final_merge and byte_count > MAX_SOURCE_FILE_BYTES:
+        # Compile one canonical source, but require that the gateway can actually package it.
+        from .goldbach_sources import submission_sources
+
+        try:
+            submission_sources("lean/" + target_module.replace(".", "/") + ".lean", source, "source")
+        except ValueError as exc:
+            return GuardResult(False, [str(exc)])
     if "\0" in source:
         errors.append("proof file holds a NUL byte")
     if _CONTROL_RE.search(source.replace("\r\n", "\n").replace("\n", "")):

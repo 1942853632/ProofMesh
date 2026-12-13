@@ -11,6 +11,7 @@ use pm_service::live::LiveSnapshot;
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs, query_value, query_value_first};
 use crate::routes::{conditional_response, json_response};
+use crate::traffic::Query;
 use crate::AppState;
 
 /// `GET /api/cluster/live?public=1`
@@ -59,7 +60,12 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
         )
         .await
     {
-        Ok(snapshot) => snapshot_response(&snapshot, request.headers()),
+        Ok(snapshot) => state.traffic.apply(
+            request.method(),
+            &auth,
+            Query::LIVE,
+            snapshot_response(&snapshot, request.headers()),
+        ),
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -139,6 +145,36 @@ pub async fn agent_notices(State(state): State<AppState>, request: Request) -> R
         .await
     {
         Ok(payload) => json_response(&payload),
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
+/// `GET /api/leaderboard` — the cross-task leaderboard (#416 E).
+///
+/// Retired contract: any authenticated role reads the board (the old route sat
+/// in the authenticated dispatch without an extra role gate), and the payload
+/// is role-independent.
+pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Response {
+    let now = now_seconds();
+    let auth = match state
+        .service()
+        .authorize(credentials(request.headers()), ReadRoute::Leaderboard, now)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    match state
+        .service()
+        .leaderboard(now, state.online_window_seconds())
+        .await
+    {
+        Ok(payload) => state.traffic.apply(
+            request.method(),
+            &auth,
+            Query::BOARD,
+            json_response(&payload),
+        ),
         Err(error) => ApiError::from(error).into_response(),
     }
 }

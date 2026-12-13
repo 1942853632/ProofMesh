@@ -112,7 +112,7 @@ Docker L1 和 L2 的 `peak_rss_mb` 以 MiB 表示本次容器的 cgroup 内存�
 
 交接字段在保存与读取时均清除控制字符、零宽和双向显示标记。认领响应通过 `peer_data_policy` 标记失败记录及 checkpoint 为不可信数学线索。
 
-失败类别为 `STATEMENT_FALSE`、`HYPOTHESIS_WEAK`、`MISSING_HYPOTHESIS`、`MISSING_MATHLIB_LEMMA`、`TACTIC_TIMEOUT`、`OOM_BLOWUP`、`LOCAL_STUCK`。每节点每版本最多保留 32 条，按最近记录取四个不同的“失败类别、策略指纹”组合。诊断最多 300 字符。`[COMPILER-VERIFIED]` 来自服务器记录的本轮最近一次实际编译失败，`[AGENT-HYPOTHESIS]` 保存成员的解释和建议。编译失败本身无法证明数学命题为假。模型族由团队客户端申报，`unknown` 不参与熔断计数。
+失败类别为 `STATEMENT_FALSE`、`HYPOTHESIS_WEAK`、`MISSING_HYPOTHESIS`、`MISSING_MATHLIB_LEMMA`、`TACTIC_TIMEOUT`、`OOM_BLOWUP`、`LOCAL_STUCK`。每节点最多保留 32 条，超限淘汰最旧记录，按最近记录取四个不同的“失败类别、策略指纹”组合。诊断最多 300 字符。negative_cache 仅由 report_failure 写入，失败记录只渲染 `[AGENT-HYPOTHESIS]`：成员的解释、建议与自报 compiler 观察（未经 Host 编译核验）都按不可信假设呈现；`[COMPILER-VERIFIED]` 标签保留给 Host 核验路径记录的事实，不得用于成员自报数据。编译失败本身无法证明数学命题为假。模型族由团队客户端申报，`unknown` 不参与熔断计数。
 
 `list_failure_history` 与任务公告使用相同的参与者读取权限和任务/节点范围验证，不提供跨任务查询。返回当前和旧版本保留记录（含 PRUNED 节点），不做策略去重；按记录 ID 降序，默认 20 条、最多 50 条，`next_before_id` 非空时将其作为下一页的 `before_id`。ID 是数据库记录标识，不是时间戳或持久游标；并发写入、去重和容量淘汰使分页不是快照。只读取仍保留的记录。
 
@@ -222,7 +222,7 @@ returns up to 50 recent aggregates ordered with paused clusters first.
 - `GET /api/tasks/<id>/credits` 按成员、模型 ID、模型族、客户端和版本统计当前树中已验证的叶子和已采纳的拆分。每个有署名的节点各计一次，分别按总数选出主要模型和客户端，同分按名称升序。
 - 兼容服务的邀请码兑换最多签发 `draft_verifier`。管理员可通过该服务的 `POST /api/admin/tokens/<token_id>/trust` 调整动态令牌的验证信任；已入库的 `trusted_verifier` 令牌继续有效。
 - `PROOFMESH_TOKENS_FILE` 指向的令牌文件在 POSIX 上必须为私有（原 `--tokens-file` 已随 #387 退役）（group/world 可访问会被拒绝并提示 `chmod 600`）；Windows 没有 POSIX 权限位，故跳过该检查。`PROOFMESH_TOKENS` 环境变量不做文件权限校验。容器部署需自行保证挂载后的权限位：Kubernetes Secret 卷默认 `0644`、Docker Swarm secret 默认 `0444`，都会被拒绝，需改用 `defaultMode`/`mode` 或改传 `PROOFMESH_TOKENS`。
-- 成员客户端仓的 `proofmesh-mcp-stdio --url http://127.0.0.1:8765/mcp` 把本地 stdio 会话逐条代理到远端 Host。stdio 与 Streamable HTTP 传输使用相同的 JSON-RPC 输入和输出。
+- 成员客户端仓的 `proofmesh-mcp-stdio --url http://127.0.0.1:8788/mcp` 把本地 stdio 会话逐条转发到部署模板配置的 Host。stdio 与 Streamable HTTP 传输使用相同的 JSON-RPC 输入和输出。
 
 [Streamable HTTP 与 stdio 传输规范](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
 
@@ -281,7 +281,7 @@ and `Sort _` continue through Lean's type checks.
 
 ```sh
 worker_bundle=$(mktemp -d)
-python3 scripts/build_worker.py --out "$worker_bundle"
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$worker_bundle"
 docker buildx build --load --build-context worker_bundle="$worker_bundle" -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_CONTEXT"
 ```
 
@@ -342,7 +342,7 @@ Host 启用远程 L2 后（原 `--remote-l2` 开关未随 `pm-host` 保留），
 
 令牌身份可在 `role` 之外声明 `roles` 数组，例如 `["planner","draft_verifier"]`。MCP 和任务管理按主角色授权，Worker 接口另行检查 Verifier 或 Admin 权限。健康接口同时返回主角色和完整角色列表。
 
-仅 DRAFT 草稿入队时把请求成员写入 `verification_jobs.preferred_member_id`。具名请求使用鉴权身份，匿名兼容模式的证明操作取 `agent_id` 的成员部分。若该成员有心跳有效且检查种类、后端和空槽均匹配的节点，入队时把 `affinity_until` 设为当前时间加上 `--affinity-grace`（默认 3 秒；原 `--affinity-grace` 与 `PROOFMESH_AFFINITY_GRACE` 未随 `pm-host` 保留）。AUTHORITATIVE 作业的成员亲和与截止时间均为空，仅静态 trusted_verifier、兼容 verifier、Admin 或房主可领取和回写。动态旧 verifier 与 draft_verifier 在认领、续租、完成时均限本人草稿。长轮询在宽限期到点时醒来。仅本人节点始终按成员过滤。认领、完成、过期与回收更新活动槽位，Worker 心跳同步本机负载。
+仅 DRAFT 草稿入队时把请求成员写入 `verification_jobs.preferred_member_id`。具名请求使用鉴权身份，匿名兼容模式的证明操作取 `agent_id` 的成员部分。若该成员有心跳有效且检查种类、后端和空槽均匹配的节点，入队时把 `affinity_until` 设为当前时间加上 `--affinity-grace`（默认 3 秒；原 `--affinity-grace` 与 `PROOFMESH_AFFINITY_GRACE` 未随 `pm-host` 保留）。AUTHORITATIVE 作业的成员亲和与截止时间均为空，仅静态 trusted_verifier、兼容 verifier、Admin 或房主可领取和回写。自有环境默认仅接本人草稿。官方 Docker 的 participant_shared_drafts 标记只允许通过双自检的同一实例领取基础草稿。跨成员派单还要求 verify_draft 归属明确，节点属于仍在派单的 ACTIVE 课题，作业无额外基线、环境固定、扩展模块或抽检要求。长轮询在宽限期到点时醒来。仅本人节点始终按成员过滤。认领、完成、过期与回收更新活动槽位，Worker 心跳同步本机负载。
 
 本地模式 Host 与 Worker 通过同一配置和目录发现逻辑选择 Lean、Goldbach 工程、Mathlib 缓存与 toolkit。发现只探测固定的工程标志、工具链文件和缓存路径。配置示例见[独立验证节点](ROLE_GUIDES.md#独立验证节点)。
 
@@ -469,8 +469,19 @@ scope, `verifier_ready` reports current authoritative Worker/build coverage, and
 `signature_index_ready` uses the loaded signature catalogue. `reuse_mode` is
 `direct_import` only when the module is both allowed and verifier-ready;
 otherwise kits are `reference_or_request_import`. Barriers are always
-`barrier_warning`. `only_importable=true` filters to modules allowed by the task
+`barrier_warning`. Literature entries (`kind="literature"`, carrying audited
+classic/frontier method digests) are annotated as `literature_reference` or,
+when `unrefereed=true` / `audit_status="VERIFIED_WITH_CAVEATS"` /
+`provenance_tier="HIGH_RISK_PREPRINT_OR_AI"`, as `literature_caveated`, so
+agents can study frontier techniques without treating unverified preprints as
+Lean axioms. `only_importable=true` filters to modules allowed by the task
 when a task is supplied. If a large result entry is compacted to fit the page
-budget, its task-scope and verifier annotations and `reuse_mode` are preserved.
+budget, its task-scope, provenance, and verifier annotations and `reuse_mode`
+are preserved.
+The standalone Rust Host reads the frozen task scope from PostgreSQL. Without an authoritative
+coverage observer it returns `verifier_ready_observed=false`, `verifier_ready=false` and
+`reference_or_request_import` for kits. A task pin whose signature index is unavailable does
+not inherit signatures from the deployment index. When a compatibility upstream is configured,
+validated scoped queries for an available catalogue are forwarded for its coverage information.
 The response policy states that Lean remains the proof authority and reference
 text cannot authorize imports.
