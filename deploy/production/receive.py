@@ -54,7 +54,7 @@ def unpack(stream, dest):
             if not item.isfile() or item.size < 0 or remaining < 0:
                 raise ValueError("invalid release entry or size")
             if name.parts[0] not in {"web", "client", "worker"} and str(name) not in {
-                "bin/pm-host", "release.json", "manifest.json"
+                "bin/pm-host", "bin/pm-host.sha256", "release.json", "manifest.json"
             }:
                 raise ValueError("unexpected release entry")
             require_space(dest, item.size)

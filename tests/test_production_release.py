@@ -94,6 +94,28 @@ def test_reject_stale_host_and_assets(tmp_path, monkeypatch):
 
 
 @linux
+def test_host_archive_accepts_build_sidecar_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "require_space", lambda *_: None)
+    for extra in ("pm-host.sha256", "unexpected"):
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+            for name in ("pm-host", extra):
+                item = tarfile.TarInfo("./bin/" + name)
+                item.size = len(name)
+                archive.addfile(item, io.BytesIO(name.encode()))
+        stream.seek(0)
+        dest = tmp_path / extra
+        dest.mkdir()
+        if extra == "unexpected":
+            with pytest.raises(ValueError, match="unexpected release entry"):
+                receive.unpack(stream, dest)
+        else:
+            receive.unpack(stream, dest)
+            assert os.access(dest / "bin/pm-host", os.X_OK)
+            assert not os.access(dest / "bin/pm-host.sha256", os.X_OK)
+
+
+@linux
 @pytest.mark.parametrize("name", ["../outside", "/outside", "web/link"])
 def test_reject_archive_escape(tmp_path, name, monkeypatch):
     monkeypatch.setattr(receive, "require_space", lambda *_: None)
