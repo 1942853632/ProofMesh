@@ -8,6 +8,7 @@ mod prover_tools;
 pub mod signatures;
 pub mod skeleton;
 pub mod toolkit;
+pub mod toolkit_ops;
 
 use crate::auth::{AuthContext, VERIFIER_ROLES};
 use crate::live::ModelTierCatalog;

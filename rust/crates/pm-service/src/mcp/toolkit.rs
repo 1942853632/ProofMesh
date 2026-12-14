@@ -270,7 +270,8 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
         if let Some(val) = obj.get("symbols") {
             entry.insert(
                 "symbols".into(),
-                json!(validate_string_list(val, "symbols", 128, 1024)?),
+                // Large kits (e.g. DIZeroFrequencyKit) export over 128 names.
+                json!(validate_string_list(val, "symbols", 256, 1024)?),
             );
         }
         if let Some(val) = obj.get("references") {
