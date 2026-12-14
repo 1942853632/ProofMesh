@@ -438,6 +438,7 @@ pub struct SearchVerifiedLemmasQuery {
     pub task_id: Option<String>,
     pub tag: Option<String>,
     pub only_merged: bool,
+    pub include_proof: bool,
     pub limit: usize,
 }
 
