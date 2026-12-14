@@ -6,10 +6,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use pm_data::goldbach_sync::scan::{
+    goldbach_sync_health_retry_after, record_goldbach_sync_error, run_goldbach_sync_scan,
+};
 use pm_data::{LeaseReclaimer, PatrolRepository, PgPoolHandle, PgQueueNotifier};
 use pm_domain::checkpoint::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET};
 use pm_domain::{HostRuntimeMetrics, ReclaimReport};
+#[cfg(unix)]
+use pm_host::host_sync::Reader;
 use pm_router::{now_seconds, RouterTelemetry};
+#[cfg(unix)]
+use pm_service::goldbach::catalogue::ReadError;
 use pm_service::run_result_patrol;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
@@ -326,6 +334,171 @@ where
         }
         tracing::info!("background result patrol stopped");
     })
+}
+
+/// Spawns the opt-in background Goldbach gap-discovery loop (#726 slice 1).
+///
+/// Every tick performs exactly one incremental `catalogue-status` read and
+/// diffs it against local tasks; the discovered-missing list and the health
+/// snapshot are persisted under `goldbach_sync_health`. The loop never fetches
+/// per-gap details and never writes business rows: task creation stays on the
+/// authenticated selective-import path, so the upstream detail endpoint is not
+/// scanned and the site rate-limit contract is respected.
+///
+/// Failures (upstream unavailable or rate limited) are recorded into the
+/// snapshot as `last_error`/`retry_after` without touching the last successful
+/// counts. `MissedTickBehavior::Skip` keeps a slow scan from stacking.
+///
+/// Unix-only: the trusted-CLI reader (`host_sync`) that feeds this loop is a
+/// Unix host adapter, mirroring the single-round `--sync-goldbach` command.
+#[cfg(unix)]
+pub fn spawn_goldbach_sync_scan_loop<R>(
+    pool: PgPoolHandle,
+    reader: R,
+    interval: Duration,
+    allow: Vec<String>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()>
+where
+    R: Reader + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Honor the upstream retry window across restarts: seed the in-memory
+        // backoff from the persisted health snapshot so a crash loop cannot
+        // hammer the catalogue before the window elapses.
+        let mut retry_after = goldbach_sync_health_retry_after(&pool).await;
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let triggered = tokio::select! {
+                _ = shutdown_rx.changed() => false,
+                _ = ticker.tick() => true,
+            };
+            if !triggered || *shutdown_rx.borrow() {
+                break;
+            }
+            retry_after =
+                goldbach_sync_scan_once(&pool, &reader, now_seconds(), retry_after, &allow).await;
+        }
+        tracing::info!("background goldbach gap discovery stopped");
+    })
+}
+
+/// One discovery tick with the backoff closed loop: while `now < retry_after`
+/// the scan is skipped and recorded as deferred; otherwise the catalogue is
+/// read and the new backoff is returned. Platform-neutral on purpose so tests
+/// can drive the loop body directly.
+#[cfg(unix)]
+pub async fn goldbach_sync_scan_once<R: Reader + Sync>(
+    pool: &PgPoolHandle,
+    reader: &R,
+    now: f64,
+    retry_after: f64,
+    allow: &[String],
+) -> f64 {
+    if retry_after.is_finite() && now < retry_after {
+        tracing::info!(
+            retry_after,
+            "goldbach gap discovery deferred by upstream backoff"
+        );
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.deferred")
+                .outcome(CheckpointOutcome::Ok)
+                .detail_kv("retry_after", serde_json::json!(retry_after));
+            tracing::info!(
+                target: CHECKPOINT_TARGET,
+                checkpoint_json = %ev.to_json_line()
+            );
+        }
+        return retry_after;
+    }
+    let started = Instant::now();
+    let outcome = reader.catalogue().await;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    match outcome {
+        Ok(catalogue) => match run_goldbach_sync_scan(pool, &catalogue, now, allow).await {
+            Ok(report) => {
+                tracing::info!(
+                    open_gaps = report.open_gaps,
+                    imported_gaps = report.imported_gaps,
+                    missing_total = report.missing_total,
+                    candidates = report.candidates,
+                    invalid_skipped = report.invalid_skipped,
+                    "goldbach gap discovery pass completed"
+                );
+                if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                    let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
+                        .outcome(CheckpointOutcome::Ok)
+                        .elapsed_ms(elapsed_ms)
+                        .detail_kv("open_gaps", serde_json::json!(report.open_gaps))
+                        .detail_kv("imported_gaps", serde_json::json!(report.imported_gaps))
+                        .detail_kv("missing_total", serde_json::json!(report.missing_total))
+                        .detail_kv("candidates", serde_json::json!(report.candidates))
+                        .detail_kv("invalid_skipped", serde_json::json!(report.invalid_skipped))
+                        .detail_kv(
+                            "catalogue_revision",
+                            serde_json::json!(report.catalogue_revision),
+                        );
+                    tracing::info!(
+                        target: CHECKPOINT_TARGET,
+                        checkpoint_json = %ev.to_json_line()
+                    );
+                }
+                0.
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "goldbach gap discovery scan failed");
+                let _ = record_goldbach_sync_error(pool, &error.to_string(), 0., now).await;
+                if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                    let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
+                        .outcome(CheckpointOutcome::Error)
+                        .elapsed_ms(elapsed_ms)
+                        .error_code(Some(error.to_string()));
+                    tracing::info!(
+                        target: CHECKPOINT_TARGET,
+                        checkpoint_json = %ev.to_json_line()
+                    );
+                }
+                0.
+            }
+        },
+        Err(ReadError::RateLimited(until)) if until.is_finite() && until > now => {
+            tracing::warn!(retry_after = until, "goldbach catalogue rate limited");
+            let _ = record_goldbach_sync_error(pool, "rate_limited", until, now).await;
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
+                    .outcome(CheckpointOutcome::Error)
+                    .elapsed_ms(elapsed_ms)
+                    .error_code(Some("rate_limited".to_string()))
+                    .detail_kv("retry_after", serde_json::json!(until));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
+            until
+        }
+        Err(error) => {
+            tracing::warn!(error = ?error, "goldbach catalogue read failed");
+            let err_code = format!("{error:?}");
+            let _ = record_goldbach_sync_error(pool, &err_code, 0., now).await;
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let ev = CheckpointEvent::new("background", "goldbach_sync", "sync.scan.done")
+                    .outcome(CheckpointOutcome::Error)
+                    .elapsed_ms(elapsed_ms)
+                    .error_code(Some(err_code));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
+            0.
+        }
+    }
 }
 
 async fn wait_optional_wakeup(rx: &mut Option<broadcast::Receiver<()>>) {

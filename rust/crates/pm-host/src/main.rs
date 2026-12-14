@@ -194,6 +194,8 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
 mod tests {
     mod gateway_pg;
     mod github_account_pg;
+    #[cfg(unix)]
+    mod goldbach_sync_backoff;
     mod oauth_pg;
     mod settings_pg;
     mod toolkit_pg;
@@ -265,6 +267,10 @@ mod tests {
             verifier_baseline_policy: None,
             reclaim_interval: Duration::from_secs(5),
             patrol_interval: None,
+            goldbach_sync_interval: None,
+            goldbach_cli: None,
+            goldbach_site: "https://www.goldbach.tech".to_string(),
+            goldbach_sync_staging_allow: Vec::new(),
             queue_poll_interval: Duration::from_secs(1),
             background_tasks: false,
             worker_stale_window: Duration::from_secs(90),
