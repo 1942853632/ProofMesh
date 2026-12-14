@@ -104,7 +104,8 @@ def certificate(verifier, source, module, statement, allowed_imports, *, overlay
         payload = ["sh", "-c", _CERTIFICATE, "proofmesh-certificate", module,
                    module.replace(".", "/"), search, str(inputs), str(outputs), str(build)]
         with tempfile.TemporaryFile() as log:
-            code = verifier.certificate_export(payload, root=root, log=log, timeout=verifier.l2_timeout)
+            code = verifier.certificate_export(payload, root=root, log=log, timeout=verifier.l2_timeout,
+                                               overlays=overlays)
             if code:
                 log.seek(0)
                 raise ValueError("certificate export failed: "

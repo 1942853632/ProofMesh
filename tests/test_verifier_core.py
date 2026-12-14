@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import signal
+import tempfile
 
 import pytest
 
@@ -133,6 +134,53 @@ def test_lean_memory_limit_requires_a_runtime_abort(
         assert "compile_cgroup_oom_kill" not in receipt["resource_limits"]
     elif execution_class == "LEAN_DIAG":
         assert result.compiler_checked and result.counts_toward_job_outcome
+
+
+def test_bwrap_certificate_command_mounts_overlay_paths(tmp_path):
+    overlay = tmp_path / "overlay cache"
+    overlay.mkdir()
+    command = verifier_module.build_l1_bwrap_command(
+        None,
+        lean_bin=None,
+        project_dir=tmp_path,
+        memory="8g",
+        pids_limit=64,
+        cpus=2,
+        use_systemd_scope=False,
+        lake_args=["sh", "-c", "true"],
+        overlays=(overlay,),
+    )
+    assert any(
+        command[index] == "--ro-bind" and command[index + 1] == str(overlay.resolve())
+        for index in range(len(command) - 1)
+    )
+
+
+def test_certificate_export_passes_overlays_to_bwrap(tmp_path, monkeypatch):
+    overlay = tmp_path / "overlay cache"
+    overlay.mkdir()
+    verifier = Verifier(
+        "lean",
+        project_dir=tmp_path,
+        l1_sandbox="none",
+        unsafe_host_l1=True,
+        compile_lock_path=tmp_path / "compiler.lock",
+    )
+    verifier.active_sandbox = "bwrap"
+    captured = {}
+
+    def build_command(*_args, **kwargs):
+        captured.update(kwargs)
+        return ["true"]
+
+    monkeypatch.setattr(verifier_module, "build_l1_bwrap_command", build_command)
+    monkeypatch.setattr(verifier_module, "run_compiler", lambda *_args, **_kwargs: (0, None))
+    with tempfile.TemporaryFile() as log:
+        code = verifier.certificate_export(
+            ["sh", "-c", "true"], root=tmp_path, log=log, overlays=(overlay,)
+        )
+    assert code == 0
+    assert captured["overlays"] == (overlay,)
 
 
 def test_admission_url_tier_and_digest_contracts():
