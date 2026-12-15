@@ -11,6 +11,7 @@ pub mod ineq_tracker;
 pub mod json;
 pub mod loop_runner;
 pub mod operator_grammar;
+pub mod probe_bridge;
 pub mod probes;
 pub mod provenance;
 pub mod reflected_peak;

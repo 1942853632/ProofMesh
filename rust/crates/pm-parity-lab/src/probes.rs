@@ -7,12 +7,15 @@ use crate::provenance::{
     validate_catalog_text, validate_sha256_hex, ENGINE_SOURCE_TEXT,
 };
 use crate::sieve::{
-    dirichlet_character, Deadline, Tables, MAX_SUPPORTED_N, SUPPORTED_CHARACTER_MODULI,
+    dirichlet_character, floor_pow_rational_approx, rational_exponent, Deadline, Tables,
+    MAX_SUPPORTED_N, SUPPORTED_CHARACTER_MODULI,
 };
 use crate::{DataSplit, LabError, LabResult};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Component, Path};
+
+pub use crate::sieve::floor_pow_rational;
 
 pub const MAX_CANDIDATE_BYTES: u64 = 1_000_000;
 pub const PROBE_TYPES: [&str; 3] = [
@@ -206,7 +209,7 @@ pub fn format_delta(delta: f64) -> String {
 }
 
 pub fn z_threshold(n: u32, delta: f64) -> u32 {
-    (n as f64).powf(delta).floor() as u32
+    floor_pow_rational_approx(u64::from(n), delta).min(u64::from(u32::MAX)) as u32
 }
 
 fn required<'a>(value: &'a Json, key: &str) -> LabResult<&'a Json> {
@@ -332,9 +335,12 @@ fn validate_roughness(value: &Json) -> LabResult<Vec<f64>> {
                 "roughness_exp must contain 1..8 distinct finite exponents in (0,0.5)".into(),
             ));
         };
-        if !number.is_finite() || !(0.0 < *number && *number < 0.5) {
+        if !number.is_finite()
+            || !(0.0 < *number && *number < 0.5)
+            || rational_exponent(*number).is_none()
+        {
             return Err(LabError::Invalid(
-                "roughness_exp must contain 1..8 distinct finite exponents in (0,0.5)".into(),
+                "roughness_exp must contain 1..8 distinct finite rational exponents in (0,0.5) with denominator <= 1000".into(),
             ));
         }
         if !seen.insert(format_delta(*number)) {
@@ -737,7 +743,7 @@ fn probe_bilinear(
     deadline: &Deadline,
 ) -> LabResult<RowData> {
     deadline.check("bilinear probe")?;
-    let lo = ((n as f64).powf(spec.m_exp).floor() as u32).max(2);
+    let lo = (floor_pow_rational_approx(u64::from(n), spec.m_exp) as u32).max(2);
     let hi = (n / 2).min(lo.saturating_mul(2));
     let mut prime_mass = 0.0f64;
     let mut prime_signed = 0.0f64;

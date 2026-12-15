@@ -7,6 +7,7 @@
 use pm_parity_lab::calibration::{validate_split_config, FrozenHoldout};
 use pm_parity_lab::json::Json;
 use pm_parity_lab::loop_runner::{run_loop, LoopRequest};
+use pm_parity_lab::probe_bridge::{run_bridged_experiment, write_experiment_artifacts};
 use pm_parity_lab::probes::{
     batch_catalog_payload, load_candidate_file, run_probe_with_source, validate_probe_bounds,
     MIN_PROBE_EVEN_N, REFERENCE_KIT_ID,
@@ -31,6 +32,7 @@ USAGE:
   pm-parity-lab --batch-dir <DIR> --out-dir <DIR> [FLAGS]
   pm-parity-lab bench [--n <LIMIT>] [--max-n <LIMIT>] [--timeout-secs <SECS>]
   pm-parity-lab run-loop [--profile <reflection|success>] [--rounds <N>] [--budget <N>]
+  pm-parity-lab run-experiment-b [--out-dir <DIR>] [--prefix <NAME>] [--timeout-secs <SECS>]
 
 FLAGS:
   --out <FILE>             write deterministic JSON report
@@ -47,6 +49,14 @@ FLAGS:
   --source <FILE>          optional source artifact hashed as source_sha256
   --reference-signature <FILE>  override the reference kit signature file
   --help                    print this help
+
+run-experiment-b runs the real probe-to-loop_runner bridge: a frozen search
+split (N in {10000,10002,10004,100000,100002,100004}) selects a candidate and
+freezes its config_sha256, then an independent holdout split (N in
+{500000,500002,500004,999996,999998,1000000,5000000,5000002,5000004}) is
+evaluated.  With --out-dir it writes <prefix>_raw.json, <prefix>_canonical.json,
+<prefix>_rows.jsonl and <prefix>_hashes.txt (default prefix experiment_b_bridged);
+otherwise the raw JSON is printed.
 ";
 
 #[derive(Debug)]
@@ -621,6 +631,118 @@ fn run_loop_cli(args: &[String]) -> LabResult<()> {
     Ok(())
 }
 
+fn run_experiment_b_cli(args: &[String]) -> LabResult<()> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut prefix = "experiment_b_bridged".to_string();
+    let mut timeout_secs: u64 = 300;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let mut value = || -> LabResult<String> {
+            index += 1;
+            args.get(index)
+                .cloned()
+                .ok_or_else(|| LabError::Invalid(format!("{flag} requires a value")))
+        };
+        match flag {
+            "--out-dir" => out_dir = Some(PathBuf::from(value()?)),
+            "--prefix" => prefix = value()?,
+            "--timeout-secs" => {
+                let raw = value()?;
+                timeout_secs = raw.parse::<u64>().map_err(|_| {
+                    LabError::Invalid(format!("timeout-secs must be an integer: {raw}"))
+                })?;
+            }
+            other => {
+                return Err(LabError::Invalid(format!(
+                    "unknown run-experiment-b flag {other}"
+                )))
+            }
+        }
+        index += 1;
+    }
+    if !(1..=MAX_TIMEOUT_SECS).contains(&timeout_secs) {
+        return Err(LabError::Invalid(format!(
+            "timeout-secs must be in 1..={MAX_TIMEOUT_SECS}"
+        )));
+    }
+    if prefix.is_empty()
+        || !prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(LabError::Invalid(
+            "prefix must be non-empty ASCII alphanumeric, '_' or '-'".into(),
+        ));
+    }
+    let deadline = Deadline::from_duration(Duration::from_secs(timeout_secs));
+    let raw = run_bridged_experiment(&deadline)?;
+    match out_dir {
+        Some(dir) => {
+            let (artifacts, paths) = write_experiment_artifacts(&raw, &dir, &prefix)?;
+            let holdout = raw.get("holdout");
+            let winner = holdout.and_then(|section| section.get("winner"));
+            let summary = Json::object(vec![
+                (
+                    "experiment",
+                    Json::String("B_bridged_probe_to_loop_runner".to_string()),
+                ),
+                (
+                    "winner_candidate_id",
+                    winner
+                        .and_then(|item| item.get("id"))
+                        .cloned()
+                        .unwrap_or(Json::Null),
+                ),
+                (
+                    "winner_config_sha256",
+                    winner
+                        .and_then(|item| item.get("config_sha256"))
+                        .cloned()
+                        .unwrap_or(Json::Null),
+                ),
+                (
+                    "holdout_verdict",
+                    holdout
+                        .and_then(|section| section.get("verdict"))
+                        .cloned()
+                        .unwrap_or(Json::Null),
+                ),
+                (
+                    "holdout_mean_difference",
+                    holdout
+                        .and_then(|section| section.get("holdout_mean_difference"))
+                        .cloned()
+                        .unwrap_or(Json::Null),
+                ),
+                ("calibration_mode", Json::Bool(false)),
+                (
+                    "canonical_sha256",
+                    Json::String(artifacts.canonical_sha256.clone()),
+                ),
+                (
+                    "files",
+                    Json::Array(
+                        paths
+                            .iter()
+                            .map(|path| {
+                                Json::String(
+                                    path.file_name()
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .unwrap_or_default(),
+                                )
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]);
+            println!("{}", summary.to_pretty_sorted_string());
+        }
+        None => println!("{}", raw.to_pretty_sorted_string()),
+    }
+    Ok(())
+}
+
 fn run() -> LabResult<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -630,6 +752,7 @@ fn run() -> LabResult<()> {
     match args[0].as_str() {
         "bench" => return run_bench(&args[1..]),
         "run-loop" => return run_loop_cli(&args[1..]),
+        "run-experiment-b" => return run_experiment_b_cli(&args[1..]),
         "run" => {
             let options = parse_options(&args[1..])?;
             if options.batch_dir.is_some() {

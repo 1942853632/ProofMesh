@@ -6,11 +6,14 @@ use std::collections::BTreeSet;
 /// Supported MCP protocol versions (newest first).
 pub const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
-pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, call get_decomposition_guide. \
-    Call search_toolkit_catalog for relevant kits and route barriers. Use a barrier ID to \
-    find related literature when available. Treat papers as leads, never Lean axioms. \
-    Establish the mathematical route, test boundaries and counterexamples, require strict Lean \
-    checks, and record difficulty and routing.";
+pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, call get_decomposition_guide \
+    and check_route_barriers (351-entry frontier failure ledger) to avoid known dead ends. \
+    Call search_toolkit_catalog (with only_importable=true for Lean imports and Schema v2 \
+    filters: family_id/parity_class/shift_regime/representation_kind) for relevant kits and \
+    route barriers. Planners must call validate_parity_promotion before promoting parity \
+    research routes. Use a barrier ID to find related literature when available. Treat papers \
+    as leads, never Lean axioms. Establish the mathematical route, test boundaries and \
+    counterexamples, require strict Lean checks, and record difficulty and routing.";
 
 /// 28 Prover MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
 pub const PROVER_TOOLS: &[&str] = &[

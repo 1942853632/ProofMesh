@@ -137,6 +137,79 @@ runtime envelope. The CI tests build the `10^7` table (three bytes per integer:
 one byte Liouville plus two bytes capped smallest prime factor) and exercise
 the `10^8` block boundaries through `pm_parity_lab::sieve::Tables`.
 
+## Integer-root thresholds and the bridged experiment B (Slice 7)
+
+All `z = floor(N^delta)` thresholds are now computed by
+`pm_parity_lab::sieve::floor_pow_rational(n, num, den)`: a pure-integer binary
+search on `x^den <= n^num` using `u128` arithmetic first and an exact
+limb-vector fallback when either power overflows `u128`. `0.15 = 3/20` and
+`0.25 = 1/4` map exactly through `rational_exponent`, so
+`three_v02_probes_match_python_fixture_reports` passes byte-for-byte on
+Windows GNU as well as Linux. The previous `f64::powf` computed
+`10000^0.25 = 9.999...` on Windows GNU and shifted that `z` from 10 to 9.
+`roughness_exp` values must now be rationals `p/q` in `(0, 0.5)` with
+`q <= 1000`; the bilinear `m_exp` lower window bound uses the same integer
+root, so no `f64::powf` remains in the probe engine.
+
+`pm_parity_lab::probe_bridge` is the real adapter that the Slice 6 baseline
+reported as missing. A `NumericCandidateSpec` couples an operator-grammar
+weight label (`log`, `one_plus_lambda_composite`, `one`, or their sum) and a
+matched rough control (odd support only, `smallest_prime_factor > max(2, z)`)
+with a sign kernel: Liouville, Mobius or low-conductor character reflection at
+shift `s` (`r = N + s - k`), the bilinear `alpha(m) beta(k)` window (`m_exp`
+rational in `[1/4, 1/2]`, weight on `r = N + s - m k`), or a parity-blind
+small-prime false discriminator. Any atom whose weight is zero never enters a
+numerator or denominator; even arguments always get weight zero.
+
+`pm-parity-lab run-experiment-b` executes the full pipeline:
+
+* search split `N in {10000, 10002, 10004, 100000, 100002, 100004}` (residues
+  `0, 2, 4 mod 6` at both scales), all candidates scored, winner chosen by the
+  frozen rule (mean normalized advantage, then pass count, then mean
+  difference, then candidate id);
+* the winner's `config_sha256` is frozen through the same `FrozenHoldout`
+  allow-list used by `--split holdout`, and only then is the holdout table
+  built;
+* holdout split `N in {500000, 500002, 500004, 999996, 999998, 1000000,
+  5000000, 5000002, 5000004}` (all residues at all three scales; the explicit
+  6-divisible samples 500004, 999996 and 5000004 close the `5e5` residue-0 gap
+  left by Slice 6). The runner-up and the small-prime control are evaluated
+  on the same holdout table; holdout is never used for tuning;
+* per row it reports full and endpoint-stripped (`r = 1` and `r = N - 3`
+  removed) candidate/control means, atom counts and masses, threshold
+  `5*sqrt(1/candidate_atom_count + 1/control_atom_count)`, signed difference
+  and `N mod 6` strata, plus endpoint diagnostics;
+* the holdout evaluation is written back into `loop_runner` as
+  `HoldoutGateEvidence`: the gate records the holdout verdict and real
+  numbers, adds `holdout_<verdict>`, `holdout_endpoint_stripped_not_positive`
+  or `holdout_small_prime_control_not_parity_blind` block reasons, and the
+  failure constraints carry the same evidence. `candidate_positive` requires
+  every holdout row to clear its threshold in the candidate>control direction
+  and every endpoint-stripped difference to stay positive; a non-positive or
+  non-improving holdout yields `no_holdout_improvement` or
+  `negative_finding`. Calibration (`injected_signal`) runs are always blocked
+  with `holdout_calibration_injected_signal`, and the dual-sided test proves
+  an injected positive signal is detected while its zero-injection twin is
+  not.
+
+The checked-in production run (ten candidates covering Liouville, Mobius and
+chi3 reflection kernels, both roughness deltas, an odd-unit weight, a combined
+support, a `+2` shift, a bilinear window and the parity-blind small-prime
+control) selects `cand-prime-log-mobius` on the search split (mean normalized
+advantage `0.2332`, mean signed difference `0.03293`, 0/6 rows over threshold)
+and reports `no_holdout_improvement` on holdout (mean difference
+`-0.001897`, 0/9 rows over threshold, endpoint-stripped mean `-0.001897`).
+The small-prime control is `parity_blind` and clears 0 holdout rows. These are
+finite negative findings, not a proof; the raw JSON, JSONL and hashes live in
+the Round-3 evidence directory recorded by the PR.
+
+`run-experiment-b [--out-dir DIR] [--prefix NAME] [--timeout-secs SECS]`
+writes `<prefix>_raw.json`, `<prefix>_canonical.json`,
+`<prefix>_rows.jsonl` and `<prefix>_hashes.txt` (default prefix
+`experiment_b_bridged`). The canonical JSON has sorted keys and floats rounded
+to 9 decimals so its SHA-256 is stable across platforms; the raw JSON/JSONL
+keep the unrounded `f64` values. No field is `null` or `not_evaluated`.
+
 ## Relation to the Blue Linnik peak leaf
 
 The frozen `short2_simultaneous_peaks` version 1 statement requires, for all

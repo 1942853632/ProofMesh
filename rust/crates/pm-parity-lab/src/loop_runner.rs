@@ -142,6 +142,88 @@ pub fn evaluate_dictionary(
 }
 
 #[derive(Clone, Debug)]
+pub struct HoldoutGateEvidence {
+    pub experiment: String,
+    pub winner_candidate_id: String,
+    pub winner_config_sha256: String,
+    pub holdout_verdict: String,
+    pub holdout_rows: usize,
+    pub holdout_pass_count: usize,
+    pub holdout_mean_difference: f64,
+    pub search_mean_difference: f64,
+    pub endpoint_stripped_mean_difference: f64,
+    pub holdout_samples: Vec<u32>,
+    pub small_prime_control_verdict: String,
+    pub calibration_mode: bool,
+}
+
+impl HoldoutGateEvidence {
+    /// A holdout can only lift its block when the bridge froze the winner and
+    /// the blind holdout actually reproduced a true positive without injected
+    /// calibration signal.
+    pub fn blocks_promotion(&self) -> bool {
+        self.holdout_verdict != "candidate_positive" || self.calibration_mode
+    }
+
+    pub fn blocked_reason(&self) -> Option<String> {
+        if self.holdout_verdict == "candidate_positive" {
+            None
+        } else {
+            Some(format!("holdout_{}", self.holdout_verdict))
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::object(vec![
+            ("experiment", Json::String(self.experiment.clone())),
+            (
+                "winner_candidate_id",
+                Json::String(self.winner_candidate_id.clone()),
+            ),
+            (
+                "winner_config_sha256",
+                Json::String(self.winner_config_sha256.clone()),
+            ),
+            (
+                "holdout_verdict",
+                Json::String(self.holdout_verdict.clone()),
+            ),
+            ("holdout_rows", Json::Int(self.holdout_rows as i64)),
+            (
+                "holdout_pass_count",
+                Json::Int(self.holdout_pass_count as i64),
+            ),
+            (
+                "holdout_mean_difference",
+                Json::Float(self.holdout_mean_difference),
+            ),
+            (
+                "search_mean_difference",
+                Json::Float(self.search_mean_difference),
+            ),
+            (
+                "endpoint_stripped_mean_difference",
+                Json::Float(self.endpoint_stripped_mean_difference),
+            ),
+            (
+                "holdout_samples",
+                Json::Array(
+                    self.holdout_samples
+                        .iter()
+                        .map(|value| Json::Int(i64::from(*value)))
+                        .collect(),
+                ),
+            ),
+            (
+                "small_prime_control_verdict",
+                Json::String(self.small_prime_control_verdict.clone()),
+            ),
+            ("calibration_mode", Json::Bool(self.calibration_mode)),
+        ])
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct LoopRequest {
     pub target_name: String,
     pub route_description: String,
@@ -159,6 +241,8 @@ pub struct LoopRequest {
     pub available_rules: Vec<AnalyticRule>,
     pub initial_dictionary: Vec<DictTerm>,
     pub counterexamples: Vec<DictionaryRequirement>,
+    /// Optional real numeric holdout evidence written back by the probe bridge.
+    pub external_holdout: Option<HoldoutGateEvidence>,
 }
 
 impl LoopRequest {
@@ -191,6 +275,7 @@ impl LoopRequest {
                     mask: [1, 0, 0, 0, 0, 0, 0, 0, 0],
                 },
             ],
+            external_holdout: None,
         }
     }
 
@@ -213,6 +298,7 @@ impl LoopRequest {
             available_rules: vec![AnalyticRule::VaughanSplit(2, 3)],
             initial_dictionary: build_dictionary(),
             counterexamples: Vec::new(),
+            external_holdout: None,
         }
     }
 }
@@ -297,6 +383,8 @@ pub struct FailureConstraints {
     pub failure_reasons: Vec<String>,
     pub missing_lemma: Option<String>,
     pub missing_tier: Option<String>,
+    pub holdout_verdict: Option<String>,
+    pub holdout_evidence: Option<HoldoutGateEvidence>,
 }
 
 impl FailureConstraints {
@@ -350,6 +438,20 @@ impl FailureConstraints {
                     .map(|value| Json::String(value.clone()))
                     .unwrap_or(Json::Null),
             ),
+            (
+                "holdout_verdict",
+                self.holdout_verdict
+                    .as_ref()
+                    .map(|value| Json::String(value.clone()))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "holdout_evidence",
+                self.holdout_evidence
+                    .as_ref()
+                    .map(HoldoutGateEvidence::to_json)
+                    .unwrap_or(Json::Null),
+            ),
         ])
     }
 }
@@ -362,6 +464,8 @@ pub struct LoopGateDecision {
     pub barrier_hits: Vec<LedgerHit>,
     pub uniformity_warning: Option<String>,
     pub parity_blind: bool,
+    pub holdout_verdict: Option<String>,
+    pub holdout_evidence: Option<HoldoutGateEvidence>,
 }
 
 impl LoopGateDecision {
@@ -390,6 +494,20 @@ impl LoopGateDecision {
                     .unwrap_or(Json::Null),
             ),
             ("parity_blind", Json::Bool(self.parity_blind)),
+            (
+                "holdout_verdict",
+                self.holdout_verdict
+                    .as_ref()
+                    .map(|value| Json::String(value.clone()))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "holdout_evidence",
+                self.holdout_evidence
+                    .as_ref()
+                    .map(HoldoutGateEvidence::to_json)
+                    .unwrap_or(Json::Null),
+            ),
         ])
     }
 }
@@ -690,6 +808,20 @@ fn gate_for_round(
     if !request.counterexamples.is_empty() && !dictionary.unresolved.is_empty() {
         blocked_reasons.push("dictionary_counterexamples_unresolved".to_string());
     }
+    if let Some(evidence) = &request.external_holdout {
+        if let Some(reason) = evidence.blocked_reason() {
+            blocked_reasons.push(reason);
+        }
+        if evidence.endpoint_stripped_mean_difference <= 0.0 {
+            blocked_reasons.push("holdout_endpoint_stripped_not_positive".to_string());
+        }
+        if evidence.small_prime_control_verdict != "parity_blind" {
+            blocked_reasons.push("holdout_small_prime_control_not_parity_blind".to_string());
+        }
+        if evidence.calibration_mode {
+            blocked_reasons.push("holdout_calibration_injected_signal".to_string());
+        }
+    }
     blocked_reasons.sort();
     blocked_reasons.dedup();
     let tier = if !blocked_reasons.is_empty() {
@@ -716,6 +848,11 @@ fn gate_for_round(
         barrier_hits: ledger_hits.to_vec(),
         uniformity_warning,
         parity_blind,
+        holdout_verdict: request
+            .external_holdout
+            .as_ref()
+            .map(|evidence| evidence.holdout_verdict.clone()),
+        holdout_evidence: request.external_holdout.clone(),
     }
 }
 
@@ -860,6 +997,11 @@ pub fn run_loop(request: &LoopRequest) -> LabResult<LoopReport> {
                     .bottleneck_step
                     .as_ref()
                     .map(|step| step.missing_tier.as_str().to_string()),
+                holdout_verdict: request
+                    .external_holdout
+                    .as_ref()
+                    .map(|evidence| evidence.holdout_verdict.clone()),
+                holdout_evidence: request.external_holdout.clone(),
             })
         };
         let task_proposal = if gate.allowed {

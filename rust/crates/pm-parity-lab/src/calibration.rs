@@ -291,7 +291,7 @@ mod tests {
                 rough.push((
                     delta.to_string(),
                     RoughControl {
-                        z: (n as f64).powf(0.15) as u32,
+                        z: crate::sieve::floor_pow_rational(u64::from(n), 3, 20) as u32,
                         mean: Some(-0.4),
                         mass: 2_000.0,
                         difference: Some(0.5),
