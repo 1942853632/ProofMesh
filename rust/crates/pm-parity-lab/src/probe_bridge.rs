@@ -55,6 +55,22 @@ pub const CALIBRATION_INJECTED_SIGNAL: f64 = 0.25;
 pub const SELECTION_RULE: &str = "frozen before holdout: exclude parity_blind and zero-support candidates; rank eligible candidates by mean normalized_advantage over the six search rows (N in {10000,10002,10004,100000,100002,100004}, residues 0,2,4 mod 6 at both scales), then search_pass_count, then search_mean_difference, then candidate id lexicographically; the rank-1 candidate is the winner and its config_sha256 is frozen before any holdout table is built";
 pub const THRESHOLD_RULE: &str = "row threshold = 5*sqrt(1/candidate_atom_count + 1/control_atom_count), where atoms with zero weight are excluded from counts and masses; normalized_advantage = signed_difference/threshold; pass = signed_difference > threshold; means are 0.0 when mass is zero with support_nonzero=false";
 pub const HOLDOUT_VERDICT_RULE: &str = "candidate_positive iff every one of the nine frozen holdout rows has signed_difference > threshold and every endpoint-stripped difference (r=1 and r=N-3 removed) is positive; otherwise no_holdout_improvement when the holdout mean difference is <= 0 or <= the frozen search mean difference, else negative_finding; parity_blind kernels are reported as parity_blind and are never eligible for selection";
+/// Character-support alignment policy for reflection kernels (#725 R6-1).
+///
+/// For a character reflection kernel `chi_q(N + shift - k)` the candidate
+/// weight and the matched rough control are both restricted to the atoms
+/// `k` (with reflected argument `r = N + shift - k`) that lie in the
+/// character support on *both* sides: `gcd(k, q) = 1` and `gcd(r, q) = 1`.
+/// Before this rule the rough control excluded every multiple of `q` whenever
+/// `z = floor(N^delta) >= q`, while the candidate still counted them, so the
+/// control mean carried a deterministic `-chi_q(N + shift)/(q - 1)` bias
+/// (the documented mod-5 `+0.25/-0.25` artifact).  With the aligned support
+/// the candidate and the control see exactly the same residue classes modulo
+/// `q`; both means share the restricted-character average
+/// `-chi_q(N + shift)/(q - 2)` (or `0` when `q | N + shift`) and the
+/// candidate-minus-control contrast is an O(N^-1/2) fluctuation.  The
+/// per-row audit is reported as `modulus_support_symmetry_ok`.
+pub const CHARACTER_SUPPORT_POLICY: &str = "for ReflectionKernel::Character(q) the candidate weight and the matched rough control are both restricted to atoms k with gcd(k, q) = 1 and gcd(N + shift - k, q) = 1; candidate and control character supports modulo q are identical by construction and modulus_support_symmetry_ok audits that the effective support class sets coincide (vacuously true for non-character kernels)";
 
 /// Numeric semantics of the operator-grammar weight labels used by the bridge.
 ///
@@ -587,6 +603,98 @@ fn reflection_sign(tables: &Tables, kernel: ReflectionKernel, r: u32) -> f64 {
     }
 }
 
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    a
+}
+
+/// Modulus of a character reflection kernel; `None` for every other kernel.
+fn character_support_modulus(kernel: Kernel) -> Option<u32> {
+    match kernel {
+        Kernel::Reflection {
+            kernel: ReflectionKernel::Character(modulus),
+            ..
+        } => Some(modulus),
+        _ => None,
+    }
+}
+
+/// Aligned character support predicate: the weight argument `k` and the
+/// reflected argument `r = N + shift - k` must both be units modulo `q`.
+fn in_character_support(k: u32, r: u32, modulus: u32) -> bool {
+    gcd_u32(k, modulus) == 1 && gcd_u32(r, modulus) == 1
+}
+
+/// Per-row audit of the effective character supports modulo `q`.
+///
+/// The bitsets record which residue classes `k mod q` actually contribute a
+/// non-zero candidate weight / control weight.  `modulus_support_symmetry_ok`
+/// is true when the candidate and control class supports are identical and
+/// non-empty.  Non-character kernels carry no modulus and report `true`.
+#[derive(Clone, Debug, Default)]
+struct CharacterSupportAudit {
+    modulus: Option<u32>,
+    candidate_classes: u16,
+    control_classes: u16,
+}
+
+impl CharacterSupportAudit {
+    fn new(modulus: Option<u32>) -> Self {
+        Self {
+            modulus,
+            candidate_classes: 0,
+            control_classes: 0,
+        }
+    }
+
+    fn record(&mut self, k: u32, candidate_weight: f64, control_weight: f64) {
+        let Some(modulus) = self.modulus else {
+            return;
+        };
+        let class = k % modulus;
+        assert!(
+            class < 16,
+            "character modulus residue class exceeds audit bitset"
+        );
+        if candidate_weight > 0.0 {
+            self.candidate_classes |= 1u16 << class;
+        }
+        if control_weight > 0.0 {
+            self.control_classes |= 1u16 << class;
+        }
+    }
+
+    fn symmetry_ok(&self) -> bool {
+        match self.modulus {
+            None => true,
+            Some(_) => {
+                self.candidate_classes == self.control_classes && self.candidate_classes != 0
+            }
+        }
+    }
+
+    fn classes(mask: u16, modulus: Option<u32>) -> Vec<u32> {
+        let Some(modulus) = modulus else {
+            return Vec::new();
+        };
+        (0..modulus)
+            .filter(|class| mask & (1u16 << class) != 0)
+            .collect()
+    }
+
+    fn candidate_class_list(&self) -> Vec<u32> {
+        Self::classes(self.candidate_classes, self.modulus)
+    }
+
+    fn control_class_list(&self) -> Vec<u32> {
+        Self::classes(self.control_classes, self.modulus)
+    }
+}
+
 fn mean_of(values: &[f64]) -> f64 {
     if values.is_empty() {
         0.0
@@ -661,7 +769,13 @@ impl Accumulator {
         }
     }
 
-    fn into_row(self, n: u32, split: DataSplit, spec: &NumericCandidateSpec) -> CandidateRow {
+    fn into_row(
+        self,
+        n: u32,
+        split: DataSplit,
+        spec: &NumericCandidateSpec,
+        support: &CharacterSupportAudit,
+    ) -> CandidateRow {
         let candidate_mean = ratio(self.candidate_signed, self.candidate_mass);
         let control_mean = ratio(self.control_signed, self.control_mass);
         let signed_difference = candidate_mean - control_mean;
@@ -706,6 +820,10 @@ impl Accumulator {
             stripped_control_mean,
             stripped_difference: stripped_candidate_mean - stripped_control_mean,
             injected_signal: spec.injected_signal,
+            modulus_support_symmetry_ok: support.symmetry_ok(),
+            character_modulus: support.modulus,
+            candidate_character_support: support.candidate_class_list(),
+            control_character_support: support.control_class_list(),
         }
     }
 }
@@ -741,6 +859,15 @@ pub struct CandidateRow {
     pub stripped_control_mean: f64,
     pub stripped_difference: f64,
     pub injected_signal: f64,
+    /// Whether candidate and matched-control character supports modulo the
+    /// kernel's conductor are strictly aligned (true for non-character kernels).
+    pub modulus_support_symmetry_ok: bool,
+    /// Conductor `q` of a `Character(q)` reflection kernel; `None` otherwise.
+    pub character_modulus: Option<u32>,
+    /// Residue classes `k mod q` carrying a non-zero candidate weight.
+    pub candidate_character_support: Vec<u32>,
+    /// Residue classes `k mod q` carrying a non-zero control weight.
+    pub control_character_support: Vec<u32>,
 }
 
 impl CandidateRow {
@@ -752,7 +879,7 @@ impl CandidateRow {
     }
 
     pub fn to_json(&self) -> Json {
-        Json::object(vec![
+        let mut fields = vec![
             ("candidate_id", Json::String(self.candidate_id.clone())),
             ("config_sha256", Json::String(self.config_sha256.clone())),
             ("split", Json::String(self.split_label().to_string())),
@@ -807,7 +934,33 @@ impl CandidateRow {
                 ]),
             ),
             ("injected_signal", Json::Float(self.injected_signal)),
-        ])
+            (
+                "modulus_support_symmetry_ok",
+                Json::Bool(self.modulus_support_symmetry_ok),
+            ),
+            (
+                "candidate_character_support",
+                Json::Array(
+                    self.candidate_character_support
+                        .iter()
+                        .map(|class| Json::Int(i64::from(*class)))
+                        .collect(),
+                ),
+            ),
+            (
+                "control_character_support",
+                Json::Array(
+                    self.control_character_support
+                        .iter()
+                        .map(|class| Json::Int(i64::from(*class)))
+                        .collect(),
+                ),
+            ),
+        ];
+        if let Some(modulus) = self.character_modulus {
+            fields.push(("character_modulus", Json::Int(i64::from(modulus))));
+        }
+        Json::object(fields)
     }
 }
 
@@ -898,6 +1051,8 @@ fn evaluate_row_modes(
     }
     let z = spec.control.threshold_z(n);
     let mut accumulators: Vec<Accumulator> = modes.iter().map(|_| Accumulator::default()).collect();
+    let character_modulus = character_support_modulus(spec.kernel);
+    let mut support_audit = CharacterSupportAudit::new(character_modulus);
     match spec.kernel {
         Kernel::Reflection { kernel, .. } => {
             let mut ticks = 0usize;
@@ -915,6 +1070,16 @@ fn evaluate_row_modes(
                 let endpoint = r == 1 || r == n - 3;
                 let candidate_weight = spec.weight.weight(tables, k);
                 let control_weight = spec.control.weight(tables, k, z);
+                if let Some(modulus) = character_modulus {
+                    // #725 R6-1: align the character support of the
+                    // candidate and its matched rough control.  Atoms with
+                    // q | k or q | r are outside the character support on
+                    // both sides and must not enter either mean.
+                    if !in_character_support(k, r, modulus) {
+                        continue;
+                    }
+                }
+                support_audit.record(k, candidate_weight, control_weight);
                 for (accumulator, reversed) in accumulators.iter_mut().zip(modes) {
                     accumulator.add(
                         candidate_weight,
@@ -1019,7 +1184,7 @@ fn evaluate_row_modes(
     }
     Ok(accumulators
         .into_iter()
-        .map(|accumulator| accumulator.into_row(n, split, spec))
+        .map(|accumulator| accumulator.into_row(n, split, spec, &support_audit))
         .collect())
 }
 
@@ -2069,7 +2234,9 @@ pub fn write_json_artifacts(
 // and one large-scale champion check.
 // ---------------------------------------------------------------------------
 
-pub const EXPERIMENT_C_ENGINE_VERSION: &str = "1.2.0";
+/// Experiment C engine version.  1.2.1 (#725 R6-1) aligns the candidate and
+/// rough-control character supports modulo the reflection kernel conductor.
+pub const EXPERIMENT_C_ENGINE_VERSION: &str = "1.2.1";
 /// Stage 1 search split (mod 6 fully covered, two scales).
 pub const EXPERIMENT_C_SEARCH_N: [u32; 6] = [10_000, 10_002, 10_004, 100_000, 100_002, 100_004];
 /// Stage 2 blind holdout split (mod 6 fully covered, two scales).
@@ -2732,6 +2899,7 @@ pub fn run_experiment_c(
     }
     let mut holdout_entries: Vec<Json> = Vec::new();
     let mut holdout_jsonl_rows: Vec<Json> = Vec::new();
+    let mut holdout_support_diagnostics: Vec<Json> = Vec::new();
     let mut small_prime_control_json = Json::object(vec![("available", Json::Bool(false))]);
     let mut total_holdout_rows = 0usize;
     let mut total_holdout_pass_rows = 0usize;
@@ -2804,6 +2972,64 @@ pub fn run_experiment_c(
             total_holdout_rows += row_count;
             total_holdout_pass_rows += pass_count;
             total_holdout_controls_rows += controls_count;
+            // #725 R6-1: character-support alignment audit for this candidate.
+            let symmetric_rows = rows_json
+                .iter()
+                .filter(|row| {
+                    row.get("modulus_support_symmetry_ok")
+                        .and_then(Json::as_bool)
+                        == Some(true)
+                })
+                .count();
+            let symmetry_ok = symmetric_rows == row_count && row_count > 0;
+            let character_modulus = character_support_modulus(spec.kernel);
+            let row_support = rows_json
+                .iter()
+                .map(|row| {
+                    Json::object(vec![
+                        ("N", row.get("N").cloned().unwrap_or(Json::Null)),
+                        (
+                            "character_modulus",
+                            row.get("character_modulus").cloned().unwrap_or(Json::Null),
+                        ),
+                        (
+                            "candidate_character_support",
+                            row.get("candidate_character_support")
+                                .cloned()
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "control_character_support",
+                            row.get("control_character_support")
+                                .cloned()
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "modulus_support_symmetry_ok",
+                            Json::Bool(
+                                row.get("modulus_support_symmetry_ok")
+                                    .and_then(Json::as_bool)
+                                    == Some(true),
+                            ),
+                        ),
+                    ])
+                })
+                .collect::<Vec<_>>();
+            holdout_support_diagnostics.push(Json::object(vec![
+                ("slot", Json::Int(slot as i64 + 1)),
+                ("id", Json::String(spec.id.clone())),
+                ("family", Json::String(metas[index].family.clone())),
+                (
+                    "character_modulus",
+                    character_modulus
+                        .map(|modulus| Json::Int(i64::from(modulus)))
+                        .unwrap_or(Json::Null),
+                ),
+                ("rows", Json::Int(row_count as i64)),
+                ("symmetric_rows", Json::Int(symmetric_rows as i64)),
+                ("modulus_support_symmetry_ok", Json::Bool(symmetry_ok)),
+                ("row_support", Json::Array(row_support)),
+            ]));
             let mut entry = Json::object(vec![
                 ("slot", Json::Int(slot as i64 + 1)),
                 ("role", Json::String(role.to_string())),
@@ -2838,6 +3064,7 @@ pub fn run_experiment_c(
                     Json::Bool(all_reversal_negative),
                 ),
                 ("all_controls_pass", Json::Bool(all_controls_pass)),
+                ("modulus_support_symmetry_ok", Json::Bool(symmetry_ok)),
                 ("rows", Json::Array(rows_json.clone())),
             ]);
             if role.as_str() == "small_prime_decoy" {
@@ -2897,6 +3124,8 @@ pub fn run_experiment_c(
     let mut large_scale_all_controls = false;
     let mut large_scale_evaluated = false;
     let mut large_scale_limit = 0u32;
+    let mut large_scale_symmetry_ok = true;
+    let mut large_scale_character = false;
     let mut large_scale_json = Json::object(vec![("evaluated", Json::Bool(false))]);
     if let (Some(large_n), Some(&(champion_index, _))) = (config.large_n, selected.first()) {
         let spec = &specs[champion_index];
@@ -2922,6 +3151,8 @@ pub fn run_experiment_c(
             && normal.support_nonzero;
         large_scale_evaluated = true;
         large_scale_all_controls = controls_pass;
+        large_scale_symmetry_ok = normal.modulus_support_symmetry_ok;
+        large_scale_character = normal.character_modulus.is_some();
         let verdict = if spec.parity_blind() {
             "parity_blind"
         } else if controls_pass {
@@ -2940,6 +3171,10 @@ pub fn run_experiment_c(
             ("residue_mod_6", Json::Int(i64::from(large_n % 6))),
             ("verdict", Json::String(verdict.to_string())),
             ("all_controls_pass", Json::Bool(controls_pass)),
+            (
+                "modulus_support_symmetry_ok",
+                Json::Bool(normal.modulus_support_symmetry_ok),
+            ),
             ("signed_difference", Json::Float(normal.signed_difference)),
             (
                 "endpoint_stripped_difference",
@@ -3135,6 +3370,83 @@ pub fn run_experiment_c(
             Json::String(sha256_hex(manifest.as_bytes())),
         ),
     ]);
+    // ---- character-support diagnostics (#725 R6-1) ----
+    let mut rows_checked = 0usize;
+    let mut rows_symmetric = 0usize;
+    let mut character_rows_checked = 0usize;
+    let mut character_rows_symmetric = 0usize;
+    for row in search_rows.iter().flatten() {
+        rows_checked += 1;
+        if row.modulus_support_symmetry_ok {
+            rows_symmetric += 1;
+        }
+        if row.character_modulus.is_some() {
+            character_rows_checked += 1;
+            if row.modulus_support_symmetry_ok {
+                character_rows_symmetric += 1;
+            }
+        }
+    }
+    for entry in &holdout_entries {
+        if let Some(rows) = entry.get("rows").and_then(Json::as_array) {
+            for row in rows {
+                rows_checked += 1;
+                let ok = row
+                    .get("modulus_support_symmetry_ok")
+                    .and_then(Json::as_bool)
+                    == Some(true);
+                if ok {
+                    rows_symmetric += 1;
+                }
+                if row
+                    .get("character_modulus")
+                    .and_then(Json::as_i64)
+                    .is_some()
+                {
+                    character_rows_checked += 1;
+                    if ok {
+                        character_rows_symmetric += 1;
+                    }
+                }
+            }
+        }
+    }
+    if large_scale_evaluated {
+        rows_checked += 1;
+        if large_scale_symmetry_ok {
+            rows_symmetric += 1;
+        }
+        if large_scale_character {
+            character_rows_checked += 1;
+            if large_scale_symmetry_ok {
+                character_rows_symmetric += 1;
+            }
+        }
+    }
+    let diagnostics_json = Json::object(vec![
+        (
+            "modulus_support_symmetry_ok",
+            Json::Bool(rows_checked == rows_symmetric),
+        ),
+        (
+            "character_support_policy",
+            Json::String(CHARACTER_SUPPORT_POLICY.to_string()),
+        ),
+        ("rows_checked", Json::Int(rows_checked as i64)),
+        ("rows_symmetric", Json::Int(rows_symmetric as i64)),
+        (
+            "character_rows_checked",
+            Json::Int(character_rows_checked as i64),
+        ),
+        (
+            "character_rows_symmetric",
+            Json::Int(character_rows_symmetric as i64),
+        ),
+        (
+            "holdout_candidates",
+            Json::Array(holdout_support_diagnostics),
+        ),
+    ]);
     let holdout_json = Json::object(vec![
         ("samples", int_array(&config.holdout_n)),
         (
@@ -3159,6 +3471,7 @@ pub fn run_experiment_c(
         ),
         ("top_k", Json::Array(holdout_entries)),
         ("small_prime_control", small_prime_control_json),
+        ("diagnostics", diagnostics_json.clone()),
         (
             "control_note",
             Json::String(
@@ -3302,6 +3615,7 @@ pub fn run_experiment_c(
             ),
         ),
         ("candidate_generation", generation_json),
+        ("diagnostics", diagnostics_json),
         ("cegis", cegis_json),
         ("funnel", funnel_json),
         ("search", search_json),

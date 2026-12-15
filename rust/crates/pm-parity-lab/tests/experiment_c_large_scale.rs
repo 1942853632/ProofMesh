@@ -10,13 +10,16 @@
 
 use pm_parity_lab::json::Json;
 use pm_parity_lab::probe_bridge::{
-    canonical_report_sha256, canonical_report_view, generate_experiment_c_candidates,
-    run_experiment_c, write_experiment_c_artifacts, ExperimentCConfig, EXPERIMENT_C_HOLDOUT_N,
-    EXPERIMENT_C_LARGE_N, EXPERIMENT_C_MIN_UNIQUE_CANDIDATES, EXPERIMENT_C_SEARCH_N,
-    EXPERIMENT_C_TOP_K, THRESHOLD_MULTIPLIER,
+    canonical_report_sha256, canonical_report_view, evaluate_candidate_row_with_reversal,
+    generate_experiment_c_candidates, run_experiment_c, write_experiment_c_artifacts,
+    ControlProfile, ExperimentCConfig, Kernel, NumericCandidateSpec, ReflectionKernel,
+    WeightProfile, EXPERIMENT_C_HOLDOUT_N, EXPERIMENT_C_LARGE_N,
+    EXPERIMENT_C_MIN_UNIQUE_CANDIDATES, EXPERIMENT_C_SEARCH_N, EXPERIMENT_C_TOP_K,
+    THRESHOLD_MULTIPLIER,
 };
 use pm_parity_lab::sha256::sha256_hex;
-use pm_parity_lab::sieve::Deadline;
+use pm_parity_lab::sieve::{Deadline, Tables};
+use pm_parity_lab::DataSplit;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -62,6 +65,15 @@ fn close(left: f64, right: f64, tolerance: f64, context: &str) {
         (left - right).abs() <= tolerance,
         "{context}: {left} vs {right} (tolerance {tolerance})"
     );
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    a
 }
 
 fn verify_row_arithmetic(row: &Json, split: &str, expected_n: u32) {
@@ -123,6 +135,39 @@ fn verify_row_arithmetic(row: &Json, split: &str, expected_n: u32) {
     );
     assert!(integer(stripped, "endpoint_candidate_atoms_removed") >= 0);
     assert!(integer(stripped, "endpoint_control_atoms_removed") >= 0);
+    // #725 R6-1: character-support alignment audit is carried by every row.
+    assert!(boolean(row, "modulus_support_symmetry_ok"));
+    let character_modulus = row.get("character_modulus").and_then(Json::as_i64);
+    let candidate_support: Vec<i64> = array(row, "candidate_character_support")
+        .iter()
+        .map(|item| item.as_i64().unwrap())
+        .collect();
+    let control_support: Vec<i64> = array(row, "control_character_support")
+        .iter()
+        .map(|item| item.as_i64().unwrap())
+        .collect();
+    match character_modulus {
+        Some(modulus) => {
+            assert!(matches!(modulus, 3 | 4 | 5 | 8));
+            assert!(!candidate_support.is_empty());
+            assert_eq!(
+                candidate_support, control_support,
+                "candidate and control character supports must be identical modulo {modulus}"
+            );
+            for class in &candidate_support {
+                assert!(*class > 0 && *class < modulus);
+                assert_eq!(
+                    gcd_u32(*class as u32, modulus as u32),
+                    1,
+                    "character support class {class} must be a unit modulo {modulus}"
+                );
+            }
+        }
+        None => {
+            assert!(candidate_support.is_empty());
+            assert!(control_support.is_empty());
+        }
+    }
 }
 
 fn verify_reversed_row(row: &Json) {
@@ -165,11 +210,26 @@ fn verify_experiment_c_report(raw: &Json, full_scale: bool) {
         string(raw, "experiment"),
         "C_large_scale_cegis_parity_sieve"
     );
-    assert_eq!(string(raw, "engine_version"), "1.2.0");
+    assert_eq!(string(raw, "engine_version"), "1.2.1");
     assert_eq!(string(raw, "seed"), "725");
     assert_eq!(string(raw, "status"), "complete");
     assert!(!boolean(raw, "calibration_mode"));
     assert_eq!(string(raw, "engine_source_sha256").len(), 64);
+
+    // ---- character-support diagnostics (#725 R6-1) ----
+    let diagnostics = raw.get("diagnostics").unwrap();
+    assert!(boolean(diagnostics, "modulus_support_symmetry_ok"));
+    assert!(string(diagnostics, "character_support_policy").contains("gcd(k, q) = 1"));
+    assert!(integer(diagnostics, "rows_checked") > 0);
+    assert_eq!(
+        integer(diagnostics, "rows_symmetric"),
+        integer(diagnostics, "rows_checked")
+    );
+    assert!(integer(diagnostics, "character_rows_checked") > 0);
+    assert_eq!(
+        integer(diagnostics, "character_rows_symmetric"),
+        integer(diagnostics, "character_rows_checked")
+    );
 
     // ---- candidate generation ----
     let generation = raw.get("candidate_generation").unwrap();
@@ -420,6 +480,18 @@ fn verify_experiment_c_report(raw: &Json, full_scale: bool) {
 
     // ---- blind holdout ----
     let holdout = raw.get("holdout").unwrap();
+    let holdout_diagnostics = holdout.get("diagnostics").unwrap();
+    assert!(boolean(holdout_diagnostics, "modulus_support_symmetry_ok"));
+    let holdout_support_candidates = array(holdout_diagnostics, "holdout_candidates");
+    assert_eq!(holdout_support_candidates.len(), 10);
+    for candidate in holdout_support_candidates {
+        assert!(boolean(candidate, "modulus_support_symmetry_ok"));
+        assert_eq!(
+            integer(candidate, "symmetric_rows"),
+            integer(candidate, "rows")
+        );
+        assert_eq!(array(candidate, "row_support").len(), 6);
+    }
     let holdout_samples: Vec<u32> = array(holdout, "samples")
         .iter()
         .map(|item| item.as_i64().unwrap() as u32)
@@ -873,5 +945,150 @@ fn experiment_c_cli_rejects_bad_arguments() {
     ] {
         let output = Command::new(exe).args(&args).output().unwrap();
         assert!(!output.status.success(), "args {args:?} must fail closed");
+    }
+}
+
+/// #725 R6-1 regression: the old Experiment C champion
+/// `expc-4ce75be1224dda86` (weight `one`, control `rough_odd_unit_1/4`,
+/// kernel `chi5(r)` with shift 2) produced signed differences of `-0.25` at
+/// `N = 5,000,000 / 10,000,000` and `+0.25` elsewhere, because the rough
+/// control atoms were never divisible by 5 while the candidate atoms were.
+/// After character-support alignment both means share the restricted-character
+/// average `-chi5(N + 2) / 3` and the contrast is an O(N^-1/2) fluctuation.
+#[test]
+fn mod5_character_control_artifact_eliminated() {
+    let spec = NumericCandidateSpec::new(
+        "expc-4ce75be1224dda86",
+        WeightProfile::OddUnit,
+        ControlProfile::RoughOddUnit {
+            delta_num: 1,
+            delta_den: 4,
+        },
+        Kernel::Reflection {
+            kernel: ReflectionKernel::Character(5),
+            shift: 2,
+        },
+    );
+    spec.validate().unwrap();
+    // The candidate configuration (and therefore its identity) is unchanged
+    // by the control-support fix; only the evaluated support is aligned.
+    assert_eq!(&spec.config_sha256()[..16], "3f99de41529a3734");
+    assert_eq!(spec.id, "expc-4ce75be1224dda86");
+
+    let tables = Tables::build(10_000_010, &Deadline::none()).unwrap();
+    let mut divisible_by_5_rows = 0usize;
+    let mut max_abs_difference = 0.0f64;
+    for n in [
+        5_000_000u32,
+        5_000_002,
+        5_000_004,
+        10_000_000,
+        10_000_002,
+        10_000_004,
+    ] {
+        let (normal, reversed) = evaluate_candidate_row_with_reversal(
+            &tables,
+            &spec,
+            n,
+            DataSplit::Holdout,
+            &Deadline::none(),
+        )
+        .unwrap();
+
+        // --- strictly aligned character support modulo 5 ---
+        assert!(normal.modulus_support_symmetry_ok, "N={n} normal");
+        assert!(reversed.modulus_support_symmetry_ok, "N={n} reversed");
+        assert_eq!(normal.character_modulus, Some(5));
+        assert_eq!(reversed.character_modulus, Some(5));
+        assert_eq!(
+            normal.candidate_character_support, normal.control_character_support,
+            "candidate and control supports must coincide at N={n}"
+        );
+        let mut expected_support: Vec<u32> =
+            (1..5u32).filter(|class| (n + 2) % 5 != *class).collect();
+        expected_support.sort_unstable();
+        assert_eq!(
+            normal.candidate_character_support, expected_support,
+            "support classes mod 5 at N={n}"
+        );
+
+        // --- the old deterministic ±0.25 contrast is gone ---
+        let difference = normal.signed_difference;
+        let threshold = normal.threshold;
+        assert!(
+            difference.abs() < threshold,
+            "N={n}: residual |{difference}| must stay below threshold {threshold}"
+        );
+        assert!(
+            difference.abs() < 0.02,
+            "N={n}: residual |{difference}| must be O(N^-1/2), far below the old 0.25 artifact"
+        );
+        max_abs_difference = max_abs_difference.max(difference.abs());
+        if n % 5 == 0 {
+            divisible_by_5_rows += 1;
+            // These are exactly the rows that used to give -0.25.
+            assert!(
+                difference > -0.02,
+                "N={n}: mod-5 row must not reproduce the old -0.25 artifact"
+            );
+        } else {
+            // These rows used to give +0.25.
+            assert!(
+                difference < 0.02,
+                "N={n}: non-mod-5 row must not reproduce the old +0.25 artifact"
+            );
+        }
+        assert!(
+            (difference - chi5_of(n + 2) / 4.0).abs() > 0.1,
+            "N={n}: legacy control contrast chi5(N+2)/4 must not reappear"
+        );
+
+        // --- both means carry the shared restricted-character average ---
+        // mean of chi5 over the three surviving classes mod 5 is -chi5(N+2)/3.
+        let shared_mean = -chi5_of(n + 2) / 3.0;
+        assert!(
+            (normal.candidate_mean - shared_mean).abs() < 0.01,
+            "N={n}: candidate mean {} vs shared restricted mean {shared_mean}",
+            normal.candidate_mean
+        );
+        assert!(
+            (normal.control_mean - shared_mean).abs() < 0.01,
+            "N={n}: control mean {} vs shared restricted mean {shared_mean}",
+            normal.control_mean
+        );
+
+        // --- Liouville reversal still negates the contrast exactly ---
+        close(
+            reversed.signed_difference + difference,
+            0.0,
+            1e-8,
+            "reversal identity",
+        );
+        close(
+            reversed.candidate_mean + normal.candidate_mean,
+            0.0,
+            1e-8,
+            "reversed candidate mean",
+        );
+        close(
+            reversed.control_mean + normal.control_mean,
+            0.0,
+            1e-8,
+            "reversed control mean",
+        );
+        assert!(normal.support_nonzero);
+    }
+    assert_eq!(divisible_by_5_rows, 2);
+    assert!(
+        max_abs_difference < 0.02,
+        "largest residual |difference| was {max_abs_difference}"
+    );
+}
+
+fn chi5_of(value: u32) -> f64 {
+    match value % 5 {
+        1 | 4 => 1.0,
+        2 | 3 => -1.0,
+        _ => 0.0,
     }
 }

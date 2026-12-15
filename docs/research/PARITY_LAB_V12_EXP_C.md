@@ -476,3 +476,144 @@ the Round 5 evidence directory for the local logs.
 * The negative sweep at seed 725 is a statement about this candidate grid and
   these frozen samples only. The character-kernel +0.25 rows are documented as
   a mod-5 control artifact and are not promoted.
+
+## 9. R6-1 correction (engine 1.2.1): character-support alignment
+
+> Sections 4-6 above document the Round 5 run with engine `1.2.0`. The
+> character-kernel rows in §4.2-4.6 are superseded by the corrected run below;
+> the historical numbers remain as recorded and are not promoted.
+
+### 9.1 Root cause of the mod-5 artifact
+
+For a character reflection kernel `chi_q(N + shift - k)` the old rough control
+kept only atoms `k` with `spf(k) > z = floor(N^delta)`. At the search and
+holdout scales `z >= 5`, so every control atom was coprime to 5: the residue
+class `k == 0 (mod q)` was missing from the control while the candidate weight
+`one` still included it. The candidate mean over all five classes mod 5 is `0`
+(non-principal character sums cancel), whereas the control mean over the four
+non-zero classes is `-chi5(N + 2) / 4`. Hence the signed difference was exactly
+`chi5(N + 2) / 4`: `-0.25` when `5 | (N + 2)` (in particular `N = 5,000,000`
+and `N = 10,000,000`) and `+0.25` otherwise. The old champion
+`expc-4ce75be1224dda86` (`one`, `rough_odd_unit_1/4`, `chi5(r)`, shift 2)
+matched this formula to six decimals, and the Liouville reversal only negated
+the signs, so it could not detect the bias. The same asymmetry existed for
+moduli 3 and 5 whenever the candidate weight support included multiples of `q`.
+
+### 9.2 Fix
+
+For `ReflectionKernel::Character(q)` the candidate weight and the matched rough
+control are now both restricted to atoms `k` with
+`gcd(k, q) = 1` **and** `gcd(N + shift - k, q) = 1` (the character support on
+both the weight argument and the reflected argument). Both sides see the same
+residue classes mod `q`; the shared restricted-character average is
+`-chi_q(N + shift) / (q - 2)` (for `q = 5` and `q ∤ N + 2`: `±1/3`), and the
+candidate-minus-control contrast has no deterministic mod-`q` bias. Candidate
+ids and `config_sha256` are unchanged by the fix.
+
+New audit fields in `probe_bridge`:
+
+* per row: `modulus_support_symmetry_ok: bool`, optional `character_modulus`,
+  `candidate_character_support: Vec<u32>`, `control_character_support: Vec<u32>`;
+  the flag is true iff the candidate and control residue-class supports mod `q`
+  are identical and non-empty (vacuously true for non-character kernels);
+* Experiment C: top-level `diagnostics.modulus_support_symmetry_ok`,
+  `diagnostics.character_support_policy`, row counts, and
+  `holdout.diagnostics` with per-candidate `row_support` audits.
+
+`EXPERIMENT_C_ENGINE_VERSION` is now `1.2.1`; `modulus_support_symmetry_ok`
+is `true` for all 4,597 evaluated rows (4,536 search rows + 60 holdout rows +
+1 large-scale row), including all 582 character-kernel rows.
+
+### 9.3 Before / after on the frozen holdout N
+
+The four Round 5 Top `reflection_character` candidates were re-evaluated with
+the identical specification, id and `config_sha256` on
+`N in {5,000,000, 5,000,002, 5,000,004, 10,000,000, 10,000,002, 10,000,004}`:
+
+| Candidate (weight, control) | old holdout mean | old pass | new holdout mean | new pass | old search mean | new search mean |
+|---|---|---|---|---|---|---|
+| `expc-4ce75be1224dda86` (`one`, `rough_odd_unit_1/4`) | +0.083333422 | 4/6 | -0.000001303 | 0/6 | +0.083093745 | -0.000316239 |
+| `expc-e052967dad05e5be` (`one`, `rough_odd_unit_3/20`) | +0.083333121 | 4/6 | -0.000000281 | 0/6 | +0.041649619 | -0.000020370 |
+| `expc-7fa80421c7d91c9e` (`one_plus_lambda_composite`, `rough_lambda_plus_composite_1/4`) | +0.083586835 | 4/6 | -0.000088297 | 0/6 | +0.085229648 | -0.004211049 |
+| `expc-77ac3b965e6a2215` (`one_plus_lambda_composite`, `rough_lambda_plus_composite_3/20`) | +0.083609316 | 4/6 | -0.000049568 | 0/6 | +0.036880993 | -0.002454522 |
+
+Old champion per row (candidate / control / signed difference):
+
+| N | old candidate mean | old control mean | old diff | new candidate mean | new control mean | new diff | new threshold | new pass |
+|---|---|---|---|---|---|---|---|---|
+| 5,000,000 | -0.000000 | 0.249986 | -0.249986 | 0.333333 | 0.333319 | +0.000014 | 0.008046 | false |
+| 5,000,002 | 0.000000 | -0.250001 | +0.250001 | -0.333333 | -0.333336 | +0.000003 | 0.008046 | false |
+| 5,000,004 | -0.000000 | -0.249990 | +0.249989 | -0.333334 | -0.333314 | -0.000020 | 0.008046 | false |
+| 10,000,000 | -0.000000 | 0.250004 | -0.250005 | 0.333333 | 0.333339 | -0.000005 | 0.005730 | false |
+| 10,000,002 | 0.000000 | -0.250000 | +0.250000 | -0.333333 | -0.333333 | -0.000001 | 0.005730 | false |
+| 10,000,004 | -0.000000 | -0.250001 | +0.250001 | -0.333334 | -0.333335 | +0.000002 | 0.005730 | false |
+
+Across all 24 re-evaluated holdout rows the largest `|signed_difference|` is
+`0.000338775`, versus the old `±0.25` artifact, and all rows carry
+`modulus_support_symmetry_ok = true`. The deterministic `±1/3` in both means is
+the shared restricted-character average, not a candidate-vs-control contrast.
+
+### 9.4 Corrected full run (seed 725, engine 1.2.1)
+
+Funnel: 756 raw -> 756 unique -> 708 eligible; 4,536 search rows; Top-10
+frozen; 60 holdout rows; 16 pass the threshold and 16 clear all controls;
+`holdout_positive_candidates = 0`; large-scale `N = 50,000,000` evaluated,
+`large_scale_confirmed = false`. The corrected champion is
+`expc-e03d9039bf82b073` (`bilinear_liouville_one`, weight `one`, control
+`rough_odd_unit_1/4`), holdout mean `+0.001915574`, pass rows 3/6, verdict
+`no_holdout_improvement`; its large-scale signed difference is `-0.055147226`.
+The four old character candidates drop to search ranks 430 / 408 / 585 / 534
+and are no longer in the Top-10. One character candidate remains in the
+corrected Top-10: slot 7 `expc-344dcfec28f1028e` (`reflection_character`,
+modulus 8, shift 2, weight `log`), holdout mean `+0.000245971`, pass rows 0/6,
+`modulus_support_symmetry_ok = true`.
+
+| Slot | Role | Id | Family | Verdict | Holdout mean | Pass rows |
+|---|---|---|---|---|---|---|
+| 1 | champion | `expc-e03d9039bf82b073` | bilinear_liouville_one | no_holdout_improvement | +0.001915574 | 3/6 |
+| 2 | runner_up | `expc-fbe41f46b9accb5c` | bilinear_liouville_one | no_holdout_improvement | +0.000220182 | 2/6 |
+| 3 | cross family | `expc-b6a5e8c5860634db` | reflection_mobius | no_holdout_improvement | +0.000108439 | 0/6 |
+| 4 | cross family | `expc-6916b80459d9dd0c` | bilinear_liouville_liouville | no_holdout_improvement | -0.000620204 | 0/6 |
+| 5 | cross family | `expc-c819a997d28f18d9` | reflection_liouville | no_holdout_improvement | +0.000412773 | 0/6 |
+| 6 | cross family | `expc-51e90fa751ac8481` | bilinear_mod3_liouville | no_holdout_improvement | -0.001193075 | 0/6 |
+| 7 | cross family | `expc-344dcfec28f1028e` | reflection_character | no_holdout_improvement | +0.000245971 | 0/6 |
+| 8 | rank_fill | `expc-490dbc68ac96f273` | bilinear_liouville_one | no_holdout_improvement | -0.000034245 | 3/6 |
+| 9 | rank_fill | `expc-c373934683c11a67` | bilinear_liouville_one | no_holdout_improvement | -0.000726330 | 2/6 |
+| 10 | small_prime_decoy | `expc-8c17ef3f2a58c1d6` | small_prime_pseudo | parity_blind | +1.168831400 | 6/6 |
+
+Corrected artifacts (schema unchanged, seed 725):
+
+| File | Bytes | SHA-256 |
+|---|---|---|
+| `experiment_c_raw.json` | 8,687,870 | `bc78efc85575af8e6e9f9ca884c47c7c5481f5ed74da56e8a1dadb89dcb874fb` |
+| `experiment_c_canonical.json` | 5,473,835 | `4c431c9cd3cda1adf399d17399e8ce863f00f85e705450399261825785253ccb` |
+| `experiment_c_rows.jsonl` | 4,808,589 | `a77e914424682e625090ee1ee0c72bd770e0584d8ab091be674ab7f577ef0ea1` |
+
+Recorded timings (raw JSON only, Windows GNU): CEGIS 47.2 ms, candidate
+generation 11.0 ms, Stage 1 2,669.0 ms, Stage 2 7,623.1 ms, large-scale
+2,043.5 ms, total 12,469.0 ms. The local evidence directory also carries the
+direct before/after re-evaluation log and the markdown comparison table
+(`r6_mod5_fix_before_after.md`).
+
+### 9.5 Tests and validation
+
+* New regression test `experiment_c_large_scale.rs::mod5_character_control_artifact_eliminated`:
+  reconstructs the old champion spec, asserts its `config_sha256` prefix is
+  still `3f99de41529a3734`, evaluates the six frozen holdout N, and requires
+  `modulus_support_symmetry_ok = true`, identical candidate/control support
+  classes (`(Z/5)^*` minus `(N + 2) mod 5`), `|signed_difference| < threshold`
+  and `< 0.02`, both means within `0.01` of the shared restricted average
+  `-chi5(N + 2) / 3`, the legacy contrast `chi5(N + 2) / 4` to be absent by
+  more than `0.1`, and the Liouville-reversal identity to `1e-8`.
+* `verify_experiment_c_report` additionally checks `engine_version = 1.2.1`,
+  the top-level and holdout `modulus_support_symmetry_ok` diagnostics, and the
+  per-row support audit (identical candidate/control class sets, unit classes
+  modulo `q`).
+* No existing assertion was removed or weakened. Experiment B integration tests
+  still pass: the candidate/control algebra is unchanged for non-character
+  kernels, and `character_modulus` is omitted (not null) for non-character
+  rows so the Experiment B no-null invariant is preserved.
+* `cargo fmt --all -- --check`, `cargo clippy -p pm-parity-lab -p pm-service
+  --all-targets --offline -- -D warnings`, `cargo test -p pm-parity-lab -p
+  pm-service --offline` and `cargo check --workspace --all-targets --offline`
+  were run against the correction (local logs in the R6 evidence directory).
