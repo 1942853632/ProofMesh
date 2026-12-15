@@ -4,6 +4,7 @@
 //! single candidate runs, batch runs with an `index.json`, pinned toolkit
 //! catalog export, and a segmented-sieve benchmark command.
 
+use pm_parity_lab::benchmarks_v11::write_v11_benchmark_artifacts;
 use pm_parity_lab::calibration::{validate_split_config, FrozenHoldout};
 use pm_parity_lab::json::Json;
 use pm_parity_lab::loop_runner::{run_loop, LoopRequest};
@@ -33,6 +34,7 @@ USAGE:
   pm-parity-lab bench [--n <LIMIT>] [--max-n <LIMIT>] [--timeout-secs <SECS>]
   pm-parity-lab run-loop [--profile <reflection|success>] [--rounds <N>] [--budget <N>]
   pm-parity-lab run-experiment-b [--out-dir <DIR>] [--prefix <NAME>] [--timeout-secs <SECS>]
+  pm-parity-lab run-v11-benchmarks --seed <u64> --out-dir <DIR>
 
 FLAGS:
   --out <FILE>             write deterministic JSON report
@@ -57,6 +59,10 @@ freezes its config_sha256, then an independent holdout split (N in
 evaluated.  With --out-dir it writes <prefix>_raw.json, <prefix>_canonical.json,
 <prefix>_rows.jsonl and <prefix>_hashes.txt (default prefix experiment_b_bridged);
 otherwise the raw JSON is printed.
+
+run-v11-benchmarks runs the four engine-v1.1 known-answer benchmarks plus the
+>=1e5 candidate throughput enumeration and writes r4_v11_benchmarks_raw.json,
+r4_v11_benchmarks_canonical.json and r4_v11_benchmarks_hashes.txt into DIR.
 ";
 
 #[derive(Debug)]
@@ -743,6 +749,50 @@ fn run_experiment_b_cli(args: &[String]) -> LabResult<()> {
     Ok(())
 }
 
+fn run_v11_benchmarks_cli(args: &[String]) -> LabResult<()> {
+    let mut seed: Option<u64> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let mut value = || -> LabResult<String> {
+            index += 1;
+            args.get(index)
+                .cloned()
+                .ok_or_else(|| LabError::Invalid(format!("{flag} requires a value")))
+        };
+        match flag {
+            "--seed" => {
+                let raw = value()?;
+                seed = Some(raw.parse::<u64>().map_err(|_| {
+                    LabError::Invalid(format!("seed must be an unsigned 64-bit integer: {raw}"))
+                })?);
+            }
+            "--out-dir" => out_dir = Some(PathBuf::from(value()?)),
+            other => {
+                return Err(LabError::Invalid(format!(
+                    "unknown run-v11-benchmarks flag {other}"
+                )))
+            }
+        }
+        index += 1;
+    }
+    let seed =
+        seed.ok_or_else(|| LabError::Invalid("run-v11-benchmarks requires --seed <u64>".into()))?;
+    let out_dir = out_dir
+        .ok_or_else(|| LabError::Invalid("run-v11-benchmarks requires --out-dir <dir>".into()))?;
+    let artifacts = write_v11_benchmark_artifacts(&out_dir, seed)?;
+    let mut summary = artifacts.summary_json();
+    summary.set("out_dir", Json::String(out_dir.display().to_string()));
+    println!("{}", summary.to_pretty_sorted_string());
+    if !artifacts.all_passed {
+        return Err(LabError::Invalid(
+            "v1.1 benchmark suite reported a failing benchmark".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn run() -> LabResult<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -753,6 +803,7 @@ fn run() -> LabResult<()> {
         "bench" => return run_bench(&args[1..]),
         "run-loop" => return run_loop_cli(&args[1..]),
         "run-experiment-b" => return run_experiment_b_cli(&args[1..]),
+        "run-v11-benchmarks" => return run_v11_benchmarks_cli(&args[1..]),
         "run" => {
             let options = parse_options(&args[1..])?;
             if options.batch_dir.is_some() {

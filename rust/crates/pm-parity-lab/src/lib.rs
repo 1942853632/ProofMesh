@@ -4,6 +4,7 @@
 //! probes, calibration/split controls, and strict provenance digests.  It has
 //! no Python, network, database, or Host coupling.
 
+pub mod benchmarks_v11;
 pub mod calibration;
 pub mod dual_rep;
 pub mod harman_opt;
