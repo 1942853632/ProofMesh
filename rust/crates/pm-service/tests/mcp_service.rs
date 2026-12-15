@@ -4253,3 +4253,30 @@ async fn validate_parity_promotion_blocks_r2_hollow_and_insufficient_evidence_wi
         assert_eq!(rejected["result"]["isError"], true);
     }
 }
+
+#[tokio::test]
+async fn r4_initialize_guidance_advertises_barrier_import_and_promotion_workflow() {
+    let svc = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
+    for role in ["prover", "planner", "admin"] {
+        let session = McpSession::from_auth(auth_for("r4-user", role));
+        let init = unwrap_reply(
+            svc.dispatch(
+                &session,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "init-r4",
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25"}
+                }),
+                100.0,
+            )
+            .await,
+        );
+        let instructions = init["result"]["instructions"]
+            .as_str()
+            .expect("initialize instructions");
+        assert!(instructions.contains("check_route_barriers"), "{role}");
+        assert!(instructions.contains("only_importable=true"), "{role}");
+        assert!(instructions.contains("validate_parity_promotion"), "{role}");
+    }
+}

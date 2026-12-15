@@ -7,13 +7,25 @@ toolkit=../goldbach-grh-circle-toolkit
 revision=$(git -C "$toolkit" rev-parse 'HEAD^{commit}')
 cargo run --locked --manifest-path rust/Cargo.toml -p pm-service --example toolkit_snapshot -- \
   --toolkit-dir "$toolkit" --revision "$revision" \
-  --source-repo https://github.com/Crescent12138/goldbach-grh-circle-toolkit \
+  --source-repo https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit \
   --out /srv/proofmesh/toolkit-catalog.json
 ```
 
 `dev` 分支已合入 [#673](https://github.com/ProofMesh-org/ProofMesh/pull/673)（文献条目支持）与 [#677](https://github.com/ProofMesh-org/ProofMesh/pull/677)（`search_verified_lemmas`）。如需兼容尚未包含 `#673` 的旧版 Host，可显式加 `--without-literature` 生成两类快照。生成器在进程内直接调用生产加载器 `ToolkitCatalog::from_json_str` 完成全量校验，失败时报错并保留上一个文件。
 
 可将生成步骤交给部署侧定时任务，例如每三小时先 fetch 经批准的上游分支，解析完整提交 SHA，再从该提交生成文件。对比上次成功部署的 SHA，未变化时跳过。只有校验和原子替换成功后，才滚动重启设置了 `PROOFMESH_TOOLKIT_CATALOG=/srv/proofmesh/toolkit-catalog.json` 的 Host。
+
+## 已合入的 parity 工具库（main@cf8654a）
+
+当前 Schema v2 快照从工具库 `main@cf8654ab20f1d8a3180a2a84d544f8990fc24f5f` 生成，共 1179 条（552 kit / 413 barrier / 214 literature），其中三套 parity 核心库均已合入并可通过 `only_importable=true` 精确检索：
+
+| 工具库 | 合并 PR / SHA | Stage | Symbols | 关键内容 |
+| --- | --- | --- | --- | --- |
+| `VaughanHeathBrownKitCore` | #777 / `a480ff67ef8a6d210ed0222decedc6a059b896da` | `verify` | 15 | Vaughan identity、有限和分解、Type I/II 双重和重索引 |
+| `LargeSieveDispersionKitCore` | #780 / `3565d1f7fdff99dd9381c9bf1176b5cde9756c31` | `harmonic` | 12 | L² 对偶、Schur test、Halász–Montgomery 大值、双线性色散 |
+| `ReflectedCorrelationKitCore` | #781 / `cf8654ab20f1d8a3180a2a84d544f8990fc24f5f` | `explicit-bounds` | 33 | 反射对称、模 6 分块、gcd 分片/Möbius 展开、离散 Abel |
+
+三套库的模块均为最小精准 Mathlib 导入、无 `sorry`/自定义 `axiom`/`native_decide`/GRH，`#print axioms` 仅为 `[propext, Classical.choice, Quot.sound]`。实测 `ToolkitCatalog::search` 对三套库各返回 1 条精确命中（`reuse_mode=reference_or_request_import`，0 barrier hits）；`only_importable=true` 的宽查询（Vaughan / sieve / reflected / parity / Möbius / zeta）只返回 kit，零 `research_reference` / `literature_caveated` / `barrier_warning` 泄漏。MCP `initialize` 的 `DECOMPOSITION_GUIDANCE` 已要求先调用 `check_route_barriers`、检索时使用 `only_importable=true`、晋升前调用 `validate_parity_promotion`，并由 `pm-service/tests/mcp_service.rs` 的初始化握手指令回归测试锁定。
 
 ## Planner 复核路线
 
