@@ -47,6 +47,31 @@ pub(crate) fn input_schema(name: &str) -> Value {
         "review_count_counterexample" => {
             json!({"node_id":{"type":"string","minLength":1},"failure_id":{"type":"integer","minimum":1},"decision":{"type":"string","enum":["confirm","dismiss"]},"review_note":{"type":"string","minLength":1,"maxLength":2048}})
         }
+        "search_toolkit_catalog" => json!({
+            "query":{"type":"string","minLength":1,"maxLength":256},
+            "task_id":{"type":"string","minLength":1,"maxLength":512},
+            "kind":{"type":"string","enum":["kit","barrier","literature","research"]},
+            "stage":{"type":"string","minLength":1,"maxLength":128},
+            "only_importable":{"type":"boolean","default":false},
+            "limit":{"type":"integer","minimum":1,"maximum":20,"default":5},
+            "offset":{"type":"integer","minimum":0,"default":0},
+            "family_id":{"type":"string","minLength":1,"maxLength":128},
+            "parity_class":{"type":"string","enum":super::promotion_gate::PARITY_CLASSES},
+            "shift_regime":{"type":"string","enum":super::promotion_gate::SHIFT_REGIMES},
+            "representation_kind":{"type":"string","enum":super::promotion_gate::REPRESENTATION_KINDS},
+            "target_shift_regime":{"type":"string","enum":super::promotion_gate::SHIFT_REGIMES},
+        }),
+        "check_route_barriers" => json!({
+            "route_description":{"type":"string","minLength":1,"maxLength":4096},
+            "route_id":{"type":"string","minLength":1,"maxLength":128},
+            "parity_class":{"type":"string","enum":super::promotion_gate::PARITY_CLASSES},
+            "shift_regime":{"type":"string","enum":super::promotion_gate::SHIFT_REGIMES},
+        }),
+        "validate_parity_promotion" => json!({
+            "candidate":{"description":"Promotion candidate JSON object, or its JSON text as a string.","anyOf":[{"type":"object"},{"type":"string","minLength":1,"maxLength":65536}]},
+            "candidate_json":{"type":"string","minLength":1,"maxLength":65536},
+            "active_task_family_ids":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"maxItems":256},
+        }),
         _ => json!({}),
     };
     let mut schema = json!({"type":"object","properties":properties});
@@ -61,9 +86,22 @@ pub(crate) fn input_schema(name: &str) -> Value {
         "review_count_counterexample" => {
             json!(["node_id", "failure_id", "decision", "review_note"])
         }
+        "search_toolkit_catalog" => json!(["query"]),
         _ => json!([]),
     };
     schema["required"] = required;
+    if name == "check_route_barriers" {
+        schema["anyOf"] = json!([
+            {"required": ["route_description"]},
+            {"required": ["route_id"]},
+        ]);
+    }
+    if name == "validate_parity_promotion" {
+        schema["anyOf"] = json!([
+            {"required": ["candidate"]},
+            {"required": ["candidate_json"]},
+        ]);
+    }
     schema
 }
 

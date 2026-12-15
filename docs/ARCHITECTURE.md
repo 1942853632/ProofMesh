@@ -50,7 +50,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 
 ## MCP 工具
 
-`tools/list` 按身份与 Host 配置列出可用工具。开启 `--allow-agent-approve-replan` 后，Planner 和 Admin 还可发现 `review_replan_proposal`。Prover、Planner 和 Admin 可读取全局智能体公告并确认送达。Admin 另可使用 `publish_global_notice` 和 `revoke_global_notice` 管理公告与调度。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
+`tools/list` 按身份与 Host 配置列出可用工具。开启 `--allow-agent-approve-replan` 后，Planner 和 Admin 还可发现 `review_replan_proposal`。Prover、Planner 和 Admin 可读取全局智能体公告并确认送达。Admin 另可使用 `publish_global_notice` 和 `revoke_global_notice` 管理公告与调度。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。`check_route_barriers` 对所有已认证角色开放（含 Prover 实例凭据，只读）；`validate_parity_promotion` 仅 Planner / Admin 可调，Prover 调用返回 `-32003`（`planner role required`），实例凭据同样被拒绝。
 
 | 工具 | 输入与返回值 |
 | --- | --- |
@@ -61,6 +61,7 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 | `list_failure_history` | 显式只读检索任务内保留的失败经验，可按 `node_id, version, failure_class, strategy_fingerprint` 精确过滤；`limit` 为 1–50，`before_id` 向旧记录翻页。 |
 | `get_allowed_import_signatures` | 输入 `task_id`，可选 `module_name, offset`。返回该题已登记扩展库的公开声明名和类型，按模块和声明名排序。 |
 | `search_task_imports` | 输入 `task_id, query`，可选 `limit`（1–20，默认 5）、`module_prefix` 和 `offset`。`query` 最长 256 个 UTF-8 字节。在本题已登记导入中检索并排除题目自身模块，返回模块、声明名、类型和索引提供的可选元数据。依次优先匹配完整名称或点分后缀、名称片段、类型片段、全部查询词；同档按模块名和声明名排序。 |
+| `check_route_barriers` | 只读路线壁垒雷达（所有已认证角色）。输入 `route_description`（≤4096 字节）或 `route_id`（至少一个），可选 `parity_class, shift_regime`。用共享失败总账的精确 ID / 整词 / parity-shift 作用域匹配器返回 `red_flag`、`barrier_hits`（仅 `FALSE`/`BARRIER` 条目，标红且 blocking）、`filtered_out_by_scope`、`ledger_pinned_commit` 与 `ledger_snapshot_sha256`。不写任何状态。 |
 | `list_open_nodes` | 输入 `task_id`。返回可认领节点列表，含标识、父节点、命题及状态。 |
 | `propose_replan` | 提交经 Lean L1 检查的替换胶水与 1–8 个保留/新增子节点，交给 Planner 审批。 |
 | `list_replan_proposals` | 列出任务的重新拆分提案，可按审批状态过滤。 |
@@ -94,6 +95,7 @@ Planner 可直接用 MCP 完成整个任务：
 | `get_merged_proof` | 读取合并状态、单文件 Lean 证明或拼装诊断。 |
 | `get_leaderboard` | 跨任务成员排名、模型和客户端汇总、总分及公式。 |
 | `get_task_credits` | 读取当前树的贡献计数和 Markdown 鸣谢。 |
+| `validate_parity_promotion` | 只读晋升校验（仅 Planner / Admin）。输入候选 JSON（`candidate` 对象/字符串或 `candidate_json` 字符串，≤64 KiB），可选 `active_task_family_ids`。执行共享的 `parse_promotion_candidate` + `evaluate_promotion_candidate`：返回 `promoted`、`tier`、`rejection_codes`（机器可读）、`blocked_reasons`、`barrier_hits` 与 `uniformity_warning`。R2 空心归约（`unisolated_r2_missing_input`、`blocking_barrier_hits`）与 `InsufficientEvidence`（`insufficient_evidence_missing_input`）一律 `promoted:false`；该工具从不写入或自动晋升。 |
 | `run_red_team_audit` | 确定性红队审计：冻结陈述一致性、重复/自相似拆分、缺失或未使用的胶水、依赖环与已存证明卫生；可审计拟议拆解而不写树，只读。 |
 | `get_metacognition_report` | 读取确定性元认知监控器（需 Host 以 `PROOFMESH_RUST_METACOGNITION` 开启，默认关闭；关闭时返回 `enabled:false`）（`detail=summary` 只返回汇总与建议动作，`full` 附带逐节点证据）：`[meta]` 预测、同族重复、跨家族卡死、过期租约、重拆次数；只含枚举与计数，不含同伴原文。 |
 | `reflect_route` | 面向 Planner 的只读确定性路线 Reflector v2（按需调用，不改证明树与派发）：在单次原子只读事务内覆盖四项能力——(1) **路线预评估**（`pre_assessment`：纯 Mathlib 静态导入闭包预扫、跨任务同构克隆指纹聚类、人类导师劝退警示）；(2) **执行期 Prover 反馈观察与总结**（`prover_feedback`：当前/历史失败聚合、Prover 建议动作统计、`verifications` 验证池基础设施故障解耦 `INFRA_VERIFIER_DEGRADED`）；(3) **路线与拆题风险分级**（`risk_level` / `feasibility`：含反双层洗白祖先风险继承与 S 档隔离分数封顶、单次 `MISSING_HYPOTHESIS` 提权、MML 跨族熔断及叶热点已验证资产向上回溯）；(4) **路线切换与人/Agent 裁决反馈**（`route_decision`：明确是否切换路线及切换粒度，有人类时由 `human_lead` 裁决、无人类时由 `autonomous_planner_agent` 自主裁决）。严守隐私边界，不含同伴原文。 |
@@ -455,12 +457,20 @@ its catalogue results report `verifier_ready=false` with
 Host query for current coverage.
 
 Provers, Planners, and Admins can use `search_toolkit_catalog(query, task_id=None,
-kind=None, stage=None, only_importable=False, limit=5, offset=0)`. The REST
-equivalent is `GET /api/toolkit/search` and the client equivalent is
+kind=None, stage=None, only_importable=False, limit=5, offset=0)` plus the
+Schema v2 exact-match filters `family_id`, `parity_class`, `shift_regime`,
+`representation_kind`, and `target_shift_regime`. The REST
+equivalent is `GET /api/toolkit/search` (accepting the same Schema v2 filter
+query parameters) and the client equivalent is
 `proofmesh-client search-toolkit QUERY --url URL`（本地 `proofmesh search-toolkit --db` 离线模式已随 #387 退役）。
 Search is deterministic and local, combines exact IDs and symbols with module,
 stage, tag, title, and bilingual summary matches, and keeps every page within 8192
-JSON bytes. `next_offset` continues pagination.
+JSON bytes. `next_offset` continues pagination. The response exposes
+`uniformity_warning` (set when `target_shift_regime=reflected_all_even_N` but all
+hits lack that regime) and `barrier_hits` (the shared failure-ledger radar for the
+same query / `family_id` / `parity_class` / `shift_regime`, top 6 hits, compact
+`blocking`/`flagged_red`/`severity` fields); `check_route_barriers` returns the
+full radar report.
 
 When `task_id` is supplied, results use the same task import scope and environment
 coverage check as #196. `importable_in_task` reports the frozen `allowed_imports`
@@ -484,3 +494,35 @@ not inherit signatures from the deployment index. When a compatibility upstream 
 validated scoped queries for an available catalogue are forwarded for its coverage information.
 The response policy states that Lean remains the proof authority and reference
 text cannot authorize imports.
+
+### Shared failure ledger and parity MCP tools (S8 / #725)
+
+`crates/pm-barrier-ledger` is the single source of truth for the 242 KB
+`goldbach_frontier_failures.json` snapshot, its pinned CRLF-normalised SHA-256
+(`f76f4d8c61116db5c91908e96638cf31bb3052b11461dcf8a200a432b492342c`), the
+exact-ID / whole-token / parity-shift-scoped matcher, and the anti-hollow
+promotion gate. `pm-service` (MCP tools and toolkit search) and `pm-parity-lab`
+(the research loop) both depend on it; there is exactly one ledger copy and no
+second loader or search implementation. Any byte drift in the snapshot fails
+closed before the ledger is used.
+
+- `check_route_barriers` is a read-only radar available to every authenticated
+  role. Only `FALSE`/`BARRIER` entries are returned as red `barrier_hits`;
+  entries whose parity/shift scope does not apply are counted in
+  `filtered_out_by_scope`. It never changes tasks, leases, failures, or tool
+  packages.
+- `validate_parity_promotion` is a read-only validator for Planner / Admin. It
+  parses the candidate, evaluates the promotion gate, and returns
+  `promoted: false` with machine-readable `rejection_codes` for unisolated R2
+  missing inputs (`unisolated_r2_missing_input`), barrier-hit routes
+  (`blocking_barrier_hits`), `InsufficientEvidence` missing inputs
+  (`insufficient_evidence_missing_input`), duplicate active family IDs, missing
+  or overlapping digests, parity-blind candidates, and local paths. It never
+  promotes, registers, imports, or writes anything, and `promoted: true` only
+  means "passes the gate at the reported `tier`" — R0/R1 labels never turn an
+  open conjecture or an unverified reference into an axiom.
+- Security red lines: the failure ledger is advisory evidence, not a proof
+  authority; `only_importable=true` never returns `research_reference` or
+  `literature_caveated`; both tools reject embedded ProofMesh credentials and
+  local filesystem paths through the shared validators; an instance credential
+  remains limited to Prover tools.

@@ -1,6 +1,10 @@
 //! Deterministic, offline search over an operator-built toolkit snapshot
 //! (`search_toolkit_catalog`), including reference-only research records.
 
+use super::promotion_gate::{
+    check_route_barriers_default, is_lowercase_sha256, is_valid_parity_class,
+    is_valid_representation_kind, is_valid_shift_regime, BarrierHit, RouteBarrierQuery,
+};
 use super::signatures::{
     contains_local_path, in_scope, is_valid_module_name, json_bytes, signature_index_ready,
     tokenize_needle, SignatureIndex, MAX_QUERY_BYTES, MAX_RESULTS, PAGE_BYTES,
@@ -11,8 +15,12 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION_V2: i64 = 2;
 pub const MAX_ENTRIES: usize = 2048;
 pub const MAX_STRING_BYTES: usize = 4096;
+/// Maximum failure-ledger hits echoed by `search_toolkit_catalog` (the
+/// dedicated `check_route_barriers` tool returns the full radar report).
+const SEARCH_BARRIER_HIT_LIMIT: usize = 6;
 pub const CATALOG_POLICY: &str = "This offline snapshot is reference material. \
 Lean compilation remains the correctness authority. Import a module only when \
 importable_in_task=true; direct_import also requires observed verifier_ready=true. \
@@ -22,14 +30,144 @@ records and cannot be imported as proofs.";
 
 const UNAVAILABLE_HINT: &str = "No toolkit catalog is configured on this Host.";
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ToolkitCatalog {
     pub available: bool,
+    pub schema_version: i64,
     pub revision: Option<String>,
     pub source_repo: Option<String>,
     pub lean_toolchain: Option<String>,
     pub mathlib_rev: Option<String>,
     pub entries: Vec<Map<String, Value>>,
+}
+
+impl Default for ToolkitCatalog {
+    fn default() -> Self {
+        Self {
+            available: false,
+            schema_version: SCHEMA_VERSION,
+            revision: None,
+            source_repo: None,
+            lean_toolchain: None,
+            mathlib_rev: None,
+            entries: Vec::new(),
+        }
+    }
+}
+
+const V2_ENTRY_FIELDS: [&str; 9] = [
+    "family_id",
+    "parity_class",
+    "shift_regime",
+    "representation_kind",
+    "exponent_region",
+    "missing_inputs",
+    "source_sha256",
+    "config_sha256",
+    "report_sha256",
+];
+
+/// Optional exact-match filters for `search_toolkit_catalog` (#725 Slice 3).
+#[derive(Debug, Clone, Default)]
+pub struct ToolkitSearchFilters {
+    pub family_id: Option<String>,
+    pub parity_class: Option<String>,
+    pub shift_regime: Option<String>,
+    pub representation_kind: Option<String>,
+    pub target_shift_regime: Option<String>,
+}
+
+impl ToolkitSearchFilters {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if let Some(family_id) = &self.family_id {
+            if !is_valid_id(family_id) {
+                return Err(DomainError::BadRequest("invalid family_id".into()));
+            }
+        }
+        if let Some(parity_class) = &self.parity_class {
+            if !is_valid_parity_class(parity_class) {
+                return Err(DomainError::BadRequest("invalid parity_class".into()));
+            }
+        }
+        if let Some(shift_regime) = &self.shift_regime {
+            if !is_valid_shift_regime(shift_regime) {
+                return Err(DomainError::BadRequest("invalid shift_regime".into()));
+            }
+        }
+        if let Some(representation_kind) = &self.representation_kind {
+            if !is_valid_representation_kind(representation_kind) {
+                return Err(DomainError::BadRequest(
+                    "invalid representation_kind".into(),
+                ));
+            }
+        }
+        if let Some(target_shift_regime) = &self.target_shift_regime {
+            if !is_valid_shift_regime(target_shift_regime) {
+                return Err(DomainError::BadRequest(
+                    "invalid target_shift_regime".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_and_normalize_v2_fields(
+    obj: &Map<String, Value>,
+    entry: &mut Map<String, Value>,
+) -> Result<(), String> {
+    for field in V2_ENTRY_FIELDS {
+        let Some(value) = obj.get(field) else {
+            continue;
+        };
+        match field {
+            "family_id" => {
+                let raw = value
+                    .as_str()
+                    .filter(|text| is_valid_id(text))
+                    .ok_or_else(|| "invalid toolkit catalog family_id".to_string())?;
+                entry.insert("family_id".into(), json!(raw));
+            }
+            "parity_class" => {
+                let raw = value
+                    .as_str()
+                    .filter(|text| is_valid_parity_class(text))
+                    .ok_or_else(|| "invalid toolkit catalog parity_class".to_string())?;
+                entry.insert("parity_class".into(), json!(raw));
+            }
+            "shift_regime" => {
+                let raw = value
+                    .as_str()
+                    .filter(|text| is_valid_shift_regime(text))
+                    .ok_or_else(|| "invalid toolkit catalog shift_regime".to_string())?;
+                entry.insert("shift_regime".into(), json!(raw));
+            }
+            "representation_kind" => {
+                let raw = value
+                    .as_str()
+                    .filter(|text| is_valid_representation_kind(text))
+                    .ok_or_else(|| "invalid toolkit catalog representation_kind".to_string())?;
+                entry.insert("representation_kind".into(), json!(raw));
+            }
+            "exponent_region" => {
+                let raw = validate_text(value, "exponent_region", 512, false)?;
+                entry.insert("exponent_region".into(), json!(raw));
+            }
+            "missing_inputs" => {
+                let raw = validate_string_list(value, "missing_inputs", 32, 1024)?;
+                entry.insert("missing_inputs".into(), json!(raw));
+            }
+            "source_sha256" | "config_sha256" | "report_sha256" => {
+                let raw = value
+                    .as_str()
+                    .filter(|text| is_lowercase_sha256(text))
+                    .ok_or_else(|| format!("invalid toolkit catalog {field}"))?;
+                entry.insert(field.into(), json!(raw));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn is_valid_id(id: &str) -> bool {
@@ -223,7 +361,9 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
         ),
     };
     if required.iter().any(|k| !obj.contains_key(*k))
-        || obj.keys().any(|k| !allowed.contains(&k.as_str()))
+        || obj
+            .keys()
+            .any(|k| !allowed.contains(&k.as_str()) && !V2_ENTRY_FIELDS.contains(&k.as_str()))
     {
         return Err(format!("invalid {kind} fields"));
     }
@@ -244,6 +384,7 @@ fn validate_entry(raw: &Value) -> Result<Map<String, Value>, String> {
             false
         )?),
     );
+    validate_and_normalize_v2_fields(obj, &mut entry)?;
 
     if kind == "kit" {
         for field in ["source_kind", "layer", "domain"] {
@@ -550,6 +691,13 @@ fn rank_entry(entry: &Map<String, Value>, needle: &str, tokens: &[String]) -> Op
         "probe_type",
         "rough_control_verdict",
         "config_sha256",
+        "family_id",
+        "parity_class",
+        "shift_regime",
+        "representation_kind",
+        "exponent_region",
+        "source_sha256",
+        "report_sha256",
     ] {
         if let Some(s) = entry.get(key).and_then(Value::as_str) {
             if !s.is_empty() {
@@ -632,6 +780,13 @@ fn minimal_entry(entry: &Map<String, Value>) -> Value {
         "probe_type",
         "rough_control_verdict",
         "config_sha256",
+        "source_sha256",
+        "report_sha256",
+        "family_id",
+        "parity_class",
+        "shift_regime",
+        "representation_kind",
+        "exponent_region",
         "unrefereed",
         "digest_path",
         "importable_in_task",
@@ -737,11 +892,12 @@ impl ToolkitCatalog {
             "mathlib_rev",
             "entries",
         ];
+        let schema_version = obj["schema_version"].as_i64().unwrap_or_default();
         if obj.len() != expected_keys.len()
             || expected_keys.iter().any(|k| !obj.contains_key(*k))
-            || obj["schema_version"].as_i64() != Some(SCHEMA_VERSION)
+            || !matches!(schema_version, SCHEMA_VERSION | SCHEMA_VERSION_V2)
         {
-            return Err("expected a toolkit catalog schema version 1 object".into());
+            return Err("expected a toolkit catalog schema version 1 or 2 object".into());
         }
         let revision = obj["revision"]
             .as_str()
@@ -779,6 +935,7 @@ impl ToolkitCatalog {
         }
         Ok(Self {
             available: true,
+            schema_version,
             revision: Some(revision),
             source_repo: Some(source_repo),
             lean_toolchain: Some(lean_toolchain),
@@ -849,10 +1006,41 @@ impl ToolkitCatalog {
         limit: i64,
         offset: i64,
     ) -> Result<Value, DomainError> {
+        self.search_with_filters(
+            query,
+            task_id,
+            task_scope,
+            sig_index,
+            verifier_ready,
+            kind,
+            stage,
+            only_importable,
+            limit,
+            offset,
+            &ToolkitSearchFilters::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_filters(
+        &self,
+        query: &str,
+        task_id: Option<&str>,
+        task_scope: Option<&TaskScopeRecord>,
+        sig_index: &SignatureIndex,
+        verifier_ready: Option<&dyn Fn(&str) -> bool>,
+        kind: Option<&str>,
+        stage: Option<&str>,
+        only_importable: bool,
+        limit: i64,
+        offset: i64,
+        filters: &ToolkitSearchFilters,
+    ) -> Result<Value, DomainError> {
         if !self.available {
             return Ok(self.unavailable(task_id));
         }
         Self::validate_search(query, kind, stage, limit, offset)?;
+        filters.validate()?;
         let needle = collapse_lower(query);
         let tokens = tokenize_needle(&needle);
         let mut matches: Vec<(u8, String, &Map<String, Value>)> = Vec::new();
@@ -864,6 +1052,28 @@ impl ToolkitCatalog {
             }
             if let Some(st) = stage {
                 if entry.get("stage").and_then(Value::as_str) != Some(st) {
+                    continue;
+                }
+            }
+            if let Some(expected) = &filters.family_id {
+                if entry.get("family_id").and_then(Value::as_str) != Some(expected.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(expected) = &filters.parity_class {
+                if entry.get("parity_class").and_then(Value::as_str) != Some(expected.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(expected) = &filters.shift_regime {
+                if entry.get("shift_regime").and_then(Value::as_str) != Some(expected.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(expected) = &filters.representation_kind {
+                if entry.get("representation_kind").and_then(Value::as_str)
+                    != Some(expected.as_str())
+                {
                     continue;
                 }
             }
@@ -893,9 +1103,35 @@ impl ToolkitCatalog {
             annotated.push(value);
         }
 
+        let uniformity_warning = if filters.target_shift_regime.as_deref()
+            == Some("reflected_all_even_N")
+            && !annotated.is_empty()
+            && annotated.iter().all(|entry| {
+                entry.get("shift_regime").and_then(Value::as_str) != Some("reflected_all_even_N")
+            }) {
+            json!(
+                "target requires reflected_all_even_N uniformity; all hits are fixed_h or lack reflected_all_even_N"
+            )
+        } else {
+            Value::Null
+        };
+        // Failure-ledger radar for the same route query / parity / shift filters.
+        // Kept compact (top hits only) because search responses are capped at PAGE_BYTES.
+        let barrier_hits: Vec<Value> = {
+            let mut route_query = RouteBarrierQuery::new(query);
+            route_query.family_id = filters.family_id.clone();
+            route_query.parity_class = filters.parity_class.clone();
+            route_query.shift_regime = filters.shift_regime.clone();
+            check_route_barriers_default(&route_query)
+                .barrier_hits
+                .iter()
+                .take(SEARCH_BARRIER_HIT_LIMIT)
+                .map(BarrierHit::to_json)
+                .collect()
+        };
         let mut result = json!({
             "available": true,
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": self.schema_version,
             "revision": self.revision,
             "source_repo": self.source_repo,
             "lean_toolchain": self.lean_toolchain,
@@ -904,6 +1140,8 @@ impl ToolkitCatalog {
             "catalog_policy": CATALOG_POLICY,
             "entries": [],
             "next_offset": Value::Null,
+            "uniformity_warning": uniformity_warning.clone(),
+            "barrier_hits": barrier_hits.clone(),
         });
         let total = annotated.len();
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
@@ -924,7 +1162,7 @@ impl ToolkitCatalog {
             candidate_entries.push(entry_val.clone());
             let mut candidate = json!({
                 "available": true,
-                "schema_version": SCHEMA_VERSION,
+                "schema_version": self.schema_version,
                 "revision": self.revision,
                 "source_repo": self.source_repo,
                 "lean_toolchain": self.lean_toolchain,
@@ -933,6 +1171,8 @@ impl ToolkitCatalog {
                 "catalog_policy": CATALOG_POLICY,
                 "entries": candidate_entries,
                 "next_offset": cursor,
+                "uniformity_warning": uniformity_warning.clone(),
+                "barrier_hits": barrier_hits.clone(),
             });
             let mut chosen = entry_val;
             if json_bytes(&candidate) > PAGE_BYTES {
@@ -942,7 +1182,7 @@ impl ToolkitCatalog {
                 chosen = minimal_entry(entry);
                 candidate = json!({
                     "available": true,
-                    "schema_version": SCHEMA_VERSION,
+                    "schema_version": self.schema_version,
                     "revision": self.revision,
                     "source_repo": self.source_repo,
                     "lean_toolchain": self.lean_toolchain,
@@ -951,6 +1191,8 @@ impl ToolkitCatalog {
                     "catalog_policy": CATALOG_POLICY,
                     "entries": [chosen.clone()],
                     "next_offset": cursor,
+                    "uniformity_warning": uniformity_warning.clone(),
+                    "barrier_hits": barrier_hits.clone(),
                 });
             }
             if json_bytes(&candidate) > PAGE_BYTES {
@@ -1112,5 +1354,44 @@ mod research_tests {
         assert!(validate_entry(&entry).is_ok());
         entry.as_object_mut().unwrap().remove("probe_type");
         assert!(validate_entry(&entry).is_err());
+    }
+
+    #[test]
+    fn schema_v2_fields_are_optional_but_strictly_validated_when_present() {
+        let base = json!({
+            "kind": "research", "id": "v2-entry", "title": "V2 entry",
+            "summary": "Schema v2 research record", "status": "numerical",
+            "target_task": "T", "target_node": "N", "deduction": "None",
+            "required_saving": "Bound", "missing_inputs": [],
+            "report_sha256": "b".repeat(64), "probe_type": "reflection_mobius",
+            "rough_control_verdict": "negative_finding",
+            "config_sha256": "c".repeat(64),
+            "source_sha256": "d".repeat(64),
+            "family_id": "parity725-family-a",
+            "parity_class": "breaks_reflected_hN",
+            "shift_regime": "fixed_h",
+            "representation_kind": "dirichlet_conv",
+            "exponent_region": "theta < 1/2"
+        });
+        assert!(validate_entry(&base).is_ok());
+
+        let mut bad = base.clone();
+        bad["parity_class"] = json!("not-a-class");
+        assert!(validate_entry(&bad).is_err());
+        let mut bad = base.clone();
+        bad["shift_regime"] = json!("fixed_shift");
+        assert!(validate_entry(&bad).is_err());
+        let mut bad = base.clone();
+        bad["representation_kind"] = json!("spectral");
+        assert!(validate_entry(&bad).is_err());
+        let mut bad = base.clone();
+        bad["source_sha256"] = json!("D".repeat(64));
+        assert!(validate_entry(&bad).is_err());
+        let mut bad = base.clone();
+        bad["family_id"] = json!("bad family id");
+        assert!(validate_entry(&bad).is_err());
+        let mut bad = base;
+        bad["exponent_region"] = json!("x".repeat(513));
+        assert!(validate_entry(&bad).is_err());
     }
 }

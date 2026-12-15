@@ -12,7 +12,7 @@ pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, call get_decomposi
     Establish the mathematical route, test boundaries and counterexamples, require strict Lean \
     checks, and record difficulty and routing.";
 
-/// 27 Prover MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
+/// 28 Prover MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
 pub const PROVER_TOOLS: &[&str] = &[
     "get_decomposition_guide",
     "list_global_notices",
@@ -26,6 +26,7 @@ pub const PROVER_TOOLS: &[&str] = &[
     "get_allowed_import_signatures",
     "search_task_imports",
     "search_toolkit_catalog",
+    "check_route_barriers",
     "search_verified_lemmas",
     "list_failure_history",
     "list_open_nodes",
@@ -43,7 +44,7 @@ pub const PROVER_TOOLS: &[&str] = &[
     "get_lease_status",
 ];
 
-/// 21 Planner MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
+/// 22 Planner MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
 pub const PLANNER_TOOLS: &[&str] = &[
     "run_red_team_audit",
     "get_metacognition_report",
@@ -66,6 +67,7 @@ pub const PLANNER_TOOLS: &[&str] = &[
     "get_merged_proof",
     "get_leaderboard",
     "get_task_credits",
+    "validate_parity_promotion",
 ];
 
 /// 10 Research/Exploration MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
@@ -165,6 +167,8 @@ pub const DEFAULT_NATIVE_RUST_TOOLS: &[&str] = &[
     "get_allowed_import_signatures",
     "search_task_imports",
     "search_toolkit_catalog",
+    "check_route_barriers",
+    "validate_parity_promotion",
     "search_verified_lemmas",
     "list_tasks",
     "get_task_summary",

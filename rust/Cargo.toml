@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "tools/pm-tools",
     "crates/pm-domain",
+    "crates/pm-barrier-ledger",
+    "crates/pm-parity-lab",
     "crates/pm-worker",
     "crates/pm-executor",
     "crates/pm-data",
@@ -22,6 +24,7 @@ license = "MIT"
 
 [workspace.dependencies]
 pm-domain = { path = "crates/pm-domain" }
+pm-barrier-ledger = { path = "crates/pm-barrier-ledger" }
 pm-data = { path = "crates/pm-data" }
 pm-service = { path = "crates/pm-service" }
 pm-router = { path = "crates/pm-router" }

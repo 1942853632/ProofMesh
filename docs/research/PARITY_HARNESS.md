@@ -1,67 +1,99 @@
-# Goldbach parity research harness
+# Goldbach parity research harness (`pm-parity-lab`)
 
-This is an offline research gate for issue #710. It runs an actual arithmetic
-experiment, records the route to a frozen ProofMesh node, and exports entries
-for the Host's existing `search_toolkit_catalog` interface. It does not
-manufacture a Lean proof or an analytic estimate from finite data.
+This is an offline research gate for issues #710, #712 and #725. Since #725 the
+active engine is the dependency-free Rust crate `rust/crates/pm-parity-lab`
+(`pm-parity-lab` binary); the former `scripts/parity_research.py` and its
+Python test module were retired under the #505 Python-residual policy. The
+engine still runs an actual arithmetic experiment, records the route to a
+frozen ProofMesh node, and exports entries for the Host's existing
+`search_toolkit_catalog` interface. It does not manufacture a Lean proof or an
+analytic estimate from finite data.
 
-## Reproduce
+## Build and run
 
-Python 3.11+ and the standard library are sufficient. From the repository root:
+The crate has no third-party dependencies. From the repository root:
 
 ```sh
-python scripts/parity_research.py docs/research/prime_liouville_shift.json --out parity-report.json
+cargo build --manifest-path rust/Cargo.toml -p pm-parity-lab
 ```
 
-## v0.2 plugin gate and Researcher batch
-
-Three schema-2 configurations live beside this document:
-`reflection_mobius.v02.json`, `bilinear_type2.v02.json`, and
-`short_interval_entropy.v02.json`. The offline batch command is:
+Run one schema-2 probe configuration:
 
 ```sh
-python scripts/parity_research.py --batch-dir docs/research --out-dir parity-out --timeout 120
+cargo run --manifest-path rust/Cargo.toml -p pm-parity-lab -- \
+  docs/research/reflection_mobius.v02.json --out parity-report.json \
+  --timeout-secs 120 --max-n 10000000
 ```
 
-To also export a unified Rust-Host-searchable `toolkit_catalog.json` snapshot
-across all valid schema-2 candidates in the batch:
+Run the three checked-in probe baselines as a deterministic batch:
 
 ```sh
-python scripts/parity_research.py --batch-dir docs/research --out-dir parity-out \
+cargo run --manifest-path rust/Cargo.toml -p pm-parity-lab -- \
+  --batch-dir docs/research --out-dir parity-out --timeout-secs 120 --max-n 10000000
+```
+
+Export a pinned Host-searchable toolkit catalog across valid batch candidates:
+
+```sh
+cargo run --manifest-path rust/Cargo.toml -p pm-parity-lab -- \
+  --batch-dir docs/research --out-dir parity-out \
   --catalog-out parity-catalog.json --revision <40-hex-sha> \
-  --lean-toolchain leanprover/lean4:v4.36.0
+  --lean-toolchain leanprover/lean4:v4.36.0 --max-n 10000000
 ```
 
-It reads at most 32 candidate JSON files (at most 1 MB each), with at most
-32 even `N` values per probe and sieve limit `<= 10^7`, and
-writes one deterministic report per schema-2 probe plus `index.json`. Run it
-in a controlled offline workspace; the timeout is checked during probe loops,
-and the `N` bound limits sieve size. The command does not execute arbitrary
-candidate code or write to ProofMesh proof nodes. A Researcher can add JSON
-candidate configurations and use the index to discard `negative_finding`
-results. The Rust Host searches exported research catalog entries; it does
-not run Python or accept numerical results as Lean imports.
+All limits, exponents, shifts, window parameters and digests are validated
+before any sieve allocation. Batch mode accepts 1–32 regular candidate JSON
+files (at most 1 MB each), isolates per-file validation/timeout errors in
+`index.json`, rejects duplicate `candidate_id` values, and treats
+`*.report.json`/`index.json`/the catalog output path as non-candidates.
+`--max-n` defaults to and is hard-capped at `10^8`; the sieve is a fixed-block
+segmented sieve (`262144`-element blocks) with cooperative deadline polling in
+its inner marking loops. The timeout is checked during batch candidate loops
+and inside every probe loop.
 
-Both controls use the same statistic and are normalized by their own sample
-mass. The global control is `1+lambda(k)`. For each `N`, rough controls use
-`z=floor(N^delta)` with default `delta=0.15,0.25`, and weight 2 only for
-composites with even prime-factor multiplicity and smallest prime factor
-greater than `z`. Prime support is logarithmically weighted across all three
-probes; in `bilinear_type2`, weights are evaluated on the shifted target
-`r = N - m*k >= 3` over the dyadic Type II box `M <= m < 2M`,
-`N/(2m) <= k <= (N-3)/m`, giving `O(N)` prime mass instead of empty prime-power
-support.
+`--split explore|holdout` isolates experiments; holdout runs require
+`--frozen-configs <file>` containing the frozen `config_sha256` allow-list
+(one 64-hex lowercase digest per line). A holdout candidate whose config
+digest is not frozen is rejected before execution.
+
+## Probe contract
+
+The three schema-2 probe configurations live beside this document:
+`reflection_mobius.v02.json`, `bilinear_type2.v02.json`, and
+`short_interval_entropy.v02.json` (historical schema-1
+`prime_liouville_shift.json` is retained only as a legacy fixture and is no
+longer an active submission candidate). Reports are deterministic JSON; every
+run records three separate normalised-CRLF SHA-256 digests:
+`source_sha256` (engine identity or `--source` Lean artifact),
+`config_sha256`/`candidate_sha256` (candidate JSON bytes) and `report_sha256`
+(canonical compact report JSON without the digest field).
+
+All three probes compare prime-log mass against matched controls on the same
+odd support:
+
+* global `nu_+(n) = 1 + lambda(n)` control;
+* rough even-Ω composite controls at `z = floor(N^delta)` for default
+  `delta = 0.15, 0.25`, weighting by `2` only when `lambda(r) = 1`, the
+  smallest prime factor exceeds `max(2, z)`, and `r` is composite;
+* `reflection_mobius` additionally reports low-conductor Dirichlet character
+  controls `chi3`, `chi4`, `chi5`, `chi8` alongside the Liouville sign.
 
 `reflection_mobius` measures signed `lambda(N+shift-k)` correlation and
 reports means and across-sample variance by `N mod 6`. The name is an API
 label; the implemented sign is Liouville, not Möbius. `bilinear_type2` tests
 configurable `alpha(m) beta(k)` against shifted targets `r = N - m*k >= 3` in a
-dyadic `m` interval and corresponding `k` range. `short_interval_entropy`
-compares empirical mutual information of `lambda(k+1)` and `lambda(k+offset)`
-in three short windows. Overlapping windows contribute each integer only once;
+dyadic `m` interval and corresponding `k` range. Zero-weight `alpha = 0` terms
+never enter any denominator; all support sets are odd. Its row detail reports
+both `pair_count` (pairs `(m,k)` with `alpha(m) != 0` and odd target `r >= 3`)
+and `distinct_r_count` (unique `r` values), plus `repeated_pair_count`, so
+repeated samples are not treated as independent observations.
+`short_interval_entropy` compares empirical mutual information (bits) of
+`lambda(k+1)` and `lambda(k+offset)` in three short windows. Overlapping
+windows are sorted by start and contribute each odd integer at most once;
 reports list the effective intervals. All three probes compute prime, global,
-and all rough-control columns in a single pass per `N`. These are finite,
-support-conditioned diagnostics. The log-log slope in each report is a fit of
+and rough-control columns in one pass per `N`, and every row explicitly emits a
+`control_precondition_match` object (and the report emits the aggregate
+boolean). The log-log slope in each report is a fit of
 `log(abs(prime-control difference))` against `log(log N)`; it is not an
 asymptotic theorem.
 
@@ -69,12 +101,14 @@ The conservative `candidate_positive` triage requires roughness exponents
 0.15 and 0.25, three distinct decade bins, and prime and rough support
 counts of at least 100 in the final three bins. Same-sign separation must
 exceed `5*sqrt(1/prime_count_floor + 1/rough_count)` at each selected bin,
-with fitted slope above -0.1.
-Every other result is `negative_finding`. This heuristic does not compute a
-rigorous variance, confidence interval, or multiple-testing correction, so
-even a positive result remains numerical and requires independent analysis.
-An intentionally trivial small-prime-factor statistic in the tests separates
-from the global control but fails the rough-control gate.
+with fitted slope above -0.1. Every other result is `negative_finding`. This
+heuristic does not compute a rigorous variance, confidence interval, or
+multiple-testing correction, so even a positive result remains numerical and
+requires independent analysis. A deliberately trivial small-prime-factor
+statistic in the tests separates from the global control but fails the
+rough-control gate and is classified `parity_blind`; a synthetic
+distinguishable signal is detected as `candidate_positive` by the calibration
+tests.
 
 The committed baseline reports at `N <= 10^6` are all negative findings:
 
@@ -85,48 +119,23 @@ The committed baseline reports at `N <= 10^6` are all negative findings:
 | `short_interval_entropy` | 0.001498 bits | 0.000413 bits | `negative_finding` |
 
 The corresponding reports and configuration hashes are in the checked-in
-`*.v02.report.json` files. Their `target_node` is
-`short2_simultaneous_peaks`. To index a single report or an entire batch,
-export a pinned catalog as shown above. Research entries expose `probe_type`,
-`rough_control_verdict`, and `config_sha256` (including in compacted
-`search_toolkit_catalog` results); search results keep
-`reuse_mode=research_reference` and are excluded by `only_importable=true`.
+`docs/research/*.v02.report.json` files and the crate's fixed test fixtures.
+Their `target_node` is `short2_simultaneous_peaks`. To index a single report or
+an entire batch, export a pinned catalog as shown above. Research entries
+expose `probe_type`, `rough_control_verdict`, `config_sha256`,
+`report_sha256`, and their target metadata, never an `import` field. The
+Schema-v1 catalog input does not carry `reuse_mode`; the Host computes
+`reuse_mode=research_reference` at search time. `only_importable=true`
+excludes them. Legacy `schema_version=1` research inputs in `--batch-dir` are
+reported as explicit `skipped=true` rows with reason
+`legacy_schema_version_1`; malformed JSON files produce explicit error rows.
 
-The report computes Liouville signs by a smallest-prime-factor sieve. For each
-listed even `N`, it compares the signed mean of `lambda(N-p)` weighted by
-`log(p)` over odd primes `3 <= p < N` with a control weighted by
-`nu_+(p)=1+lambda(p)` over the **same odd range**. Each sum is divided by its
-own total mass; `nu_plus_scale_to_prime_mass` records the exact finite mass
-matching factor. This avoids claiming separation caused solely by the
-control's different density. The candidate JSON bytes are SHA-256 pinned.
+## Benchmark
 
-The committed report at `N=1000, 10000, 100000, 1000000` yielded prime signed
-means `-0.10886, 0.02206, -0.00482, -0.00322` and control means
-`0.00862, -0.08357, -0.00939, -0.00323`. The two means nearly coincide at
-the largest sample. These values are finite observations, not an
-error term. In particular, a single sample separating the means is not
-evidence of a uniform parity-breaking theorem; a candidate that agrees with
-the control may still be useful when supplied with an independent signed
-input.
-
-To make the record searchable by the Rust Host, pass a **pinned** source
-revision and the exact Lean toolchain of the target deployment:
-
-```sh
-python scripts/parity_research.py docs/research/prime_liouville_shift.json \
-  --out parity-report.json --catalog-out parity-catalog.json \
-  --revision "$(git rev-parse HEAD)" --lean-toolchain leanprover/lean4:v4.36.0
-```
-
-The catalog can be configured as the Host's toolkit snapshot using the
-existing `toolkit_catalog_path` setting. Search for `kind=research` and the
-node ID. The research entry has `reuse_mode=research_reference` and is
-excluded by `only_importable=true`. The second entry records the exact type of
-the previously Lean-checked `short2_finite_variance_transfer` node from the
-ProofMesh snapshot. It intentionally has no `import` field: the source module
-and verifier readiness still have to be indexed in the current task baseline
-before direct import. The signature file is a record of that prior check, not
-an independent recheck by this script.
+`docs/research/PARITY_LAB_BENCHMARK.md` records the segmented-sieve memory and
+runtime envelope. The CI tests build the `10^7` table (three bytes per integer:
+one byte Liouville plus two bytes capped smallest prime factor) and exercise
+the `10^8` block boundaries through `pm_parity_lab::sieve::Tables`.
 
 ## Relation to the Blue Linnik peak leaf
 
@@ -153,6 +162,7 @@ normalization discipline, and catalog proof-status separation.
 Keep numerical, conditional, Lean-checked reduction, and fully proved states
 distinct. Do not promote this record to a ProofMesh proof node until a theorem
 supplies the implication to the frozen statement with the exact `1.9` budget
-and all assumptions discharged. Run `python tests/test_parity_research.py`
-for the deterministic sieve and report checks. Rust catalog behavior is
-covered by the `pm-service` unit tests.
+and all assumptions discharged. Run
+`cargo test --manifest-path rust/Cargo.toml -p pm-parity-lab` for the
+deterministic sieve, fixture-parity, calibration and provenance checks. Rust
+catalog behavior is covered by the `pm-service` unit tests.

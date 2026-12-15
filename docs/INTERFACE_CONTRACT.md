@@ -122,17 +122,17 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
 `RESEARCH_TOOLS` 等常量）。协议方法（非角色工具）：`initialize` `ping` `tools/list` `tools/call`。
 `verifier` / `trusted_verifier` / `draft_verifier` 角色不可访问 MCP（JSON-RPC -32003）。
 
-- **PROVER_TOOLS（27）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
+- **PROVER_TOOLS（28）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
   report_presence, propose_replan, list_replan_proposals, get_model_tiers, post_note, list_notes,
-  get_allowed_import_signatures, search_task_imports, search_toolkit_catalog, search_verified_lemmas,
-  list_failure_history, list_open_nodes, list_active_leases, claim_next_node, claim_node, verify_draft,
-  submit_proof, get_verification_job, submit_skeleton, submit_refinement, save_checkpoint, report_failure,
-  renew_lease, get_lease_status
-- **PLANNER_TOOLS（21）**：run_red_team_audit, get_metacognition_report, reflect_route,
+  get_allowed_import_signatures, search_task_imports, search_toolkit_catalog, check_route_barriers,
+  search_verified_lemmas, list_failure_history, list_open_nodes, list_active_leases, claim_next_node,
+  claim_node, verify_draft, submit_proof, get_verification_job, submit_skeleton, submit_refinement,
+  save_checkpoint, report_failure, renew_lease, get_lease_status
+- **PLANNER_TOOLS（22）**：run_red_team_audit, get_metacognition_report, reflect_route,
   review_replan_proposal, set_node_dispatch, resolve_failure_aggregate, set_node_routing,
   get_cluster_verifiers, get_dispatch_queue, update_task_policy, get_task_summary, list_tasks,
   get_task_overview, create_task, review_count_counterexample, replan_node, force_release_node,
-  set_node_guidance, get_merged_proof, get_leaderboard, get_task_credits
+  set_node_guidance, get_merged_proof, get_leaderboard, get_task_credits, validate_parity_promotion
 - **RESEARCH_TOOLS（10）**：list_exploration, claim_next_exploration, claim_exploration,
   read_exploration_context, guide_exploration_node, renew_exploration, publish_exploration,
   check_exploration, submit_exploration_candidate, apply_exploration_candidate

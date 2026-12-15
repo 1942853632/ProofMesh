@@ -495,6 +495,23 @@ mod tests {
         (status, headers, bytes.to_vec())
     }
 
+    async fn mcp_call(
+        router: &Router,
+        token: &str,
+        payload: &serde_json::Value,
+    ) -> serde_json::Value {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .expect("mcp request");
+        let (status, _, body) = call(router.clone(), request).await;
+        assert_eq!(status, StatusCode::OK, "MCP HTTP status");
+        serde_json::from_slice(&body).expect("MCP JSON reply")
+    }
+
     async fn spawn_upstream() -> String {
         let app = Router::new().fallback(|request: axum::extract::Request| async move {
             let path = request.uri().path().to_string();
@@ -2763,5 +2780,319 @@ mod tests {
             .expect("wrong task req");
         let (status, _, _) = call(app, wrong_task_req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn host_mcp_parity_tools_chain_enforces_rbac_schema_v2_filters_and_r2_rejection() {
+        use pm_data::MockNodeWriteRepo;
+        use pm_data::MockPlannerRepo;
+        use pm_router::{build_router, AppState, McpControlService};
+        use pm_service::auth::{AuthService, StaticMember, StaticTokenConfig};
+        use pm_service::McpService;
+        use serde_json::{json, Value};
+
+        let mut cfg = StaticTokenConfig {
+            host_token: Some("tok-host".to_string()),
+            ..Default::default()
+        };
+        for (key, member, role) in [
+            ("tok-ada", "Ada", "prover"),
+            ("tok-plan", "PlanA", "planner"),
+            ("tok-admin", "Ops", "admin"),
+        ] {
+            cfg.members.insert(
+                key.to_string(),
+                StaticMember {
+                    member_id: member.to_string(),
+                    roles: vec![role.to_string()],
+                },
+            );
+        }
+        let info = runtime_info(&unwired_config());
+        let auth_repo = pm_data::MockRepo::new(info);
+        let auth_svc = Arc::new(AuthService::new(auth_repo, cfg));
+        let mut deployment = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", "postgresql:///proofmesh"),
+            (
+                "PROOFMESH_TOOLKIT_CATALOG",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/toolkit-catalog-v2.json"
+                ),
+            ),
+        ]))
+        .expect("deployment configuration");
+        deployment.fallback_upstream = None;
+        let mcp_svc = Arc::new(McpService::new(
+            MockNodeWriteRepo::new(),
+            load_mcp_config(&deployment).unwrap(),
+        ));
+        let operator_settings = Arc::new(pm_service::AdminSettingsService::new(
+            MockPlannerRepo::new(),
+            true,
+        ));
+        let host_mcp: Arc<dyn McpControlService> =
+            Arc::new(HostMcpService::new(auth_svc, mcp_svc, operator_settings));
+        let read_service: Arc<dyn ReadService> = mock_registry_service(
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "remote".to_string(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        );
+        let app = build_router(
+            AppState::new(read_service)
+                .with_mcp_service(Some(host_mcp))
+                .with_routes(RouteGroup::ALL.into_iter().collect()),
+        );
+
+        let tool_call = |name: &'static str, arguments: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            })
+        };
+        let parse_tool = |reply: &Value| -> Value {
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool content text");
+            serde_json::from_str(text).expect("tool JSON payload")
+        };
+
+        // 1. Prover discovery exposes check_route_barriers and the complete Schema v2
+        //    search schema, but never the planner-only promotion validator.
+        let prover_list = mcp_call(
+            &app,
+            "tok-ada",
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        )
+        .await;
+        let prover_tools = prover_list["result"]["tools"].as_array().unwrap();
+        assert!(prover_tools
+            .iter()
+            .any(|tool| tool["name"] == "check_route_barriers"));
+        assert!(!prover_tools
+            .iter()
+            .any(|tool| tool["name"] == "validate_parity_promotion"));
+        let search = prover_tools
+            .iter()
+            .find(|tool| tool["name"] == "search_toolkit_catalog")
+            .expect("search_toolkit_catalog schema");
+        for key in [
+            "family_id",
+            "parity_class",
+            "shift_regime",
+            "representation_kind",
+            "target_shift_regime",
+        ] {
+            assert!(
+                search["inputSchema"]["properties"].get(key).is_some(),
+                "search schema missing {key}"
+            );
+        }
+        assert_eq!(search["inputSchema"]["required"], json!(["query"]));
+        let planner_list = mcp_call(
+            &app,
+            "tok-plan",
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+        )
+        .await;
+        let validate = planner_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "validate_parity_promotion")
+            .expect("planner validate_parity_promotion schema");
+        assert!(validate["inputSchema"]["properties"]
+            .get("candidate")
+            .is_some());
+        assert!(validate["inputSchema"]["properties"]
+            .get("active_task_family_ids")
+            .is_some());
+
+        // 2. Schema v2 filters + uniformity_warning + ledger barrier_hits over MCP.
+        let filtered = mcp_call(
+            &app,
+            "tok-ada",
+            &tool_call(
+                "search_toolkit_catalog",
+                json!({
+                    "query": "reflected Mobius Liouville parity",
+                    "family_id": "parity725-family-a",
+                    "parity_class": "breaks_reflected_hN",
+                    "shift_regime": "fixed_h",
+                    "representation_kind": "dirichlet_conv",
+                    "target_shift_regime": "reflected_all_even_N"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(filtered["result"]["isError"], false);
+        let payload = parse_tool(&filtered);
+        assert_eq!(payload["schema_version"], 2);
+        let entries = payload["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], "parity-reflect-1");
+        assert_eq!(entries[0]["representation_kind"], "dirichlet_conv");
+        assert!(payload["uniformity_warning"].as_str().is_some());
+        assert!(payload["barrier_hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["id"] == "F-SN-010"));
+
+        // 3. only_importable=true never returns research_reference / literature_caveated.
+        let importable = mcp_call(
+            &app,
+            "tok-ada",
+            &tool_call(
+                "search_toolkit_catalog",
+                json!({"query": "reflected parity", "only_importable": true}),
+            ),
+        )
+        .await;
+        let importable_payload = parse_tool(&importable);
+        let entries = importable_payload["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], "parity-kit");
+        for entry in entries {
+            assert_ne!(entry["reuse_mode"], "research_reference");
+            assert_ne!(entry["reuse_mode"], "literature_caveated");
+        }
+
+        // 4. check_route_barriers works for prover and admin and applies scope filtering.
+        let barrier = mcp_call(
+            &app,
+            "tok-ada",
+            &tool_call(
+                "check_route_barriers",
+                json!({
+                    "route_description": "reflected Mobius Liouville parity",
+                    "parity_class": "breaks_reflected_hN",
+                    "shift_regime": "fixed_h"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(barrier["result"]["isError"], false);
+        let barrier_payload = parse_tool(&barrier);
+        assert_eq!(barrier_payload["red_flag"], true);
+        assert_eq!(
+            barrier_payload["ledger_snapshot_sha256"],
+            "f76f4d8c61116db5c91908e96638cf31bb3052b11461dcf8a200a432b492342c"
+        );
+        assert!(barrier_payload["barrier_hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["id"] == "F-SN-010"));
+        let off_scope = mcp_call(
+            &app,
+            "tok-admin",
+            &tool_call(
+                "check_route_barriers",
+                json!({
+                    "route_description": "reflected Mobius Liouville parity",
+                    "parity_class": "harman_type_ii",
+                    "shift_regime": "fixed_h"
+                }),
+            ),
+        )
+        .await;
+        let off_scope_payload = parse_tool(&off_scope);
+        assert!(!off_scope_payload["barrier_hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["id"] == "F-SN-010"));
+        assert!(off_scope_payload["filtered_out_by_scope"].as_u64().unwrap() > 0);
+
+        // 5. Promotion validation: prover 403-equivalent, planner/admin get structured decisions,
+        //    and R2 hollow reductions are rejected with machine-readable codes.
+        let clean = json!({
+            "candidate_id": "parity-candidate-clean",
+            "family_id": "parity725-family-a",
+            "parity_class": "harman_type_ii",
+            "shift_regime": "reflected_all_even_N",
+            "representation_kind": "dirichlet_conv",
+            "source_sha256": "1".repeat(64),
+            "config_sha256": "2".repeat(64),
+            "report_sha256": "3".repeat(64),
+            "lean_reduction_skeleton": "theorem reduction : True := trivial",
+            "route_description": "finite combinatorial parallelogram identity for a rectangular grid",
+            "missing_inputs": [{
+                "text": "Classical Finset cardinality lemma",
+                "tier": "R0_classical_established",
+                "isolated": false
+            }]
+        });
+        let denied = mcp_call(
+            &app,
+            "tok-ada",
+            &tool_call("validate_parity_promotion", json!({"candidate": clean})),
+        )
+        .await;
+        assert_eq!(denied["error"]["code"], -32003);
+
+        let mut r2_hollow = clean.clone();
+        r2_hollow["candidate_id"] = json!("parity-candidate-r2-hollow");
+        r2_hollow["family_id"] = json!("parity725-family-r2");
+        r2_hollow["parity_class"] = json!("breaks_reflected_hN");
+        r2_hollow["shift_regime"] = json!("reflected_all_even_N");
+        r2_hollow["route_description"] =
+            json!("reflected Mobius Liouville fixed-shift parity reduction");
+        r2_hollow["missing_inputs"] = json!([{
+            "text": "Uniform reflected estimate for fixed shifts and all sufficiently large even N",
+            "tier": "R2_open_or_unproved_conjecture",
+            "isolated": false
+        }]);
+        let r2_reply = mcp_call(
+            &app,
+            "tok-plan",
+            &tool_call("validate_parity_promotion", json!({"candidate": r2_hollow})),
+        )
+        .await;
+        assert_eq!(r2_reply["result"]["isError"], false);
+        let r2_payload = parse_tool(&r2_reply);
+        assert_eq!(r2_payload["promoted"], false);
+        assert_eq!(r2_payload["tier"], "insufficient_evidence");
+        let codes: Vec<&str> = r2_payload["rejection_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(codes.contains(&"unisolated_r2_missing_input"), "{codes:?}");
+        assert!(codes.contains(&"blocking_barrier_hits"), "{codes:?}");
+
+        let planner_clean = mcp_call(
+            &app,
+            "tok-plan",
+            &tool_call("validate_parity_promotion", json!({"candidate": clean})),
+        )
+        .await;
+        let planner_payload = parse_tool(&planner_clean);
+        assert_eq!(planner_payload["promoted"], true);
+        assert_eq!(planner_payload["tier"], "R0_classical_established");
+        assert_eq!(planner_payload["read_only"], true);
+
+        let admin_clean = mcp_call(
+            &app,
+            "tok-admin",
+            &tool_call(
+                "validate_parity_promotion",
+                json!({"candidate_json": clean.to_string()}),
+            ),
+        )
+        .await;
+        let admin_payload = parse_tool(&admin_clean);
+        assert_eq!(admin_payload["promoted"], true);
+        assert_eq!(
+            admin_payload["ledger_snapshot_sha256"],
+            "f76f4d8c61116db5c91908e96638cf31bb3052b11461dcf8a200a432b492342c"
+        );
     }
 }

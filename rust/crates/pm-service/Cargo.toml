@@ -11,6 +11,7 @@ base64 = "0.22"
 getrandom.workspace = true
 hex.workspace = true
 hmac.workspace = true
+pm-barrier-ledger.workspace = true
 pm-domain.workspace = true
 pm-data.workspace = true
 regex-automata = "0.4"
@@ -24,3 +25,4 @@ tracing.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 pm-worker = { path = "../pm-worker" }
+pm-parity-lab = { path = "../pm-parity-lab" }

@@ -4,6 +4,7 @@
 pub mod catalog;
 pub mod planner_tools;
 pub use planner_tools::{PlannerToolsBackend, RepositoryPlannerTools};
+pub mod promotion_gate;
 mod prover_tools;
 pub mod signatures;
 pub mod skeleton;
@@ -22,7 +23,7 @@ use crate::mcp::signatures::{
     DEFAULT_RESULTS, MAX_QUERY_BYTES,
 };
 use crate::mcp::skeleton::{check_scoped_fragment, expand_skeleton, validate_module_names};
-use crate::mcp::toolkit::ToolkitCatalog;
+use crate::mcp::toolkit::{ToolkitCatalog, ToolkitSearchFilters};
 use crate::workbench::{
     failure_summary, solvability, tags as split_paused_tags, BaseImportsOnly, ImportEvidence,
     ImportReadiness,
@@ -2954,6 +2955,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 ToolkitSearchOutcome::Local(result) => Ok(result),
                 ToolkitSearchOutcome::RequiresUpstream => Err(NativeToolError::RequiresUpstream),
             },
+            "check_route_barriers" => Ok(self.check_route_barriers_tool(args)?),
+            "validate_parity_promotion" => Ok(self.validate_parity_promotion_tool(args)?),
             "search_verified_lemmas" => self
                 .search_verified_lemmas(args)
                 .await
@@ -3130,6 +3133,160 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         Ok(build_payload(&results, truncated_by_budget))
     }
 
+    /// Read-only route barrier check (`check_route_barriers`), available to all
+    /// authenticated roles.  Uses the shared exact-ID / whole-token /
+    /// parity-shift-scoped failure-ledger matcher and never mutates state.
+    pub fn check_route_barriers_tool(&self, args: &Value) -> Result<Value, DomainError> {
+        const MAX_ROUTE_DESCRIPTION_BYTES: usize = 4096;
+        reject_embedded_credentials(args)?;
+        let route_description = optional_nonempty_str(args, "route_description")?;
+        let route_id = match optional_nonempty_str(args, "route_id")? {
+            Some(value) => Some(value),
+            None => optional_nonempty_str(args, "family_id")?,
+        };
+        let parity_class = optional_nonempty_str(args, "parity_class")?;
+        let shift_regime = optional_nonempty_str(args, "shift_regime")?;
+        if route_description.is_none() && route_id.is_none() {
+            return Err(DomainError::BadRequest(
+                "route_description or route_id is required".into(),
+            ));
+        }
+        if let Some(description) = route_description {
+            if description.len() > MAX_ROUTE_DESCRIPTION_BYTES {
+                return Err(DomainError::BadRequest(format!(
+                    "route_description must be 1 to {MAX_ROUTE_DESCRIPTION_BYTES} UTF-8 bytes"
+                )));
+            }
+        }
+        if let Some(route_id) = route_id {
+            if !promotion_gate::is_valid_identifier(route_id) {
+                return Err(DomainError::BadRequest("invalid route_id".into()));
+            }
+        }
+        if let Some(parity_class) = parity_class {
+            if !promotion_gate::is_valid_parity_class(parity_class) {
+                return Err(DomainError::BadRequest("invalid parity_class".into()));
+            }
+        }
+        if let Some(shift_regime) = shift_regime {
+            if !promotion_gate::is_valid_shift_regime(shift_regime) {
+                return Err(DomainError::BadRequest("invalid shift_regime".into()));
+            }
+        }
+        let mut query = promotion_gate::RouteBarrierQuery::new(route_description.unwrap_or(""));
+        query.family_id = route_id.map(str::to_string);
+        query.parity_class = parity_class.map(str::to_string);
+        query.shift_regime = shift_regime.map(str::to_string);
+        let report = promotion_gate::check_route_barriers_default(&query);
+        Ok(report.to_json())
+    }
+
+    /// Read-only promotion validation (`validate_parity_promotion`, Planner/Admin
+    /// only).  Runs `parse_promotion_candidate` + `evaluate_promotion_candidate`
+    /// against the shared ledger; R2 hollow reductions and InsufficientEvidence
+    /// return `promoted: false` with machine-readable rejection codes.  This
+    /// tool never promotes, registers, or writes anything.
+    pub fn validate_parity_promotion_tool(&self, args: &Value) -> Result<Value, DomainError> {
+        const MAX_CANDIDATE_BYTES: usize = 64 * 1024;
+        reject_embedded_credentials(args)?;
+        let raw = match (args.get("candidate"), args.get("candidate_json")) {
+            (Some(Value::String(text)), None) => {
+                if text.trim().is_empty() {
+                    return Err(DomainError::BadRequest(
+                        "candidate must be a non-empty JSON string".into(),
+                    ));
+                }
+                text.clone()
+            }
+            (Some(Value::Object(_)), None) => args
+                .get("candidate")
+                .map(Value::to_string)
+                .unwrap_or_default(),
+            (Some(Value::Null), Some(Value::String(text))) | (None, Some(Value::String(text))) => {
+                if text.trim().is_empty() {
+                    return Err(DomainError::BadRequest(
+                        "candidate_json must be a non-empty JSON string".into(),
+                    ));
+                }
+                text.clone()
+            }
+            (None, None) => {
+                return Err(DomainError::BadRequest("candidate is required".into()));
+            }
+            _ => {
+                return Err(DomainError::BadRequest(
+                    "provide exactly one of candidate (JSON object or string) or candidate_json (string)"
+                        .into(),
+                ));
+            }
+        };
+        if raw.len() > MAX_CANDIDATE_BYTES {
+            return Err(DomainError::BadRequest(format!(
+                "candidate must be 1 to {MAX_CANDIDATE_BYTES} UTF-8 bytes"
+            )));
+        }
+        let active_ids = optional_str_list(args, "active_task_family_ids")?;
+        if active_ids.len() > 256 {
+            return Err(DomainError::BadRequest(
+                "active_task_family_ids supports at most 256 ids".into(),
+            ));
+        }
+        let mut active = BTreeSet::new();
+        for id in active_ids {
+            if !promotion_gate::is_valid_identifier(&id) {
+                return Err(DomainError::BadRequest(
+                    "invalid active_task_family_ids entry".into(),
+                ));
+            }
+            active.insert(id);
+        }
+        let ledger = promotion_gate::default_failure_ledger();
+        let outcome = match promotion_gate::parse_promotion_candidate(&raw) {
+            Err(reasons) => json!({
+                "promoted": false,
+                "allowed": false,
+                "candidate_id": Value::Null,
+                "family_id": Value::Null,
+                "tier": promotion_gate::ReachabilityTier::InsufficientEvidence.as_str(),
+                "rejection_codes": reasons.clone(),
+                "blocked_reasons": reasons,
+                "barrier_hits": [],
+                "uniformity_warning": Value::Null,
+                "candidate_parsed": false,
+                "read_only": true,
+                "ledger_pinned_commit": ledger.pinned_commit.clone(),
+                "ledger_snapshot_sha256": promotion_gate::LEDGER_SNAPSHOT_SHA256,
+            }),
+            Ok(candidate) => {
+                let decision =
+                    promotion_gate::evaluate_promotion_candidate(&candidate, &active, ledger);
+                let promoted = decision.allowed
+                    && decision.tier != promotion_gate::ReachabilityTier::InsufficientEvidence;
+                let barrier_hits: Vec<Value> = decision
+                    .barrier_hits
+                    .iter()
+                    .map(promotion_gate::BarrierHit::to_json)
+                    .collect();
+                json!({
+                    "promoted": promoted,
+                    "allowed": decision.allowed,
+                    "candidate_id": decision.candidate_id,
+                    "family_id": decision.family_id,
+                    "tier": decision.tier.as_str(),
+                    "rejection_codes": decision.blocked_reasons.clone(),
+                    "blocked_reasons": decision.blocked_reasons,
+                    "barrier_hits": barrier_hits,
+                    "uniformity_warning": decision.uniformity_warning,
+                    "candidate_parsed": true,
+                    "read_only": true,
+                    "ledger_pinned_commit": ledger.pinned_commit.clone(),
+                    "ledger_snapshot_sha256": promotion_gate::LEDGER_SNAPSHOT_SHA256,
+                })
+            }
+        };
+        Ok(outcome)
+    }
+
     /// Toolkit catalog search shared by the `search_toolkit_catalog` MCP tool
     /// and the HTTP `GET /api/toolkit/search` route (#416 E). `args` carries
     /// the same keys as the MCP tool arguments (query, task_id, kind, stage,
@@ -3145,10 +3302,20 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .transpose()?;
         let kind = optional_nonempty_str(args, "kind")?;
         let stage = optional_nonempty_str(args, "stage")?;
+        let filters = ToolkitSearchFilters {
+            family_id: optional_nonempty_str(args, "family_id")?.map(str::to_string),
+            parity_class: optional_nonempty_str(args, "parity_class")?.map(str::to_string),
+            shift_regime: optional_nonempty_str(args, "shift_regime")?.map(str::to_string),
+            representation_kind: optional_nonempty_str(args, "representation_kind")?
+                .map(str::to_string),
+            target_shift_regime: optional_nonempty_str(args, "target_shift_regime")?
+                .map(str::to_string),
+        };
         let only_importable = optional_bool(args, "only_importable")?.unwrap_or(false);
         let limit = optional_i64(args, "limit")?.unwrap_or(DEFAULT_RESULTS);
         let offset = optional_i64(args, "offset")?.unwrap_or(0);
         ToolkitCatalog::validate_search(query, kind, stage, limit, offset)?;
+        filters.validate()?;
         if self.config.routing.route("search_toolkit_catalog") == McpToolRoute::FallbackPython {
             return Ok(ToolkitSearchOutcome::RequiresUpstream);
         }
@@ -3206,7 +3373,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             };
         self.config
             .toolkit_catalog
-            .search(
+            .search_with_filters(
                 query,
                 task_id,
                 task_scope.as_ref(),
@@ -3217,6 +3384,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 only_importable,
                 limit,
                 offset,
+                &filters,
             )
             .map(ToolkitSearchOutcome::Local)
     }

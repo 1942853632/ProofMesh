@@ -17,7 +17,7 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-service --example toolk
 
 ## Planner 复核路线
 
-1. 在拆题前和连续失败后调用 `search_toolkit_catalog(query="parity", kind="barrier")`。外部台账的 FALSE 等状态仅针对台账中描述的具体命题。
+1. 在拆题前和连续失败后调用 `search_toolkit_catalog(query="parity", kind="barrier")`。外部台账的 FALSE 等状态仅针对台账中描述的具体命题。Schema v2 快照可用 `family_id`、`parity_class`、`shift_regime`、`representation_kind`、`target_shift_regime` 精确过滤；响应中的 `uniformity_warning` 与 `barrier_hits` 直接给出目标 shift 的均匀性警示与失败总账雷达。新路线可先用只读的 `check_route_barriers(route_description=..., parity_class=..., shift_regime=...)` 查精确壁垒命中；Planner / Admin 用 `validate_parity_promotion(candidate=...)` 预检候选 JSON，R2 空心归约与 `InsufficientEvidence` 一律返回 `promoted:false` 与拒绝码。
 2. 复制命中的完整壁垒 ID，例如 `B09-grh-pointwise-single-log-gap`，将其作为 `query` 搜索 `kind="literature"`。查看 `audit_status`、`unrefereed`、`provenance_tier` 和假设。用 `next_offset` 翻页。
 3. 按 `related_toolkit_modules` 搜索 `kind="kit"` 并传目标 `task_id`。同时用 `search_verified_lemmas` 查集群已验证的引理。文献只提供思路，只有 Host 给出 `direct_import` 时才直接导入。
 4. 需要离线复核材料时，运行下列纯 Rust 命令：

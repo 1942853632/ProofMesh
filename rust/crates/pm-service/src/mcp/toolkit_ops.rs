@@ -258,6 +258,15 @@ fn kit_entry(row: &Map<String, Value>) -> Result<Value, String> {
             "imports",
             "symbols",
             "references",
+            "family_id",
+            "parity_class",
+            "shift_regime",
+            "representation_kind",
+            "exponent_region",
+            "missing_inputs",
+            "source_sha256",
+            "config_sha256",
+            "report_sha256",
         ],
     );
     let source_kind = row
@@ -292,6 +301,15 @@ pub fn barrier_entry(row: &Map<String, Value>, source: Option<&str>) -> Result<V
             "quantitative_barrier",
             "tags",
             "toolkit_symbols",
+            "family_id",
+            "parity_class",
+            "shift_regime",
+            "representation_kind",
+            "exponent_region",
+            "missing_inputs",
+            "source_sha256",
+            "config_sha256",
+            "report_sha256",
         ],
     );
     item.insert("kind".into(), json!("barrier"));
@@ -345,7 +363,23 @@ fn paper_entry(row: &Map<String, Value>) -> Result<Value, String> {
 
     let mut item = project(
         row,
-        &["id", "title", "track", "year", "key_results", "digest_path"],
+        &[
+            "id",
+            "title",
+            "track",
+            "year",
+            "key_results",
+            "digest_path",
+            "family_id",
+            "parity_class",
+            "shift_regime",
+            "representation_kind",
+            "exponent_region",
+            "missing_inputs",
+            "source_sha256",
+            "config_sha256",
+            "report_sha256",
+        ],
     );
     item.insert("kind".into(), json!("literature"));
     item.insert("summary".into(), json!(takeaway));
@@ -518,7 +552,7 @@ pub fn build_snapshot(
     });
 
     let payload = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "revision": revision,
         "source_repo": source_repo,
         "lean_toolchain": lean_toolchain,

@@ -550,7 +550,14 @@ fn toolkit_search_params(pairs: &[(String, String)]) -> Result<Value, DomainErro
                 }
                 query = Some(value.clone());
             }
-            "task_id" | "kind" | "stage" => {
+            "task_id"
+            | "kind"
+            | "stage"
+            | "family_id"
+            | "parity_class"
+            | "shift_regime"
+            | "representation_kind"
+            | "target_shift_regime" => {
                 if value.trim().is_empty() {
                     return Err(DomainError::BadRequest(format!("{key} must not be empty")));
                 }
