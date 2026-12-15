@@ -36,7 +36,9 @@ pub use pool::{PgPoolConfig, PgPoolHandle};
 pub use reclaim::LeaseReclaimer;
 pub use repo::*;
 
+pub mod reflux_congestion;
 pub use goldbach_sync::scan::GoldbachSyncHealthRepository;
+pub use reflux_congestion::RefluxCongestionRepository;
 
 /// Synchronous host wiring and runtime metadata used by the service layer.
 pub trait SystemRepository: Send + Sync {
