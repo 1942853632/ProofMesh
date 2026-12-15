@@ -304,6 +304,23 @@ fn contract(name: &str, upstream: bool) -> Contract {
                 "target_shift_regime":{"type":"string","enum":SHIFT_REGIMES},
             }),
         ),
+        "search_success_cases" => (
+            "Read-only search over indexed successful Lean theorem/lemma cases. Filter by keywords, technique fingerprints, proof role or a built-in target obstacle profile; exclude_grh=true returns only unconditional cases. Cases are technique-transfer leads, never proof authority or importable modules.",
+            &[], json!({
+                "query":{"type":"string","maxLength":pm_success_miner::SEARCH_QUERY_MAX_BYTES,
+                    "description":"Optional keyword filter; every term must match names, signatures, files, techniques, roles or imports."},
+                "techniques":{"type":"array","maxItems":20,
+                    "items":{"type":"string","enum":pm_success_miner::TECHNIQUES},
+                    "description":"Every listed technique fingerprint must be present."},
+                "exclude_grh":{"type":"boolean","default":false,
+                    "description":"When true only unconditional cases are returned; GRH/RH/EH cases are dropped."},
+                "proof_role":{"type":"string","enum":pm_success_miner::PROOF_ROLES},
+                "target_profile":{"type":"string","enum":pm_success_miner::TARGET_PROFILES},
+                "limit":{"type":"integer","minimum":1,"maximum":pm_success_miner::SEARCH_LIMIT_MAX as i64,
+                    "default":pm_success_miner::SEARCH_LIMIT_DEFAULT as i64},
+                "offset":{"type":"integer","minimum":0,"default":0},
+            }),
+        ),
         "check_route_barriers" => (
             "Check the failure ledger for route barriers. Supply route_description or route_id (alias family_id), or both.",
             &[], json!({

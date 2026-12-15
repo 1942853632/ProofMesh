@@ -1272,6 +1272,7 @@ dependencies = [
  "pm-data",
  "pm-domain",
  "pm-parity-lab",
+ "pm-success-miner",
  "pm-worker",
  "regex-automata",
  "reqwest",
@@ -1296,6 +1297,15 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "pm-success-miner"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

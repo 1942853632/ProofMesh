@@ -42,7 +42,8 @@ fn tool_json(reply: &Value) -> Value {
 
 #[test]
 fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
-    assert_eq!(PROVER_TOOLS.len(), 28);
+    assert_eq!(PROVER_TOOLS.len(), 29);
+    assert!(PROVER_TOOLS.contains(&"search_success_cases"));
     assert_eq!(PLANNER_TOOLS.len(), 22);
     assert_eq!(RESEARCH_TOOLS.len(), 10);
     assert_eq!(RESEARCH_PLANNER_TOOLS.len(), 5);
@@ -50,7 +51,8 @@ fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
     assert_eq!(ADMIN_TOOLS.len(), 2);
 
     let prover = tools_for_role("prover", false, ExplorationDiscovery::Disabled, true);
-    assert_eq!(prover.len(), 28);
+    assert_eq!(prover.len(), 29);
+    assert!(prover.contains(&"search_success_cases"));
     assert!(prover.contains(&"search_verified_lemmas"));
     assert!(prover.contains(&"check_route_barriers"));
     assert!(!prover.contains(&"validate_parity_promotion"));
@@ -59,7 +61,7 @@ fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
 
     // Planner always has full mathematical & proposal adjudication tools regardless of flags.
     let planner = tools_for_role("planner", false, ExplorationDiscovery::Disabled, true);
-    assert_eq!(planner.len(), 28 + 22);
+    assert_eq!(planner.len(), 29 + 22);
     assert!(planner.contains(&"review_replan_proposal"));
     assert!(planner.contains(&"create_task"));
     assert!(planner.contains(&"check_route_barriers"));
@@ -73,7 +75,7 @@ fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
 
     // Admin sees prover + planner + admin tools.
     let admin = tools_for_role("admin", true, ExplorationDiscovery::Disabled, true);
-    assert_eq!(admin.len(), 28 + 22 + 2);
+    assert_eq!(admin.len(), 29 + 22 + 2);
     assert!(admin.contains(&"publish_global_notice"));
     assert!(admin.contains(&"validate_parity_promotion"));
 
@@ -131,7 +133,8 @@ fn cold_domains_always_route_to_python_fallback() {
         default_policy.route("submit_refinement"),
         McpToolRoute::FallbackPython
     );
-    assert_eq!(DEFAULT_NATIVE_RUST_TOOLS.len(), 47);
+    assert_eq!(DEFAULT_NATIVE_RUST_TOOLS.len(), 48);
+    assert!(DEFAULT_NATIVE_RUST_TOOLS.contains(&"search_success_cases"));
 }
 
 #[tokio::test]
@@ -4298,4 +4301,409 @@ async fn r4_initialize_guidance_advertises_barrier_import_and_promotion_workflow
         assert!(instructions.contains("only_importable=true"), "{role}");
         assert!(instructions.contains("validate_parity_promotion"), "{role}");
     }
+}
+
+static SUCCESS_CASE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn success_case_tool_call(tool: &str, arguments: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments}
+    })
+}
+
+#[tokio::test]
+async fn search_success_cases_is_visible_to_all_roles_and_masks_grh() {
+    use pm_service::mcp::SuccessCaseIndex;
+
+    let config =
+        McpConfig::default().with_success_case_index(Arc::new(SuccessCaseIndex::builtin()));
+    let svc = McpService::new(MockNodeWriteRepo::new(), config);
+
+    for role in ["prover", "planner", "admin"] {
+        let session = McpSession::from_auth(auth_for("ada", role));
+        let list = unwrap_reply(
+            svc.dispatch(
+                &session,
+                &json!({"jsonrpc": "2.0", "id": "tools", "method": "tools/list"}),
+                100.0,
+            )
+            .await,
+        );
+        let tools = list["result"]["tools"].as_array().expect("tools");
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "search_success_cases")
+            .unwrap_or_else(|| panic!("{role} must see search_success_cases"));
+        let properties = tool["inputSchema"]["properties"].as_object().unwrap();
+        for key in [
+            "query",
+            "techniques",
+            "exclude_grh",
+            "proof_role",
+            "target_profile",
+            "limit",
+            "offset",
+        ] {
+            assert!(properties.contains_key(key), "{role} schema missing {key}");
+        }
+        assert_eq!(tool["inputSchema"]["required"], json!([]));
+        assert_eq!(properties["limit"]["maximum"], 50);
+        assert_eq!(properties["limit"]["default"], 10);
+        assert_eq!(properties["exclude_grh"]["default"], false);
+
+        let reply = unwrap_reply(
+            svc.dispatch(
+                &session,
+                &success_case_tool_call("search_success_cases", json!({"query": "vaughan"})),
+                100.0,
+            )
+            .await,
+        );
+        assert_eq!(reply["result"]["isError"], false, "{role}: {reply}");
+        let payload = tool_json(&reply);
+        assert_eq!(payload["available"], true);
+        assert_eq!(payload["read_only"], true);
+        assert_eq!(payload["index_source"], "explicit");
+        assert_eq!(payload["using_builtin_fixture"], false);
+        assert_eq!(payload["load_warning"], Value::Null);
+        assert_eq!(payload["schema_version"], 1);
+        assert_eq!(payload["corpus"]["files_indexed"], 10);
+        assert_eq!(payload["corpus"]["declarations"], 16);
+        assert_eq!(payload["corpus"]["files_excluded_sorry"], 1);
+        assert_eq!(payload["corpus"]["files_excluded_axiom"], 1);
+        assert_eq!(payload["assumptions"]["unconditional"], 13);
+        assert_eq!(payload["assumptions"]["conditional"], 3);
+        let cases = payload["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0]["decl_name"], "vaughan_bilinear_large_sieve_energy");
+        assert_eq!(cases[0]["unconditional"], true);
+        assert!(cases[0]["techniques"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "vaughan_decomp"));
+        assert_eq!(payload["total_matches"], 1);
+        assert_eq!(payload["returned"], 1);
+        assert_eq!(payload["next_offset"], Value::Null);
+        assert!(payload["policy"]
+            .as_str()
+            .unwrap()
+            .contains("never a proof authority"));
+    }
+
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let call = |arguments: Value| success_case_tool_call("search_success_cases", arguments);
+
+    // Technique filter: 3 unconditional + 1 EH-conditional case without exclusion.
+    let all_selberg = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"techniques": ["selberg_sieve"], "limit": 50})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(all_selberg["total_matches"], 4);
+    // exclude_grh=true drops the EH case and every case mentioning GRH/RH/EH.
+    let masked_selberg = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"techniques": ["selberg_sieve"], "exclude_grh": true, "limit": 50})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(masked_selberg["total_matches"], 3);
+    assert_eq!(masked_selberg["filters"]["exclude_grh"], true);
+    for case in masked_selberg["cases"].as_array().unwrap() {
+        assert_eq!(case["unconditional"], true);
+        assert_eq!(case["assumes_grh"], false);
+        assert_eq!(case["assumes_rh"], false);
+        assert_eq!(case["assumes_eh"], false);
+        assert!(!case["decl_name"]
+            .as_str()
+            .unwrap()
+            .contains("elliott_halberstam"));
+    }
+
+    // The only GRH/RH major-arc precedents vanish under exclude_grh=true (zero leakage).
+    let conditional_hits = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"query": "major arc siegel", "limit": 50})),
+            100.0,
+        )
+        .await,
+    ));
+    assert!(conditional_hits["total_matches"].as_u64().unwrap() >= 2);
+    let leaked = conditional_hits["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|case| case["unconditional"] == false)
+        .count();
+    assert!(leaked >= 2);
+    let no_leak = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"query": "major arc siegel", "exclude_grh": true, "limit": 50})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(no_leak["total_matches"], 0);
+    assert_eq!(no_leak["cases"], json!([]));
+
+    // Proof-role filter and target-profile ranking.
+    let lower = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"proof_role": "sieve_lower_bound", "exclude_grh": true})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(lower["total_matches"], 1);
+    assert_eq!(
+        lower["cases"][0]["decl_name"],
+        "selberg_sieve_lower_bound_witness"
+    );
+
+    let profiled = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({
+                "target_profile": "strong_goldbach_reflected_parity",
+                "exclude_grh": true,
+                "limit": 50
+            })),
+            100.0,
+        )
+        .await,
+    ));
+    assert!(profiled["total_matches"].as_u64().unwrap() >= 10);
+    let ranked = profiled["cases"].as_array().unwrap();
+    assert_eq!(
+        ranked[0]["decl_name"],
+        "vaughan_bilinear_large_sieve_energy"
+    );
+    assert!(ranked[0]["score"].as_f64().unwrap() > 0.0);
+    assert!(!ranked[0]["matched_techniques"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    for case in ranked {
+        assert_eq!(case["unconditional"], true);
+        assert_eq!(case["assumes_grh"], false);
+        assert_eq!(case["assumes_rh"], false);
+        assert_eq!(case["assumes_eh"], false);
+    }
+    for pair in ranked.windows(2) {
+        assert!(pair[0]["score"].as_f64().unwrap() >= pair[1]["score"].as_f64().unwrap());
+    }
+
+    // Pagination.
+    let page = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"exclude_grh": true, "limit": 2, "offset": 0})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(page["returned"], 2);
+    assert_eq!(page["total_matches"], 13);
+    assert_eq!(page["next_offset"], 2);
+    assert_eq!(page["cases"][0]["rank"], 1);
+    assert_eq!(page["cases"][1]["rank"], 2);
+    let page2 = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"exclude_grh": true, "limit": 2, "offset": 2})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(page2["cases"][0]["rank"], 3);
+    assert_eq!(page2["next_offset"], 4);
+    let last = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &call(json!({"exclude_grh": true, "limit": 50, "offset": 12})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(last["returned"], 1);
+    assert_eq!(last["next_offset"], Value::Null);
+
+    // Invalid arguments are tool errors, not panics or unfiltered results.
+    for bad in [
+        json!({"techniques": ["not_a_technique"]}),
+        json!({"techniques": "selberg_sieve"}),
+        json!({"techniques": [1]}),
+        json!({"proof_role": "not_a_role"}),
+        json!({"target_profile": "not_a_profile"}),
+        json!({"query": 42}),
+        json!({"query": "x".repeat(257)}),
+        json!({"query": "!!!"}),
+        json!({"exclude_grh": "yes"}),
+        json!({"limit": 0}),
+        json!({"limit": 51}),
+        json!({"offset": -1}),
+    ] {
+        let reply = unwrap_reply(svc.dispatch(&prover, &call(bad.clone()), 100.0).await);
+        assert_eq!(
+            reply["result"]["isError"], true,
+            "expected tool error for {bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn search_success_cases_loads_env_index_and_falls_back_with_warning() {
+    use pm_service::mcp::{SuccessCaseCorpus, SUCCESS_CASE_INDEX_ENV};
+
+    let _guard = SUCCESS_CASE_ENV_LOCK.lock().await;
+    let previous = std::env::var(SUCCESS_CASE_INDEX_ENV).ok();
+    let fixture_json = SuccessCaseCorpus::builtin_index_json();
+    let path = std::env::temp_dir().join(format!(
+        "pm-success-index-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&path, &fixture_json).expect("write fixture index");
+
+    std::env::set_var(SUCCESS_CASE_INDEX_ENV, &path);
+    let config = McpConfig::default();
+    assert_eq!(
+        config.success_cases.source,
+        format!("env:{SUCCESS_CASE_INDEX_ENV}")
+    );
+    assert!(config.success_cases.warning.is_none());
+    let svc = McpService::new(MockNodeWriteRepo::new(), config);
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let payload = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &success_case_tool_call(
+                "search_success_cases",
+                json!({"query": "vaughan", "exclude_grh": true}),
+            ),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(
+        payload["index_source"],
+        format!("env:{SUCCESS_CASE_INDEX_ENV}")
+    );
+    assert_eq!(payload["using_builtin_fixture"], false);
+    assert_eq!(payload["load_warning"], Value::Null);
+    assert_eq!(
+        payload["index_sha256"],
+        pm_service::mcp::SuccessCaseIndex::builtin().canonical_sha256
+    );
+    assert_eq!(payload["total_matches"], 1);
+
+    // A missing index path degrades to the built-in fixture with an explicit warning.
+    let missing = path.with_extension("missing.json");
+    std::env::set_var(SUCCESS_CASE_INDEX_ENV, &missing);
+    let fallback = McpConfig::default();
+    assert_eq!(fallback.success_cases.source, "builtin_fixture");
+    assert!(fallback
+        .success_cases
+        .warning
+        .as_deref()
+        .unwrap_or_default()
+        .contains("could not be loaded"));
+    let svc = McpService::new(MockNodeWriteRepo::new(), fallback);
+    let payload = tool_json(&unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &success_case_tool_call("search_success_cases", json!({"query": "vaughan"})),
+            100.0,
+        )
+        .await,
+    ));
+    assert_eq!(payload["index_source"], "builtin_fixture");
+    assert_eq!(payload["using_builtin_fixture"], true);
+    assert!(payload["load_warning"].as_str().is_some());
+    assert_eq!(
+        payload["cases"][0]["decl_name"],
+        "vaughan_bilinear_large_sieve_energy"
+    );
+
+    // Restore the environment and clean up.
+    match previous {
+        Some(value) => std::env::set_var(SUCCESS_CASE_INDEX_ENV, value),
+        None => std::env::remove_var(SUCCESS_CASE_INDEX_ENV),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Full-corpus smoke test, run explicitly against the index built by
+/// `pm-success-miner index` (see docs/research/SUCCESS_CASE_MINER.md):
+/// `PM_SUCCESS_CORPUS_INDEX=<index.json> cargo test -p pm-service --test mcp_service \
+///  real_corpus_env_index_smoke -- --ignored --exact --nocapture`
+#[tokio::test]
+#[ignore = "requires PM_SUCCESS_CORPUS_INDEX pointing at a full corpus index"]
+async fn real_corpus_env_index_smoke() {
+    let path = std::env::var("PM_SUCCESS_CORPUS_INDEX")
+        .expect("PM_SUCCESS_CORPUS_INDEX must point at a full corpus index");
+    assert!(
+        std::path::Path::new(&path).is_file(),
+        "PM_SUCCESS_CORPUS_INDEX must point at an existing index file"
+    );
+    let config = McpConfig::default();
+    assert_eq!(config.success_cases.source, "env:PM_SUCCESS_CORPUS_INDEX");
+    assert!(config.success_cases.warning.is_none());
+    let svc = McpService::new(MockNodeWriteRepo::new(), config);
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+
+    let reply = unwrap_reply(
+        svc.dispatch(
+            &prover,
+            &success_case_tool_call(
+                "search_success_cases",
+                json!({
+                    "query": "vaughan large sieve",
+                    "target_profile": "strong_goldbach_reflected_parity",
+                    "exclude_grh": true,
+                    "limit": 5
+                }),
+            ),
+            100.0,
+        )
+        .await,
+    );
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let payload = tool_json(&reply);
+    assert_eq!(payload["index_source"], "env:PM_SUCCESS_CORPUS_INDEX");
+    assert_eq!(payload["using_builtin_fixture"], false);
+    assert_eq!(payload["corpus"]["files_indexed"], 4350);
+    assert_eq!(payload["corpus"]["files_scanned"], 4350);
+    assert!(payload["corpus"]["declarations"].as_u64().unwrap() >= 70_000);
+    let cases = payload["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 5);
+    for case in cases {
+        assert_eq!(case["unconditional"], true);
+        assert_eq!(case["assumes_grh"], false);
+        assert_eq!(case["assumes_rh"], false);
+        assert_eq!(case["assumes_eh"], false);
+        let file_path = case["file_path"].as_str().unwrap();
+        assert!(!file_path.starts_with('/'));
+        assert!(!file_path.contains(":\\"));
+        assert!(!file_path.contains(":/"));
+    }
+    println!(
+        "real index sha256={} declarations={} top={}",
+        payload["index_sha256"], payload["corpus"]["declarations"], cases[0]["decl_name"]
+    );
 }
