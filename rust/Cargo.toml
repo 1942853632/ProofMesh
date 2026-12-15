@@ -5,6 +5,7 @@ members = [
     "crates/pm-domain",
     "crates/pm-barrier-ledger",
     "crates/pm-parity-lab",
+    "crates/pm-parity-daemon",
     "crates/pm-worker",
     "crates/pm-executor",
     "crates/pm-data",

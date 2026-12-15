@@ -1214,6 +1214,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-parity-daemon"
+version = "0.1.0"
+dependencies = [
+ "pm-barrier-ledger",
+ "pm-parity-lab",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "pm-parity-lab"
 version = "0.1.0"
 dependencies = [
