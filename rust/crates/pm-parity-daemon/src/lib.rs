@@ -24,6 +24,7 @@
 
 pub mod engine;
 pub mod fsio;
+pub mod gap_campaign;
 pub mod memory;
 pub mod report;
 pub mod spec;
@@ -32,6 +33,7 @@ pub mod state;
 use std::fmt;
 
 pub use engine::{resume_campaign, run_campaign, RunOptions, RunOutcome};
+pub use gap_campaign::{run_gap_campaign, GapRunOptions, GapRunOutcome, GapStage};
 pub use spec::{CampaignSpec, SubtaskKind, SubtaskSpec, TargetSpec, TaskSpec};
 
 /// Fatal daemon error (invalid spec, inconsistent state, I/O failure).  A
