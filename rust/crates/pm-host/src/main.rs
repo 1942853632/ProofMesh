@@ -413,6 +413,10 @@ mod tests {
         );
         let anon = AuthContext::default();
         let member = prover_auth();
+        let full = pm_service::live::LiveSections::Dashboard {
+            tasks_summary: true,
+            leaderboards: true,
+        };
         for (auth, now, public, expected) in [
             (&anon, 100., true, 100.),
             (&member, 101., false, 101.),
@@ -420,13 +424,26 @@ mod tests {
             (&anon, 103., true, 100.),
         ] {
             let live = service
-                .cluster_live(auth, now, public, None, 90.)
+                .cluster_live(auth, now, public, None, 90., full)
                 .await
                 .unwrap();
             assert_eq!(live.payload["runtime"]["server_time"], expected);
         }
+        let online = service
+            .cluster_live(
+                &anon,
+                104.,
+                true,
+                None,
+                90.,
+                pm_service::live::LiveSections::Online,
+            )
+            .await
+            .unwrap();
+        assert!(online.payload.get("runtime").is_none());
+        assert!(online.payload.get("online").is_some());
         assert!(service
-            .cluster_live(&anon, 104., false, None, 90.)
+            .cluster_live(&anon, 104., false, None, 90., full)
             .await
             .is_err());
     }
