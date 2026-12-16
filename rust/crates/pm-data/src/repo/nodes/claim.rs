@@ -127,6 +127,8 @@ pub(super) async fn claim_node(
         (req.now + req.initial_activity_ttl_seconds).min(next_expiry)
     };
 
+    // A takeover stays `LEASED`, so `clear_participant_budget` never fires: reset the
+    // previous participant's budget round here instead of inheriting it silently.
     let updated = sqlx::query(CAS_CLAIM_NODE)
         .bind(&req.agent_id)
         .bind(&req.model_id)
@@ -138,6 +140,7 @@ pub(super) async fn claim_node(
         .bind(&req.node_id)
         .bind(version)
         .bind(lease_epoch)
+        .bind(expired_lease || active_takeover)
         .fetch_optional(&mut *tx)
         .await?;
     let Some(claimed_row) = updated else {
@@ -182,7 +185,6 @@ pub(super) async fn claim_node(
                 lease.lease_expires_at > init_deadline + 1.0,
                 "init_deadline_uncapped",
             )
-            .anomaly_if(expired_lease, "expired_takeover_budget_risk")
             .detail_kv("mode", json!("claim_node"))
             .detail_kv("expired_lease", json!(expired_lease))
             .detail_kv("next_expiry", json!(next_expiry))

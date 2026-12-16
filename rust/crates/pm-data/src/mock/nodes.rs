@@ -394,6 +394,13 @@ impl NodeWriteRepository for MockNodeWriteRepo {
             } else {
                 (req.now + req.initial_activity_ttl_seconds).min(expiry)
             };
+            if expired || active_takeover {
+                // `LEASED -> LEASED` never fires `clear_participant_budget`: the new
+                // participant must not inherit the previous round's budget.
+                entry.session_deadline_at = None;
+                entry.max_verify_attempts = None;
+                entry.verify_attempts_used = 0;
+            }
             entry.status = "LEASED".into();
             entry.claimed_by = Some(req.agent_id.clone());
             entry.lease_expires_at = Some(expiry);

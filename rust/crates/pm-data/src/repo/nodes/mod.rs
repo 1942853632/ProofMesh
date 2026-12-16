@@ -724,6 +724,13 @@ INSERT INTO submission_receipts(
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 ON CONFLICT (operation, member_id, agent_id, node_id, lease_epoch, submission_id) DO NOTHING";
 
+/// Lease CAS used by `claim_node` and by the kept-hole claim in `commit_decomposition`.
+///
+/// `$11` marks a takeover of an existing lease (`LEASED -> LEASED`): the
+/// `clear_participant_budget` trigger only fires when the node leaves `LEASED`, so the
+/// new participant would otherwise inherit the previous round's `session_deadline_at`,
+/// `max_verify_attempts`, `token_budget` and already consumed `verify_attempts_used`.
+/// A fresh `OPEN -> LEASED` claim passes `false` and keeps any node-level budget.
 pub(super) const CAS_CLAIM_NODE: &str = "
 UPDATE nodes
 SET status = 'LEASED',
@@ -734,6 +741,10 @@ SET status = 'LEASED',
     harness_version = $5,
     lease_expires_at = $6,
     initial_activity_deadline_at = $7,
+    session_deadline_at = CASE WHEN $11::boolean THEN NULL ELSE session_deadline_at END,
+    max_verify_attempts = CASE WHEN $11::boolean THEN NULL ELSE max_verify_attempts END,
+    token_budget = CASE WHEN $11::boolean THEN NULL ELSE token_budget END,
+    verify_attempts_used = CASE WHEN $11::boolean THEN 0 ELSE verify_attempts_used END,
     lease_epoch = lease_epoch + 1
 WHERE node_id = $8
   AND version = $9

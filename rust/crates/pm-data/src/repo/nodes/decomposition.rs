@@ -388,6 +388,8 @@ pub(super) async fn commit_decomposition(
                 .bind(keep_id)
                 .bind(1_i32)
                 .bind(0_i32)
+                // Freshly created kept node (`OPEN -> LEASED`): never a takeover.
+                .bind(false)
                 .fetch_optional(&mut *tx)
                 .await?;
             let Some(claimed_row) = claimed_row else {
