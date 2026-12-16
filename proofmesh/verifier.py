@@ -226,6 +226,25 @@ def _cgroup_counter(path):
         return None
 
 
+def _thread_failure_limits():
+    """Best-effort snapshot after the failed child exits, not proof of saturation."""
+    limits = {}
+    group = cgroup_v2_dir()
+    if group is not None:
+        for counter in ("pids.current", "pids.max"):
+            value = _cgroup_counter(group / counter)
+            if value is not None:
+                limits[counter.replace(".", "_")] = value
+    try:
+        import resource
+        soft, _ = resource.getrlimit(resource.RLIMIT_NPROC)
+        if soft != resource.RLIM_INFINITY:
+            limits["rlimit_nproc"] = soft
+    except (ImportError, AttributeError, OSError, ValueError):
+        pass
+    return limits
+
+
 def _cgroup_event(path):
     """Read one ``key value`` counter (``oom_kill``) from memory.events/oom_control."""
     try:
@@ -394,6 +413,10 @@ def build_l1_bwrap_command(source_path, *, lean_bin, project_dir, memory, pids_l
     if project_dir:
         command += _bwrap_mount(Path(project_dir).resolve())
     options = list(lean_options or [f"--threads={cpus}", *LEAN_OPTIONS])
+    if "-j" in options:
+        j_idx = options.index("-j")
+        if j_idx + 1 < len(options):
+            env["LEAN_NUM_THREADS"] = options[j_idx + 1]
     if overlay_build is not None or (source_path is not None and overlays):
         mounts, lean = _bwrap_overlay_command(source_path, overlays, overlay_build, lean_options=options)
         command += mounts
@@ -619,8 +642,11 @@ def _run_with_log_limit(cmd, **options):
 
 
 def run_compiler(cmd, *, output, cwd, timeout, local, lean_bin=None, temp_home=None, include_git=False,
-                 lean_path=(), on_invoke=None, max_output_bytes=None, on_truncate=None, deadline=None):
+                 lean_path=(), threads=None, on_invoke=None, max_output_bytes=None, on_truncate=None, deadline=None):
     env = build_lean_env(lean_bin, temp_home=temp_home, include_git=include_git)
+    if threads is not None:
+        # Lake initializes its own Lean runtime before forwarding -j to Lean.
+        env["LEAN_NUM_THREADS"] = str(threads)
     if lean_path:
         # Local overlay injection: prepend the private artifact directories so Lean
         # resolves them before the project's own libraries, without writing to the root.
@@ -908,8 +934,8 @@ class Verifier(VerificationChecks):
         """
         return max(1, cgroup_v2_cores() // self._compile_slots.limit)
 
-    def _lean_options(self, l2=False):
-        limits = self.slot_limits(l2)
+    def _lean_options(self, l2=False, *, limits=None):
+        limits = limits or self.slot_limits(l2)
         return ["-M", str(limits["memory_mb"]), "-j", str(limits["threads"]), *LEAN_OPTIONS]
 
     @contextmanager
@@ -1029,6 +1055,20 @@ class Verifier(VerificationChecks):
                 def run_compile(*args, **kwargs):
                     token = _compile_evidence.set(compile_evidence)
                     try:
+                        end = kwargs.get("deadline") or time.monotonic() + resource_limits["timeout_seconds"]
+                        result = self._compile(*args, **kwargs)
+                        errors, checked, _ = result
+                        # Only retry an unchecked runtime failure. Never match a
+                        # phrase embedded in an ordinary source diagnostic.
+                        if (checked or limits["threads"] <= 1 or len(errors) != 1
+                                or not re.fullmatch(
+                                    r"(?:libc[+][+]abi: terminating due to uncaught exception of type )?"
+                                    r"(?:lean::exception:\s*)?failed to create thread: Resource temporarily unavailable",
+                                    errors[0].strip()) or time.monotonic() >= end):
+                            return result
+                        resource_limits.update(_thread_failure_limits())
+                        resource_limits.update(initial_threads=limits["threads"], threads=1)
+                        kwargs.update(deadline=end, single_thread=True)
                         return self._compile(*args, **kwargs)
                     finally:
                         _compile_evidence.reset(token)
@@ -1237,7 +1277,7 @@ class Verifier(VerificationChecks):
 
     def _compile(self, source, l2, allow_sorry, audit_target=None, *,
                  audit_targets=(), observed=None, max_heartbeats=None, embedded_audit=(), deadline=None,
-                 version_info=None):
+                 version_info=None, single_thread=False):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as output:
             path = Path(tmp, "Proof.lean")
             home_dir = Path(tmp, "home")
@@ -1257,8 +1297,10 @@ class Verifier(VerificationChecks):
             outer_timeout = self.l2_timeout if l2 else self.l1_timeout
             if deadline is not None:
                 outer_timeout = min(outer_timeout, _l2_remaining(deadline))
-            lean_options = self._lean_options(l2)
             limits = self.slot_limits(l2)
+            if single_thread:
+                limits["threads"] = 1
+            lean_options = self._lean_options(l2, limits=limits)
             if self.active_sandbox == "bwrap":
                 inner_timeout, kill_after, outer_timeout = _sandbox_timeouts(outer_timeout)
                 cmd = build_l1_bwrap_command(path, lean_bin=self.lean_bin, project_dir=self.project_dir,
@@ -1302,7 +1344,7 @@ class Verifier(VerificationChecks):
             try:
                 run_start = time.monotonic()
                 code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
-                                          timeout=outer_timeout, local=True,
+                                          timeout=outer_timeout, local=True, threads=limits["threads"],
                                           lean_bin=self.lean_bin, temp_home=home_dir, lean_path=overlays,
                                           **({"deadline": deadline} if deadline is not None else {}),
                                           max_output_bytes=(MAX_BENCHMARK_LOG_BYTES if observed is not None

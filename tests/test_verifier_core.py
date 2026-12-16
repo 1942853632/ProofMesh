@@ -707,3 +707,93 @@ def test_relative_lake_next_to_git_cannot_reintroduce_the_untrusted_parent(tmp_p
     assert local_config.discover_local_verifier_env(env=host, home=tmp_path)["lean_bin"] is None
     env = local_config.build_lean_env(base_env=host, include_git=True)
     assert str(tools) not in env["PATH"].split(os.pathsep)
+
+
+# --- #763 Lake thread budget & bounded single-thread retry regressions ---
+import pytest
+
+from proofmesh import verifier
+
+
+FAILURE = b"lean::exception: failed to create thread: Resource temporarily unavailable\n"
+
+
+@pytest.mark.parametrize("second_ok", [True, False])
+def test_thread_exhaustion_retries_once_in_original_slot(tmp_path, monkeypatch, second_ok):
+    calls = []
+
+    def compiler(command, *, output, **options):
+        calls.append((command[command.index("-j") + 1], options["threads"], options["timeout"]))
+        if len(calls) == 2 and second_ok:
+            assert options["deadline"] <= started + calls[0][2] + 1
+            output.write(f'"{verifier.LEAN_START_MARKER}" : String\n'.encode())
+            return 0, None
+        output.write(b"libc++abi: terminating due to uncaught exception of type " + FAILURE)
+        return 134, None
+
+    monkeypatch.setattr(verifier, "run_compiler", compiler)
+    monkeypatch.setattr(verifier, "cgroup_v2_cores", lambda: 12)
+    monkeypatch.setattr(verifier, "cgroup_v2_memory", lambda: None)
+    worker = verifier.Verifier("lean", project_dir=tmp_path, max_concurrency=1, l1_sandbox="none", unsafe_host_l1=True,
+                               compile_lock_path=tmp_path / "lock")
+    started = verifier.time.monotonic()
+    sig = "theorem demo : True"
+    result = worker.verify(f"{sig} := by trivial\n", sig, allow_sorry=True)
+    assert [call[:2] for call in calls] == [("12", 12), ("1", 1)]
+    assert 0 < calls[1][2] <= calls[0][2]
+    assert result.resource_limits["threads"] == 1
+    assert result.resource_limits["initial_threads"] == 12
+    assert result.ok == second_ok
+    if not second_ok:
+        assert not result.compiler_checked
+        assert result.execution_class == "ENV_FAULT" and result.retryable
+
+
+@pytest.mark.parametrize("cores,source_error", [(1, False), (12, True)])
+def test_no_thread_retry_for_one_thread_or_source_errors(tmp_path, monkeypatch, cores, source_error):
+    calls = []
+
+    def compiler(command, *, output, **options):
+        calls.append(command)
+        if source_error:
+            output.write(f"{command[-1]}:1:5: error: ".encode())
+        output.write(FAILURE)
+        return (1 if source_error else 134), None
+
+    monkeypatch.setattr(verifier, "run_compiler", compiler)
+    monkeypatch.setattr(verifier, "cgroup_v2_cores", lambda: cores)
+    worker = verifier.Verifier("lean", project_dir=tmp_path, max_concurrency=1, l1_sandbox="none", unsafe_host_l1=True,
+                               compile_lock_path=tmp_path / "lock")
+    sig = "theorem demo : True"
+    result = worker.verify(f"{sig} := by trivial\n", sig, allow_sorry=True)
+    assert len(calls) == 1 and not result.ok
+    assert result.compiler_checked == source_error
+
+
+def test_lake_thread_environment(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setenv("LEAN_NUM_THREADS", "99")
+    command = [sys.executable, "-c", "import os; print(os.environ['LEAN_NUM_THREADS'])"]
+    with (tmp_path / "log").open("w+b") as output:
+        code, _ = verifier.run_compiler(command, output=output, cwd=tmp_path, timeout=10, local=True, threads=3)
+        assert code == 0
+        output.seek(0)
+        assert output.read().strip() == b"3"
+
+
+def test_bwrap_thread_environment(tmp_path):
+    command = verifier.build_l1_bwrap_command(tmp_path / "Proof.lean", lean_bin=None, project_dir=tmp_path,
+                                              memory="8g", pids_limit=64, lean_options=["-j", "3"])
+    index = command.index("LEAN_NUM_THREADS")
+    assert command[index - 1:index + 2] == ["--setenv", "LEAN_NUM_THREADS", "3"]
+
+
+def test_thread_failure_counters(tmp_path, monkeypatch):
+    monkeypatch.setattr(verifier, "cgroup_v2_dir", lambda: tmp_path)
+    (tmp_path / "pids.current").write_text("31")
+    (tmp_path / "pids.max").write_text("32")
+    snapshot = verifier._thread_failure_limits()
+    assert snapshot["pids_current"] == 31 and snapshot["pids_max"] == 32
+    (tmp_path / "pids.max").write_text("max")
+    assert "pids_max" not in verifier._thread_failure_limits()
