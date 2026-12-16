@@ -89,6 +89,23 @@ pub struct HostConfig {
     pub backend: String,
     pub verifier_baseline_policy: Option<String>,
     pub reclaim_interval: Duration,
+    /// Opt-in interval of the background result-patrol loop (#642). `None`
+    /// (the default) leaves the loop unspawned; when set, the Host re-runs
+    /// the patrol scan on this interval and upserts deduplicated candidates.
+    pub patrol_interval: Option<Duration>,
+    /// Opt-in interval of the background Goldbach gap-discovery loop (#726).
+    /// `None` (the default) leaves the loop unspawned; when set together with
+    /// [`Self::goldbach_cli`], the Host periodically reads the upstream
+    /// catalogue-status listing and persists the discovery health snapshot.
+    pub goldbach_sync_interval: Option<Duration>,
+    /// Absolute path of the trusted Goldbach CLI used by the discovery loop.
+    pub goldbach_cli: Option<std::path::PathBuf>,
+    /// Goldbach site for the discovery loop reader (`GOLDBACH_SITE`).
+    pub goldbach_site: String,
+    /// Id-prefix allow-list marking staging candidates in the discovery
+    /// snapshot (`PROOFMESH_RUST_GOLDBACH_SYNC_STAGING_ALLOW`). Empty keeps
+    /// every discovered gap observation-only.
+    pub goldbach_sync_staging_allow: Vec<String>,
     pub queue_poll_interval: Duration,
     pub background_tasks: bool,
     pub worker_stale_window: Duration,
@@ -348,6 +365,60 @@ impl HostConfig {
             }
             None => DEFAULT_RECLAIM_INTERVAL_SECS,
         };
+        let patrol_interval_secs = match lookup("PROOFMESH_RUST_PATROL_INTERVAL_SECS") {
+            Some(raw) => {
+                let value = raw.trim().parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_PATROL_INTERVAL_SECS {raw:?}: {error}")
+                })?;
+                if !(1..=86_400).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_PATROL_INTERVAL_SECS {raw:?} must be between 1 and 86400"
+                    ));
+                }
+                Some(value)
+            }
+            None => None,
+        };
+        let goldbach_sync_interval_secs = match lookup("PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS")
+        {
+            Some(raw) => {
+                let value = raw.trim().parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS {raw:?}: {error}")
+                })?;
+                if !(60..=86_400).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS {raw:?} must be \\
+                             between 60 and 86400"
+                    ));
+                }
+                Some(value)
+            }
+            None => None,
+        };
+        let goldbach_cli = match lookup("PROOFMESH_RUST_GOLDBACH_CLI") {
+            Some(raw) if !raw.trim().is_empty() => {
+                let path = std::path::PathBuf::from(raw.trim());
+                if !path.is_absolute() {
+                    return Err(format!(
+                        "PROOFMESH_RUST_GOLDBACH_CLI {raw:?} must be an absolute path"
+                    ));
+                }
+                Some(path)
+            }
+            _ => None,
+        };
+        let goldbach_site = lookup("GOLDBACH_SITE")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "https://www.goldbach.tech".to_string());
+        let goldbach_sync_staging_allow = lookup("PROOFMESH_RUST_GOLDBACH_SYNC_STAGING_ALLOW")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|prefix| prefix.trim().to_string())
+                    .filter(|prefix| !prefix.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let queue_poll_ms = match lookup("PROOFMESH_RUST_QUEUE_POLL_MS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {
@@ -520,6 +591,11 @@ impl HostConfig {
             verifier_baseline_policy: lookup("PROOFMESH_VERIFIER_BASELINE_POLICY")
                 .filter(|path| !path.trim().is_empty()),
             reclaim_interval: Duration::from_secs(reclaim_interval_secs),
+            patrol_interval: patrol_interval_secs.map(Duration::from_secs),
+            goldbach_sync_interval: goldbach_sync_interval_secs.map(Duration::from_secs),
+            goldbach_cli,
+            goldbach_site,
+            goldbach_sync_staging_allow,
             queue_poll_interval: Duration::from_millis(queue_poll_ms),
             background_tasks,
             worker_stale_window: Duration::from_secs(worker_stale_secs),
@@ -1077,5 +1153,90 @@ mod config_tests {
         .unwrap();
         assert_eq!(config.mode, TrafficMode::Enforce);
         assert_eq!(config.member_bytes_per_sec, 512);
+    }
+
+    #[test]
+    fn patrol_interval_is_opt_in_and_bounded() {
+        let config = |value: Option<&str>| {
+            HostConfig::from_lookup(|key| match key {
+                "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
+                "PROOFMESH_RUST_PATROL_INTERVAL_SECS" => value.map(str::to_owned),
+                _ => None,
+            })
+        };
+        assert_eq!(config(None).unwrap().patrol_interval, None);
+        assert_eq!(
+            config(Some("60")).unwrap().patrol_interval,
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            config(Some("86400")).unwrap().patrol_interval,
+            Some(Duration::from_secs(86_400))
+        );
+        for raw in ["0", "abc", "86401"] {
+            let error = config(Some(raw)).expect_err("invalid patrol interval must be rejected");
+            assert!(
+                error.contains("PROOFMESH_RUST_PATROL_INTERVAL_SECS"),
+                "invalid patrol interval must reference PROOFMESH_RUST_PATROL_INTERVAL_SECS"
+            );
+        }
+    }
+
+    #[test]
+    fn goldbach_sync_discovery_config_is_opt_in_and_bounded() {
+        let config = |interval: Option<&str>, cli: Option<&str>, allow: Option<&str>| {
+            HostConfig::from_lookup(|key| match key {
+                "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
+                "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS" => interval.map(str::to_owned),
+                "PROOFMESH_RUST_GOLDBACH_CLI" => cli.map(str::to_owned),
+                "PROOFMESH_RUST_GOLDBACH_SYNC_STAGING_ALLOW" => allow.map(str::to_owned),
+                _ => None,
+            })
+        };
+        // Discovery is opt-in: an unset interval leaves the loop unspawned.
+        assert_eq!(
+            config(None, None, None).unwrap().goldbach_sync_interval,
+            None
+        );
+        assert_eq!(
+            config(Some("300"), None, None)
+                .unwrap()
+                .goldbach_sync_interval,
+            Some(Duration::from_secs(300))
+        );
+        for raw in ["0", "59", "abc", "86401"] {
+            let error =
+                config(Some(raw), None, None).expect_err("invalid interval must be rejected");
+            assert!(
+                error.contains("PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS"),
+                "invalid sync interval must reference PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS"
+            );
+        }
+        // The CLI must be an absolute path when provided; current_exe is one
+        // on every platform.
+        assert!(config(None, Some("relative/cli"), None).is_err());
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            config(None, Some(exe.to_str().unwrap()), None)
+                .unwrap()
+                .goldbach_cli,
+            Some(exe.clone())
+        );
+        // The staging allow-list parses comma-separated prefixes, dropping blanks.
+        assert_eq!(
+            config(None, None, Some("L-a-, ,L-b-"))
+                .unwrap()
+                .goldbach_sync_staging_allow,
+            vec!["L-a-".to_string(), "L-b-".to_string()]
+        );
+        assert!(config(None, None, None)
+            .unwrap()
+            .goldbach_sync_staging_allow
+            .is_empty());
+        // The site defaults to the public Goldbach site.
+        assert_eq!(
+            config(None, None, None).unwrap().goldbach_site,
+            "https://www.goldbach.tech"
+        );
     }
 }

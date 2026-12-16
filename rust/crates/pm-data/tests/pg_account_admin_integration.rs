@@ -515,6 +515,8 @@ async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
     join.session_hash = "join-one".into();
     join.now = 3000.;
     join.open_registration = false;
+    // Closed registration stays invite-only for first-time members (#515
+    // review): even the automatic low-tier grant requires an invite here.
     assert!(matches!(
         repo.join_github(&join, &[]).await,
         Err(DataError::NotFound(_))
@@ -526,15 +528,37 @@ async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
         .execute(&mut *lock)
         .await
         .unwrap();
-    assert_eq!(
+    // #515: a first-time join also carries the automatic low-tier grants, so
+    // the joined role set is the sorted union of defaults and the request.
+    let mut joined_roles =
         tokio::time::timeout(Duration::from_secs(5), repo.join_github(&join, &[]))
             .await
             .unwrap()
             .unwrap()
-            .roles,
-        ["prover"]
+            .roles;
+    joined_roles.sort();
+    assert_eq!(
+        joined_roles,
+        vec!["draft_verifier".to_string(), "prover".to_string()]
     );
     lock.rollback().await.unwrap();
+
+    // A second session for the same account can use the other low-tier grant.
+    // Repeated login must neither change the binding nor duplicate its audit.
+    join.session_hash = "join-two".into();
+    join.roles = vec!["draft_verifier".into()];
+    let mut repeated = repo.join_github(&join, &[]).await.unwrap().roles;
+    repeated.sort();
+    assert_eq!(repeated, joined_roles);
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM github_audit WHERE github_id=9001 AND member_id='JoinDemo'",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(actions, ["bind"]);
+
+    join.session_hash = "join-one".into();
     join.roles = vec!["planner".into()];
     assert!(repo.join_github(&join, &[]).await.is_err());
     repo.create_invite(&InsertInviteParams {
@@ -562,8 +586,11 @@ async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
         now: 3001.,
     };
     let (a, b) = tokio::join!(repo.join_github(&join, &[]), repo.join_github(&other, &[]));
-    assert_eq!(a.unwrap().roles, ["planner"]);
-    assert_eq!(b.unwrap().roles, ["planner"]);
+    // #515: the member already carries the automatic draft_verifier from the
+    // first join, and the planner branch of extend_member_roles replaces only
+    // prover, so the granted set keeps draft_verifier alongside planner.
+    assert_eq!(a.unwrap().roles, ["draft_verifier", "planner"]);
+    assert_eq!(b.unwrap().roles, ["draft_verifier", "planner"]);
     join.session_hash = "other".into();
     join.member_id = "joindemo".into();
     assert!(matches!(

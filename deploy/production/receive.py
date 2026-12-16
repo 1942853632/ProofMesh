@@ -131,8 +131,8 @@ def switch(link, target):
     os.replace(pending, link)
 
 
-def fetch(url):
-    with urlopen(url, timeout=5) as response:
+def fetch(url, *, timeout=5):
+    with urlopen(url, timeout=timeout) as response:
         if response.url != url:
             raise ValueError("unexpected redirect")
         return response.read()
@@ -218,6 +218,16 @@ def check_mcp(target):
         raise RuntimeError("public MCP did not expose the participant contract")
 
 
+def check_cluster(origin):
+    url = origin + "/api/cluster/live?public=1"
+    try:
+        body = fetch(url, timeout=30)
+    except TimeoutError:
+        # A cold snapshot can exceed the short deadline used for static files.
+        body = fetch(url, timeout=30)
+    json.loads(body)
+
+
 def verify(component, target):
     if component == "host":
         pid = subprocess.check_output(
@@ -230,7 +240,7 @@ def verify(component, target):
             runtime = json.loads(fetch(origin + "/api/runtime"))
             if runtime["version"] != read(target / "release.json")["version"]:
                 raise RuntimeError("wrong runtime version")
-            json.loads(fetch(origin + "/api/cluster/live?public=1"))
+            check_cluster(origin)
             if runtime.get("github_login") is not True:
                 raise RuntimeError("GitHub login not advertised")
         check_legacy_client()

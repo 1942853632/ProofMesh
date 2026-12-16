@@ -981,7 +981,17 @@ impl AccountAdminRepository for PgRepositories {
             {
                 return Err(DataError::Conflict("pending legacy binding".into()));
             }
-            Vec::new()
+            // #515: first-time members start from the low-tier default grants;
+            // bind_only joins derive their roles from the invitation and never
+            // seed defaults.
+            if params.bind_only {
+                Vec::new()
+            } else {
+                DEFAULT_NEW_MEMBER_GRANTS
+                    .iter()
+                    .map(|role| role.to_string())
+                    .collect()
+            }
         };
         let roles = if params.bind_only {
             let (role, raw): (String, String) = sqlx::query_as(
@@ -1000,7 +1010,10 @@ impl AccountAdminRepository for PgRepositories {
         } else {
             extend_member_roles(&current, &params.roles)
         };
-        if roles.iter().all(|r| current.contains(r)) {
+        // #515: a new member must always reach the INSERT below even when the
+        // default grants already cover the requested roles; only an existing
+        // member whose roles are unchanged short-circuits (idempotent re-login).
+        if existing.is_some() && roles.iter().all(|r| current.contains(r)) {
             return Ok(GitHubMembership {
                 member_id: member.clone(),
                 roles,
@@ -1008,6 +1021,10 @@ impl AccountAdminRepository for PgRepositories {
         }
         let adding_planner =
             roles.iter().any(|r| r == "planner") && !current.iter().any(|r| r == "planner");
+        // Closed registration stays invite-only for first-time members too:
+        // PROOFMESH_OPEN_REGISTRATION=0 is the private-Host opt-out, and the
+        // automatic low-tier grant only bypasses the code on open-registration
+        // Hosts. Planner keeps its invite gate for everyone.
         if !params.bind_only && (adding_planner || !params.open_registration) {
             let denied =
                 || DataError::NotFound("valid invitation required for requested roles".into());

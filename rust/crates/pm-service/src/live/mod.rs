@@ -13,14 +13,32 @@ use pm_domain::{ClusterLiveRaw, DomainError, HealthStatus, RuntimeInfo, Schedule
 use serde_json::{json, Value};
 pub use snapshot::{snapshot_etag, LiveSnapshot};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use tiers::{tier_catalog_payload, TierConfig};
+
+/// Optional sections of the live dashboard. The default wire view includes both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveSections {
+    Online,
+    Dashboard {
+        tasks_summary: bool,
+        leaderboards: bool,
+    },
+}
+
+/// The HTTP and MCP readers share the host's rules and redaction inputs.
+#[derive(Clone, Default)]
+pub struct ModelTierCatalog {
+    tiers: Arc<TierConfig>,
+    secrets: Arc<[String]>,
+}
 
 pub struct LiveService<R, S> {
     pub(crate) evidence: std::sync::Arc<dyn crate::workbench::ImportEvidence>,
     repo: R,
     system: DefaultHostService<S>,
-    tiers: TierConfig,
-    secrets: Vec<String>,
+    tiers: Arc<TierConfig>,
+    secrets: Arc<[String]>,
     public_dashboard: bool,
     pub worker_stale_seconds: f64,
     tier_summary: Value,
@@ -40,8 +58,8 @@ impl<R, S> LiveService<R, S> {
             repo,
             system: DefaultHostService::new(system),
             tier_summary: tiers::summary(&tiers.tier_overrides),
-            tiers,
-            secrets,
+            tiers: Arc::new(tiers),
+            secrets: secrets.into(),
             public_dashboard: config.public_dashboard,
             worker_stale_seconds: 90.0,
         }
@@ -63,15 +81,58 @@ impl<R, S> LiveService<R, S> {
         model_id: Option<&str>,
     ) -> Result<Value, DomainError> {
         self.authorize(auth, ReadRoute::ModelTiers)?;
+        self.model_tier_catalog().query(auth, model_id)
+    }
+
+    pub fn model_tier_catalog(&self) -> ModelTierCatalog {
+        ModelTierCatalog {
+            tiers: self.tiers.clone(),
+            secrets: self.secrets.clone(),
+        }
+    }
+}
+
+impl ModelTierCatalog {
+    /// A nonempty list is essential: the repository interprets an empty
+    /// list as unrestricted. U and C share the minimum rank.
+    pub(crate) fn eligible_minima(
+        &self,
+        auth: &AuthContext,
+        model_id: &str,
+    ) -> Result<Vec<String>, DomainError> {
+        let model = self.checked_model(model_id)?;
+        let tier = self.tiers.tier_for(
+            &model,
+            auth.member_id.as_deref().filter(|_| auth.authenticated()),
+        );
+        Ok(["C", "B", "A", "S"]
+            .into_iter()
+            .filter(|minimum| tiers::tier_rank(minimum) <= tiers::tier_rank(&tier))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn checked_model(&self, id: &str) -> Result<String, DomainError> {
+        let normalized = tiers::normalize_model_id(id)?;
+        if scrub(id, &self.secrets) != id {
+            return Err(DomainError::BadRequest("invalid model_id".into()));
+        }
+        Ok(normalized)
+    }
+
+    // Each transport authorizes the caller separately. Prover instances may
+    // use the MCP tool even though they cannot access dashboard routes.
+    pub(crate) fn query(
+        &self,
+        auth: &AuthContext,
+        model_id: Option<&str>,
+    ) -> Result<Value, DomainError> {
         let rules = self
             .tiers
             .rules(auth.member_id.as_deref().filter(|_| auth.authenticated()));
         let mut value = tier_catalog_payload(&rules);
         if let Some(id) = model_id {
-            let normalized = tiers::normalize_model_id(id)?;
-            if scrub(id, &self.secrets) != id {
-                return Err(DomainError::BadRequest("invalid model_id".into()));
-            }
+            let normalized = self.checked_model(id)?;
             value["classification"] = tiers::classify_model(&normalized, &rules);
         }
         redact(&mut value, &self.secrets);
@@ -219,10 +280,10 @@ pub(crate) async fn leaderboard_for_repo<R: ClusterRepository>(
     now: f64,
 ) -> Result<Value, DomainError> {
     let raw = repo
-        .live_projection(now, 90.0, false)
+        .live_projection_with_details(now, 90.0, false, false)
         .await
         .map_err(DataError::into_domain)?;
-    let report = contribution::aggregate(&raw.contributions, &online_members(&raw), &[])?;
+    let report = contribution::aggregate(&raw.contributions, &online_members(&raw), &[], true)?;
     let boards = report.leaderboards;
     let members = boards.get("members").cloned().unwrap_or_else(|| json!([]));
     Ok(json!({
@@ -256,6 +317,29 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         host_started_at: Option<f64>,
         online_window_seconds: f64,
     ) -> Result<LiveSnapshot, DomainError> {
+        self.cluster_live_sections(
+            auth,
+            now,
+            public,
+            host_started_at,
+            online_window_seconds,
+            LiveSections::Dashboard {
+                tasks_summary: true,
+                leaderboards: true,
+            },
+        )
+        .await
+    }
+
+    pub async fn cluster_live_sections(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        public: bool,
+        host_started_at: Option<f64>,
+        online_window_seconds: f64,
+        sections: LiveSections,
+    ) -> Result<LiveSnapshot, DomainError> {
         self.authorize(
             auth,
             if public {
@@ -265,38 +349,73 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             },
         )?;
         let public = public || auth.verifier_only();
+        let LiveSections::Dashboard {
+            tasks_summary,
+            leaderboards,
+        } = sections
+        else {
+            let raw = self
+                .repo
+                .online_projection(now, online_window_seconds)
+                .await
+                .map_err(DataError::into_domain)?;
+            let stale = raw
+                .capacity
+                .host
+                .as_ref()
+                .map_or(self.worker_stale_seconds, |h| h.worker_stale_seconds);
+            let workers = raw
+                .verifiers
+                .iter()
+                .filter(|w| now - w.last_heartbeat_at <= stale)
+                .count();
+            let payload = json!({"online":{
+                "total_nodes": online_members(&raw).len()+workers,
+                "window_seconds":online_window_seconds,
+            }});
+            return Ok(LiveSnapshot {
+                etag: snapshot_etag(&payload, public),
+                payload,
+            });
+        };
         let raw = self
             .repo
-            .live_projection(now, online_window_seconds, !public)
+            .live_projection_with_details(now, online_window_seconds, !public, tasks_summary)
             .await
             .map_err(DataError::into_domain)?;
-        let mut tasks = Vec::with_capacity(raw.tasks.len());
-        for task in &raw.tasks {
-            let nodes = raw
-                .task_nodes
-                .get(&task.task_id)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let failures = (!public).then(|| {
-                raw.task_failures
+        let mut tasks = Vec::new();
+        if tasks_summary {
+            for task in &raw.tasks {
+                let nodes = raw
+                    .task_nodes
                     .get(&task.task_id)
                     .map(Vec::as_slice)
-                    .unwrap_or_default()
-            });
-            let entry =
-                crate::workbench::summary(task.clone(), nodes, self.evidence.as_ref(), failures);
-            let t = &entry.task;
-            let row = json!({
-                "task_id":t.task_id, "module_name":t.module_name, "status":t.status,
-                "owner_planner":t.owner_planner, "priority":t.priority,
-                "tags":if public { &[][..] } else { &t.tags[..] },
-                "dispatch_enabled":t.dispatch_enabled, "catalogue_paused":entry.catalogue_paused,
-                "open_nodes":t.open_nodes, "leased_nodes":t.leased_nodes,
-                "verified_leaves":t.verified_leaves, "total_leaves":t.total_leaves,
-                "needs_replan_nodes":t.needs_replan_nodes, "paused_count":t.paused_count,
-                "solvability": entry.solvability, "solvability_tags":entry.solvability_tags,
-            });
-            tasks.push(row);
+                    .unwrap_or_default();
+                let failures = (!public).then(|| {
+                    raw.task_failures
+                        .get(&task.task_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                });
+                let entry = crate::workbench::summary(
+                    task.clone(),
+                    nodes,
+                    self.evidence.as_ref(),
+                    failures,
+                );
+                let t = &entry.task;
+                let row = json!({
+                    "task_id":t.task_id, "module_name":t.module_name, "status":t.status,
+                    "owner_planner":t.owner_planner, "priority":t.priority,
+                    "tags":if public { &[][..] } else { &t.tags[..] },
+                    "dispatch_enabled":t.dispatch_enabled, "catalogue_paused":entry.catalogue_paused,
+                    "open_nodes":t.open_nodes, "leased_nodes":t.leased_nodes,
+                    "verified_leaves":t.verified_leaves, "total_leaves":t.total_leaves,
+                    "needs_replan_nodes":t.needs_replan_nodes, "paused_count":t.paused_count,
+                    "solvability": entry.solvability, "solvability_tags":entry.solvability_tags,
+                });
+                tasks.push(row);
+            }
         }
         let mut value = snapshot::project(
             self,
@@ -307,6 +426,8 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
                 started: host_started_at.unwrap_or(now),
                 seconds: online_window_seconds,
                 public,
+                tasks_summary,
+                leaderboards,
                 viewer_member: auth.member_id.clone(),
                 admin: auth.is_host_admin(),
             },
@@ -331,13 +452,14 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
     ) -> Result<Value, DomainError> {
         let raw = self
             .repo
-            .live_projection(now, online_window_seconds, false)
+            .live_projection_with_details(now, online_window_seconds, false, false)
             .await
             .map_err(DataError::into_domain)?;
         let report = contribution::aggregate(
             &raw.contributions,
             &online_members(&raw),
             &self.tiers.tier_overrides,
+            true,
         )?;
         let leaderboards = report.leaderboards;
         let members = leaderboards

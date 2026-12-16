@@ -425,6 +425,67 @@ fn routing_uses_exact_then_ordered_globs_with_member_privacy() {
         .contains(&json!("personal")));
 }
 #[tokio::test]
+async fn dispatch_and_private_live_use_the_callers_tier_without_sharing_exceptions() {
+    let db = repo();
+    let model = "gpt-6.3-astra";
+    db.seed(|s| {
+        for name in ["Ada", "Bo"] {
+            s.presence.push(MemberPresenceRecord {
+                member_key: name.into(),
+                roles: vec!["prover".into()],
+                last_seen_at: 99.,
+                model_id: model.into(),
+                ..Default::default()
+            });
+        }
+    });
+    let registry = ServiceRegistry::new(
+        db.clone(),
+        db,
+        config(),
+        TierConfig {
+            tier_overrides: vec![("gpt-*".into(), "A".into())],
+            member_tier_overrides: [("Ada".into(), vec![(model.into(), "S".into())])].into(),
+        },
+    );
+    let query = dispatch::DispatchQuery::parse(None, None, None, Some(model), None).unwrap();
+    for (name, expected) in [("Ada", "S"), ("Bo", "A")] {
+        let auth = member("prover", name);
+        let queue = registry
+            .workbench
+            .dispatch_queue(&auth, 100., &query, "lean")
+            .await
+            .unwrap();
+        assert_eq!(queue["caller_tier"], expected);
+        assert_eq!(
+            queue["caller_tier"],
+            registry.live.model_tiers_for(&auth, Some(model)).unwrap()["classification"]["tier"]
+        );
+    }
+    for (caller, public, ada_tier) in [
+        (member("prover", "Ada"), false, "S"),
+        (member("admin", "ops"), false, "S"),
+        (member("prover", "Bo"), false, "A"),
+        (member("prover", "Ada"), true, "A"),
+        (AuthContext::default(), true, "A"),
+    ] {
+        let snapshot = registry
+            .live
+            .cluster_live(&caller, 100., public, None, 10.)
+            .await
+            .unwrap();
+        let rows = snapshot.payload["online"]["provers"]["members"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["member"], "Ada");
+        assert_eq!(rows[0]["model_tier"], ada_tier);
+        assert_eq!(rows[1]["member"], "Bo");
+        assert_eq!(rows[1]["model_tier"], "A");
+    }
+}
+
+#[tokio::test]
 async fn notice_feeds_apply_route_audience_privacy_and_time() {
     let db = repo();
     db.seed(|s| {
@@ -615,6 +676,50 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
         .contains("Ada | 6.00 pts"));
     for field in ["hardware", "verifiers", "recent_notes", "private-slot"] {
         assert!(!board.to_string().contains(field));
+    }
+    let badge = svc
+        .cluster_live_sections(
+            &AuthContext::default(),
+            100.,
+            true,
+            Some(80.),
+            10.,
+            crate::live::LiveSections::Online,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        badge.payload,
+        json!({"online":{"window_seconds":10.0,"total_nodes":snapshot.payload["online"]["total_nodes"]}})
+    );
+    for tasks_summary in [true, false] {
+        for leaderboards in [true, false] {
+            let sections = crate::live::LiveSections::Dashboard {
+                tasks_summary,
+                leaderboards,
+            };
+            let slim = svc
+                .cluster_live_sections(
+                    &AuthContext::default(),
+                    100.,
+                    true,
+                    Some(80.),
+                    10.,
+                    sections,
+                )
+                .await
+                .unwrap();
+            let mut expected = snapshot.payload.clone();
+            let fields = expected.as_object_mut().unwrap();
+            if !tasks_summary {
+                fields.remove("tasks_summary");
+            }
+            if !leaderboards {
+                fields.remove("leaderboards");
+            }
+            assert_eq!(slim.payload, expected);
+            assert_eq!(slim.etag == snapshot.etag, tasks_summary && leaderboards);
+        }
     }
     let p = &snapshot.payload;
     assert_eq!(p["maintenance"], true);

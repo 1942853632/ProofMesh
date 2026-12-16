@@ -12,8 +12,12 @@ pub mod live;
 pub mod mcp;
 pub mod metrics;
 pub mod oauth;
+pub mod patrol;
 pub mod planner;
+pub mod reflux;
 pub mod runtime;
+pub mod sync;
+pub mod task_breaker;
 pub mod tasks;
 pub mod verifiers;
 
@@ -73,6 +77,13 @@ pub fn endpoint_directory() -> &'static Value {
             "leaderboard": "/api/leaderboard",
             "tasks": "/api/tasks",
             "dispatch_queue": "/api/dispatch/queue",
+            "patrol_candidates": "/api/patrol/candidates",
+            "patrol_digest": "/api/patrol/digest",
+            "patrol_review": "/api/patrol/candidates/review",
+            "patrol_run": "/api/patrol/run",
+            "sync_health": "/api/goldbach/sync-health",
+            "reflux_congestion": "/api/goldbach/reflux-congestion",
+            "task_breaker": "/api/goldbach/task-breaker",
             "models_tiers": "/api/models/tiers",
             "site_notices": "/api/site-notices",
             "notices": "/api/notices",

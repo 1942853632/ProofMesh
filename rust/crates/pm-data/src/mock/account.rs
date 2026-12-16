@@ -224,6 +224,10 @@ impl AccountAdminRepository for MockAccountRepo {
             .ok_or(DataError::InvalidGitHubSession)?
             .clone();
         let uid = session.github_id;
+        // #515: an explicit new-member flag; the default grants below make
+        // `current` non-empty for first-time members, so the old
+        // `current.is_empty()` check no longer distinguishes them.
+        let is_new_member = !s.github_members.contains_key(&uid);
         let current = if let Some(m) = s.github_members.get(&uid) {
             if p.bind_only || m.member_id != p.member_id {
                 return Err(DataError::Conflict("GitHub account already bound".into()));
@@ -248,7 +252,17 @@ impl AccountAdminRepository for MockAccountRepo {
                     "member_id is already registered".into(),
                 ));
             }
-            vec![]
+            // #515: first-time members start from the low-tier default grants;
+            // bind_only joins derive their roles from the invitation and never
+            // seed defaults.
+            if p.bind_only {
+                Vec::new()
+            } else {
+                DEFAULT_NEW_MEMBER_GRANTS
+                    .iter()
+                    .map(|role| role.to_string())
+                    .collect()
+            }
         };
         let roles = if p.bind_only {
             let invite = s
@@ -271,8 +285,12 @@ impl AccountAdminRepository for MockAccountRepo {
             extend_member_roles(&current, &p.roles)
         };
         let adding = roles.iter().any(|r| r == "planner" && !current.contains(r));
+        // Mirror PgRepositories: a first-time join always counts as adding
+        // (it creates the row with the default grants even when the request is
+        // already covered), and closed registration gates first-time members
+        // too.
         if !p.bind_only
-            && roles.iter().any(|r| !current.contains(r))
+            && (is_new_member || roles.iter().any(|r| !current.contains(r)))
             && (adding || !p.open_registration)
         {
             let inv = s
@@ -291,7 +309,7 @@ impl AccountAdminRepository for MockAccountRepo {
                 })?;
             inv.record.uses_count += 1;
         }
-        if current.is_empty() {
+        if is_new_member {
             s.github_members.insert(
                 uid,
                 GitHubMemberRecord {
