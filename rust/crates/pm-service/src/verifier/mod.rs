@@ -375,6 +375,20 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             ));
         }
 
+        // `claim_id` is the worker's idempotency key: a claim whose response was lost is
+        // retried with the same key and must return the job it already leased, even when
+        // dispatch health or the slot cap would reject a new claim.
+        if let Some(claim_id) = input.claim_id.as_deref().filter(|id| !id.is_empty()) {
+            if let Some(job) = self
+                .repo
+                .find_claimed_verification_job(&worker.worker_id, claim_id, now)
+                .await
+                .map_err(DataError::into_domain)?
+            {
+                return Ok(Some(job));
+            }
+        }
+
         // Respect dispatch health (cooldowns, memory pressure, self-check, staleness) and slot cap.
         if !is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
             || (participant_shared_drafts
