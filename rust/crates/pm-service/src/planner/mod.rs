@@ -308,7 +308,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             imports: validated_imports,
             backend,
             allowed_imports: permitted.into_iter().collect(),
-            shared_prelude: input.shared_prelude,
+            // The guard above rejects every non-blank prelude, and downstream SQL compares
+            // `tasks.shared_prelude` against the exact empty string, so normalize a blank
+            // input instead of storing it verbatim.
+            shared_prelude: String::new(),
             owner_planner,
             co_planners,
             priority,
@@ -713,10 +716,26 @@ mod tests {
             DomainError::BadRequest(_)
         ));
 
-        // A blank prelude stays an empty prelude.
-        let mut blank = input;
-        blank.shared_prelude = "  \n ".into();
-        assert!(svc.create_task(&alice, blank).await.is_ok());
+        // A blank prelude is normalized to the empty string the downstream SQL expects
+        // (`tasks.shared_prelude = ''`), never stored verbatim.
+        for (index, blank_prelude) in ["  \n ", "\u{0b}", "\u{0c}"].into_iter().enumerate() {
+            let mut blank = input.clone();
+            blank.task_id = format!("L-prelude-{index}");
+            blank.root_node_id = format!("r_prelude_{index}");
+            blank.shared_prelude = blank_prelude.into();
+            assert!(svc.create_task(&alice, blank).await.is_ok());
+            let stored = repo.inspect(|state| {
+                state
+                    .created_tasks
+                    .last()
+                    .map(|params| params.shared_prelude.clone())
+                    .unwrap_or_default()
+            });
+            assert_eq!(
+                stored, "",
+                "a blank shared_prelude must be stored as an empty string, not {blank_prelude:?}"
+            );
+        }
     }
 
     #[tokio::test]
