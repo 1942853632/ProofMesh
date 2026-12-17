@@ -690,7 +690,7 @@ impl VerifierQueueRepository for MockVerifierRepo {
     async fn complete_verification_job(
         &self,
         req: &CompleteVerificationJobRequest,
-    ) -> Result<(), DataError> {
+    ) -> Result<CompletionOutcome, DataError> {
         self.queue.complete_verification_job(req).await
     }
 

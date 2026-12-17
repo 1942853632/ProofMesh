@@ -730,6 +730,101 @@ async fn retried_claim_id_returns_the_leased_job_instead_of_a_second_claim() {
     assert_eq!(replay.lease_expires_at, first.lease_expires_at);
 }
 
+/// #413 §2: `completion_digest` is the worker's idempotency key for `/complete`. A completion
+/// whose response was lost is retried with the same job, worker, lease epoch, terminal status
+/// and digest; the Host must replay it instead of returning a stale-lease conflict, and must
+/// not record the worker outcome a second time.
+#[tokio::test]
+async fn retried_completion_digest_replays_without_recording_the_worker_outcome_twice() {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let now = 4_000.0;
+    let alice = trusted_caller("alice");
+
+    svc.record_heartbeat(
+        &alice,
+        &heartbeat_req("w-complete", "2.14.0", r#"{"protocol_version":2}"#),
+        now,
+    )
+    .await
+    .unwrap();
+    repo.seed_queue(|q| {
+        q.verification_jobs.push(MockVerificationJob {
+            job_id: "vj_complete".into(),
+            created_at: now,
+            seq: 1,
+            ..Default::default()
+        });
+    });
+
+    let job = svc
+        .claim_verification_job(
+            &alice,
+            &ClaimJobInput {
+                worker_id: "w-complete".into(),
+                instance_id: None,
+                backend: "lean".into(),
+                ..Default::default()
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("claim");
+
+    let input = CompleteJobInput {
+        job_id: job.job_id.clone(),
+        worker_id: "w-complete".into(),
+        lease_epoch: job.lease_epoch,
+        report: VerifyResultReport {
+            ok: true,
+            guard_ok: true,
+            backend: "lean".into(),
+            compiler_checked: true,
+            duration_ms: 120,
+            completion_digest: Some("digest-complete".into()),
+            ..Default::default()
+        },
+    };
+
+    let first = svc
+        .complete_verification_job(&alice, &input, now + 5.0)
+        .await
+        .expect("the first completion commits");
+    assert!(first.effective_ok);
+    let after_first = repo
+        .get_worker("w-complete", now + 5.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_first.jobs_completed, 1);
+
+    // The response was lost and the worker retries the identical completion.
+    let replay = svc
+        .complete_verification_job(&alice, &input, now + 6.0)
+        .await
+        .expect("a retried completion must replay the committed result");
+    assert!(replay.effective_ok);
+    let after_replay = repo
+        .get_worker("w-complete", now + 6.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_replay.jobs_completed, 1,
+        "replay must not record the worker outcome a second time"
+    );
+
+    // A different digest is a different result and stays fenced.
+    let mut other = input.clone();
+    other.report.completion_digest = Some("digest-other".into());
+    assert!(matches!(
+        svc.complete_verification_job(&alice, &other, now + 7.0)
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+}
+
 #[tokio::test]
 async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown() {
     let repo = MockVerifierRepo::new();

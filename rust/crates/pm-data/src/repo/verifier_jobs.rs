@@ -110,7 +110,7 @@ pub trait VerifierQueueRepository: Send + Sync {
     async fn complete_verification_job(
         &self,
         req: &CompleteVerificationJobRequest,
-    ) -> Result<(), DataError>;
+    ) -> Result<CompletionOutcome, DataError>;
 
     async fn claim_certificate_job(
         &self,
@@ -260,7 +260,7 @@ impl VerifierQueueRepository for PgRepositories {
     async fn complete_verification_job(
         &self,
         req: &CompleteVerificationJobRequest,
-    ) -> Result<(), DataError> {
+    ) -> Result<CompletionOutcome, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
         let locked = sqlx::query(LOCK_VERIFICATION_JOB_FOR_COMPLETION)
             .bind(&req.job_id)
@@ -270,7 +270,36 @@ impl VerifierQueueRepository for PgRepositories {
             .fetch_optional(&mut *tx)
             .await?;
         let Some(locked) = locked else {
-            return Err(stale_lease("verification job"));
+            // `completion_digest` is the worker's idempotency key: a completion whose response
+            // was lost is retried with the same job, worker, lease epoch, terminal status and
+            // digest. Replay the committed result instead of fencing the retry, and leave the
+            // job, its attempt and the worker slot untouched.
+            let expected_status = match req.terminal_status {
+                VerificationTerminalStatus::Done => "DONE",
+                VerificationTerminalStatus::Failed => "FAILED",
+                // A requeue released the lease and cleared the worker, so the job may already
+                // belong to someone else. Never replay it.
+                VerificationTerminalStatus::Requeue => return Err(stale_lease("verification job")),
+            };
+            let Some(digest) = req
+                .completion_digest
+                .as_deref()
+                .filter(|digest| !digest.is_empty())
+            else {
+                return Err(stale_lease("verification job"));
+            };
+            let stored: Option<String> = sqlx::query_scalar(SELECT_COMPLETED_JOB_BY_DIGEST)
+                .bind(&req.job_id)
+                .bind(&req.worker_id)
+                .bind(req.lease_epoch)
+                .bind(digest)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if stored.as_deref() != Some(expected_status) {
+                return Err(stale_lease("verification job"));
+            }
+            tx.commit().await?;
+            return Ok(CompletionOutcome::Replayed);
         };
         let started_at: Option<f64> = locked.try_get("started_at")?;
         let required_replicas: i32 = locked.try_get("required_replicas")?;
@@ -437,7 +466,7 @@ impl VerifierQueueRepository for PgRepositories {
         )
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(CompletionOutcome::Applied)
     }
 
     async fn claim_certificate_job(
@@ -856,6 +885,16 @@ WHERE job_id = $1
   AND lease_epoch = $3
   AND lease_expires_at > $4
 FOR UPDATE";
+
+// A completion that already committed keeps its worker, lease epoch and digest, so a lost
+// response can be replayed by matching all four. Read-only: no row is locked or updated.
+const SELECT_COMPLETED_JOB_BY_DIGEST: &str = "
+SELECT status
+FROM verification_jobs
+WHERE job_id = $1
+  AND worker_id = $2
+  AND lease_epoch = $3
+  AND completion_digest = $4";
 
 const HEARTBEAT_VERIFICATION_JOB: &str = "
 UPDATE verification_jobs

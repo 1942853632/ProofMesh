@@ -240,7 +240,7 @@ async fn run_single_workload(
                                     counts_toward_job_outcome: Some(true),
                                     now: now + 0.0005,
                                 };
-                                repo.complete_verification_job(&complete).await
+                                repo.complete_verification_job(&complete).await.map(|_| ())
                             }
                             Ok(None) => Ok(()),
                             Err(err) => Err(err),

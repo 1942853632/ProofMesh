@@ -348,7 +348,10 @@ async fn exercise_pg_quorum(pool: &PgPoolHandle, repo: &PgRepositories, agree: b
     let mut stale = 0;
     while let Some(result) = completions.join_next().await {
         match result.unwrap() {
-            Ok(()) => accepted += 1,
+            Ok(CompletionOutcome::Applied) => accepted += 1,
+            Ok(CompletionOutcome::Replayed) => {
+                panic!("a competing vote with a different digest must not replay")
+            }
             Err(DataError::Conflict(_)) => stale += 1,
             Err(other) => panic!("unexpected quorum completion error: {other}"),
         }
@@ -2182,6 +2185,173 @@ async fn postgres_claim_verification_job_replays_the_same_claim_id() {
                 stale.as_ref().map(|job| job.job_id.as_str()) != Some(first.job_id.as_str()),
                 "an expired lease must not be replayed"
             );
+            pool.close().await;
+        }))
+        .await;
+
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}
+
+/// #413 §2: `completion_digest` is the worker's idempotency key for `/complete`. When the
+/// response to a committed completion is lost, the retried completion must replay instead of
+/// failing with a stale-lease conflict, and must not reopen or re-finish an attempt.
+#[tokio::test]
+async fn postgres_complete_verification_job_replays_the_same_completion_digest() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!("Skipping completion digest replay contract (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!(
+        "pm_complete_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+
+    let dsn_for_task = dsn.clone();
+    let schema_for_task = schema.clone();
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task))
+                .await;
+            let pool = PgPoolHandle::connect(&PgPoolConfig {
+                max_connections: 4,
+                acquire_timeout: Duration::from_secs(10),
+                statement_timeout: Some(Duration::from_secs(15)),
+                ..PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task)
+            })
+            .await
+            .unwrap();
+            let repo = PgRepositories::new(pool.clone())
+                .with_notify_channel(queue_channel_for_schema(Some(&schema_for_task)));
+
+            sqlx::query(
+                "INSERT INTO verifier_workers(worker_id, trusted, member_id, backend, max_concurrency, last_heartbeat_at)
+                 VALUES ('worker-complete', 1, 'ada', 'lean', 2, 100.0)",
+            )
+            .execute(pool.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at)
+                 VALUES ('job-complete-1', 'L1', 'lean', 'QUEUED', 'first', 100.0)",
+            )
+            .execute(pool.pool())
+            .await
+            .unwrap();
+
+            let claimed = repo
+                .claim_verification_job(&ClaimVerificationJobRequest {
+                    caller_trusted: true,
+                    worker_id: "worker-complete".into(),
+                    worker_member_id: Some("ada".into()),
+                    backend: "lean".into(),
+                    kinds: vec!["L1".into()],
+                    lease_ttl_seconds: 60.0,
+                    now: 200.0,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .expect("first claim");
+
+            let complete = |digest: Option<&str>,
+                            terminal_status: VerificationTerminalStatus,
+                            now: f64| {
+                CompleteVerificationJobRequest {
+                    job_id: claimed.job_id.clone(),
+                    worker_id: claimed.worker_id.clone(),
+                    lease_epoch: claimed.lease_epoch,
+                    terminal_status,
+                    result_json: Some(r#"{"ok":true}"#.into()),
+                    completion_digest: digest.map(str::to_string),
+                    execution_class: Some("LEAN_DIAG".into()),
+                    retryable: Some(false),
+                    counts_toward_job_outcome: Some(true),
+                    now,
+                }
+            };
+
+            let applied = repo
+                .complete_verification_job(&complete(
+                    Some("digest-a"),
+                    VerificationTerminalStatus::Done,
+                    201.0,
+                ))
+                .await
+                .expect("the first completion commits");
+            assert_eq!(applied, CompletionOutcome::Applied);
+
+            // The response was lost and the worker retries the identical completion.
+            let replay = repo
+                .complete_verification_job(&complete(
+                    Some("digest-a"),
+                    VerificationTerminalStatus::Done,
+                    202.0,
+                ))
+                .await
+                .expect("a retried completion must replay the committed result");
+            assert_eq!(replay, CompletionOutcome::Replayed);
+
+            let (status, digest, attempts, active_jobs, attempt_rows, finished): (
+                String,
+                Option<String>,
+                i32,
+                i32,
+                i64,
+                i64,
+            ) = sqlx::query_as(
+                "SELECT j.status, j.completion_digest, j.attempts,
+                        (SELECT active_jobs FROM verifier_workers WHERE worker_id = 'worker-complete'),
+                        (SELECT count(*) FROM verification_attempts WHERE job_id = j.job_id),
+                        (SELECT count(*) FROM verification_attempts WHERE job_id = j.job_id AND finished_at IS NOT NULL)
+                 FROM verification_jobs j WHERE j.job_id = $1",
+            )
+            .bind(&claimed.job_id)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+            assert_eq!(status, "DONE");
+            assert_eq!(digest.as_deref(), Some("digest-a"));
+            assert_eq!(
+                (attempts, active_jobs, attempt_rows, finished),
+                (1, 0, 1, 1),
+                "replay must not reopen an attempt, finish it twice or double-count the slot"
+            );
+
+            // A different digest, a missing digest, a different terminal status and a requeue
+            // are not the committed result and stay fenced.
+            for request in [
+                complete(Some("digest-b"), VerificationTerminalStatus::Done, 203.0),
+                complete(None, VerificationTerminalStatus::Done, 203.0),
+                complete(Some("digest-a"), VerificationTerminalStatus::Failed, 203.0),
+                complete(Some("digest-a"), VerificationTerminalStatus::Requeue, 203.0),
+            ] {
+                assert!(matches!(
+                    repo.complete_verification_job(&request).await,
+                    Err(DataError::Conflict(_))
+                ));
+            }
             pool.close().await;
         }))
         .await;

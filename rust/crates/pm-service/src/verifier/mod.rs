@@ -30,12 +30,13 @@ use pm_domain::{
     ClaimCertificateJobRequest, ClaimJobInput, ClaimModuleBuildJobRequest,
     ClaimVerificationJobRequest, ClaimedCertificateJob, ClaimedModuleBuildJob,
     ClaimedVerificationJob, CompleteCertificateJobRequest, CompleteJobInput,
-    CompleteModuleBuildJobRequest, CompleteVerificationJobRequest, CooldownScope, DomainError,
-    ExecutionClass, HealthPolicyConfig, HeartbeatCertificateInput, HeartbeatCertificateJobRequest,
-    HeartbeatJobRequest, HostRuntimeMetrics, MemoryTier, NewHealthEvent, ReclaimReport,
-    RecordWorkerOutcome, SetWorkerCooldownInput, UpsertWorkerHeartbeat, VerificationTerminalStatus,
-    VerifierPoolMetrics, WorkerCaller, WorkerControlRecord, WorkerHealthEventRecord,
-    WorkerHeartbeatInput, WorkerHeartbeatResponse, CHECKPOINT_TARGET, HOST_VERSION,
+    CompleteModuleBuildJobRequest, CompleteVerificationJobRequest, CompletionOutcome,
+    CooldownScope, DomainError, ExecutionClass, HealthPolicyConfig, HeartbeatCertificateInput,
+    HeartbeatCertificateJobRequest, HeartbeatJobRequest, HostRuntimeMetrics, MemoryTier,
+    NewHealthEvent, ReclaimReport, RecordWorkerOutcome, SetWorkerCooldownInput,
+    UpsertWorkerHeartbeat, VerificationTerminalStatus, VerifierPoolMetrics, WorkerCaller,
+    WorkerControlRecord, WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
+    CHECKPOINT_TARGET, HOST_VERSION,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -599,7 +600,8 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             Some(receipt.to_string())
         });
 
-        self.repo
+        let outcome = self
+            .repo
             .complete_verification_job(&CompleteVerificationJobRequest {
                 job_id: input.job_id.clone(),
                 worker_id: input.worker_id.clone(),
@@ -614,6 +616,30 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             })
             .await
             .map_err(DataError::into_domain)?;
+        if outcome == CompletionOutcome::Replayed {
+            // The committed completion already recorded the worker outcome. A completion whose
+            // response was lost is retried with the same digest, and must not double-count
+            // worker health, cooldown or attempt bookkeeping.
+            if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+                let ev = CheckpointEvent::new("service", "verifier_queue", "vjob.complete.host")
+                    .outcome(if classified.effective_ok {
+                        CheckpointOutcome::Ok
+                    } else {
+                        CheckpointOutcome::Error
+                    })
+                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                    .worker_id(Some(input.worker_id.as_str()))
+                    .job_id(Some(input.job_id.as_str()))
+                    .lease_epoch(Some(input.lease_epoch))
+                    .anomaly_if(true, "completion_replayed")
+                    .detail_kv("queue", json!("verification"));
+                tracing::info!(
+                    target: CHECKPOINT_TARGET,
+                    checkpoint_json = %ev.to_json_line()
+                );
+            }
+            return Ok(classified);
+        }
 
         let worker_id_for_log = worker.worker_id.clone();
         let prev_cooldown_level = worker.cooldown_level;

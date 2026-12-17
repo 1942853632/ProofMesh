@@ -508,3 +508,93 @@ async fn mock_queue_shares_one_worker_slot_across_all_job_kinds() {
         .is_some());
     assert_eq!(repo.active_jobs("shared-worker"), Some(1));
 }
+
+/// #413 §2: `completion_digest` is the worker's idempotency key for `/complete`. A completion
+/// whose response was lost is retried with the same job, worker, lease epoch, terminal status
+/// and digest; the Host must replay the committed result instead of fencing the retry.
+#[tokio::test]
+async fn mock_retried_completion_replays_the_committed_result() {
+    let repo = MockQueueRepo::new();
+    repo.seed(|s| {
+        s.workers.insert(
+            "w1".into(),
+            MockWorkerSlot {
+                max_concurrency: 1,
+                active_jobs: 0,
+                last_heartbeat_at: 90.0,
+            },
+        );
+        s.verification_jobs.push(MockVerificationJob {
+            job_id: "j_replay".into(),
+            created_at: 10.0,
+            seq: 1,
+            ..Default::default()
+        });
+    });
+
+    let claimed = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            instance_id: None,
+            worker_id: "w1".into(),
+            backend: "lean".into(),
+            lease_ttl_seconds: 30.0,
+            now: 100.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("claim the queued job");
+
+    let complete = |digest: &str, terminal_status: VerificationTerminalStatus| {
+        CompleteVerificationJobRequest {
+            job_id: claimed.job_id.clone(),
+            worker_id: claimed.worker_id.clone(),
+            lease_epoch: claimed.lease_epoch,
+            terminal_status,
+            result_json: Some("{\"ok\":true}".into()),
+            completion_digest: Some(digest.into()),
+            execution_class: Some("LEAN_DIAG".into()),
+            retryable: Some(false),
+            counts_toward_job_outcome: Some(true),
+            now: 120.0,
+        }
+    };
+    let completions = |repo: &MockQueueRepo| {
+        repo.emitted_events()
+            .iter()
+            .filter(|event| event.as_str() == "verification_completed:j_replay")
+            .count()
+    };
+
+    let applied = repo
+        .complete_verification_job(&complete("digest-1", VerificationTerminalStatus::Done))
+        .await
+        .expect("the first completion commits");
+    assert_eq!(applied, CompletionOutcome::Applied);
+    assert_eq!(repo.active_jobs("w1"), Some(0));
+    assert_eq!(completions(&repo), 1);
+
+    // The response was lost and the worker retries the identical completion.
+    let replay = repo
+        .complete_verification_job(&complete("digest-1", VerificationTerminalStatus::Done))
+        .await
+        .expect("a retried completion must replay the committed result");
+    assert_eq!(replay, CompletionOutcome::Replayed);
+    assert_eq!(
+        completions(&repo),
+        1,
+        "replay must not emit a second completion event"
+    );
+
+    // A different digest or a different terminal status is not the committed result.
+    for request in [
+        complete("digest-2", VerificationTerminalStatus::Done),
+        complete("digest-1", VerificationTerminalStatus::Failed),
+        complete("digest-1", VerificationTerminalStatus::Requeue),
+    ] {
+        assert!(matches!(
+            repo.complete_verification_job(&request).await,
+            Err(DataError::Conflict(_))
+        ));
+    }
+}

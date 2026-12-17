@@ -83,6 +83,17 @@ pub struct CompleteVerificationJobRequest {
     pub now: f64,
 }
 
+/// Result of a verification job completion write.
+///
+/// `Replayed` means an identical completion was already committed (same job, worker, lease
+/// epoch, terminal status and `completion_digest`), so the caller must not apply the
+/// completion's side effects a second time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompletionOutcome {
+    Applied,
+    Replayed,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimCertificateJobRequest {
     pub worker_id: String,

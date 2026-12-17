@@ -47,6 +47,7 @@ pub struct MockVerificationJob {
     pub affinity_until: Option<f64>,
     pub seq: i64,
     pub result_json: Option<String>,
+    pub completion_digest: Option<String>,
 }
 
 impl Default for MockVerificationJob {
@@ -90,6 +91,7 @@ impl Default for MockVerificationJob {
             affinity_until: None,
             seq: 0,
             result_json: None,
+            completion_digest: None,
         }
     }
 }
@@ -400,6 +402,41 @@ fn stale_lease(kind: &str) -> DataError {
     DataError::Conflict(format!("stale or mismatched {kind} lease"))
 }
 
+/// `completion_digest` is the worker's idempotency key: a completion whose response was lost
+/// is retried with the same job, worker, lease epoch, terminal status and digest. Replay the
+/// committed result instead of fencing the retry, without touching the job or its slot.
+fn replay_completed_job(
+    state: &MockQueueState,
+    req: &CompleteVerificationJobRequest,
+) -> Result<CompletionOutcome, DataError> {
+    let expected_status = match req.terminal_status {
+        VerificationTerminalStatus::Done => "DONE",
+        VerificationTerminalStatus::Failed => "FAILED",
+        // A requeue released the lease and cleared the worker, so the job may already belong
+        // to someone else. Never replay it.
+        VerificationTerminalStatus::Requeue => return Err(stale_lease("verification job")),
+    };
+    let Some(digest) = req
+        .completion_digest
+        .as_deref()
+        .filter(|digest| !digest.is_empty())
+    else {
+        return Err(stale_lease("verification job"));
+    };
+    let replayed = state.verification_jobs.iter().any(|job| {
+        job.job_id == req.job_id
+            && job.status == expected_status
+            && job.worker_id.as_deref() == Some(req.worker_id.as_str())
+            && job.lease_epoch == req.lease_epoch
+            && job.completion_digest.as_deref() == Some(digest)
+    });
+    if replayed {
+        Ok(CompletionOutcome::Replayed)
+    } else {
+        Err(stale_lease("verification job"))
+    }
+}
+
 #[async_trait]
 impl VerifierQueueRepository for MockQueueRepo {
     async fn claim_verification_job(
@@ -541,19 +578,18 @@ impl VerifierQueueRepository for MockQueueRepo {
     async fn complete_verification_job(
         &self,
         req: &CompleteVerificationJobRequest,
-    ) -> Result<(), DataError> {
+    ) -> Result<CompletionOutcome, DataError> {
         self.with_state(|s| {
-            let idx = s
-                .verification_jobs
-                .iter()
-                .position(|j| {
-                    j.job_id == req.job_id
-                        && j.status == "CLAIMED"
-                        && j.worker_id.as_deref() == Some(req.worker_id.as_str())
-                        && j.lease_epoch == req.lease_epoch
-                        && j.lease_expires_at.is_some_and(|exp| exp > req.now)
-                })
-                .ok_or_else(|| stale_lease("verification job"))?;
+            let idx = match s.verification_jobs.iter().position(|j| {
+                j.job_id == req.job_id
+                    && j.status == "CLAIMED"
+                    && j.worker_id.as_deref() == Some(req.worker_id.as_str())
+                    && j.lease_epoch == req.lease_epoch
+                    && j.lease_expires_at.is_some_and(|exp| exp > req.now)
+            }) {
+                Some(idx) => idx,
+                None => return replay_completed_job(s, req),
+            };
             let old_worker = s.verification_jobs[idx].worker_id.clone();
             let job = &mut s.verification_jobs[idx];
             if job.required_replicas > 1
@@ -591,6 +627,7 @@ impl VerifierQueueRepository for MockQueueRepo {
                     job.quorum_conflict = true;
                     job.source.clear();
                     job.result_json = Some("{\"quorum_conflict\":true}".into());
+                    job.completion_digest = None;
                 } else if matching {
                     job.status = match req.terminal_status {
                         VerificationTerminalStatus::Done => "DONE".into(),
@@ -599,6 +636,7 @@ impl VerifierQueueRepository for MockQueueRepo {
                     };
                     job.source.clear();
                     job.result_json = req.result_json.clone();
+                    job.completion_digest = req.completion_digest.clone();
                 } else {
                     let retries_used = job
                         .attempts
@@ -618,7 +656,7 @@ impl VerifierQueueRepository for MockQueueRepo {
                 s.dec_worker_slot(old_worker.as_deref());
                 s.emitted_events
                     .push(format!("verification_completed:{}", req.job_id));
-                return Ok(());
+                return Ok(CompletionOutcome::Applied);
             }
             match req.terminal_status {
                 VerificationTerminalStatus::Requeue => {
@@ -631,18 +669,20 @@ impl VerifierQueueRepository for MockQueueRepo {
                     job.status = "DONE".into();
                     job.source.clear();
                     job.result_json = req.result_json.clone();
+                    job.completion_digest = req.completion_digest.clone();
                 }
                 VerificationTerminalStatus::Failed => {
                     job.status = "FAILED".into();
                     job.source.clear();
                     job.result_json = req.result_json.clone();
+                    job.completion_digest = req.completion_digest.clone();
                 }
             }
             // Mirrors PG `release_verifier_slot` trigger semantics.
             s.dec_worker_slot(old_worker.as_deref());
             s.emitted_events
                 .push(format!("verification_completed:{}", req.job_id));
-            Ok(())
+            Ok(CompletionOutcome::Applied)
         })
     }
 
