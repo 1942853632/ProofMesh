@@ -676,6 +676,60 @@ async fn claim_respects_memory_tier_dispatch_health_and_slot_capacity() {
     ));
 }
 
+/// #413 §2: `claim_id` is the worker's idempotency key. A claim whose response was lost is
+/// retried with the same `claim_id`; the Host must hand back the leased job instead of
+/// claiming a second one — including when the slot cap would reject a new claim.
+#[tokio::test]
+async fn retried_claim_id_returns_the_leased_job_instead_of_a_second_claim() {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let now = 3_000.0;
+    let alice = trusted_caller("alice");
+
+    let mut hb = heartbeat_req("w-replay", "2.14.0", r#"{"protocol_version":2}"#);
+    hb.memory_tier = "8g".into();
+    hb.max_concurrency = 1;
+    svc.record_heartbeat(&alice, &hb, now).await.unwrap();
+
+    repo.seed_queue(|q| {
+        for (job_id, seq) in [("vj_first", 1), ("vj_second", 2)] {
+            q.verification_jobs.push(MockVerificationJob {
+                job_id: job_id.into(),
+                memory_tier: "8g".into(),
+                created_at: now,
+                seq,
+                ..Default::default()
+            });
+        }
+    });
+
+    let claim = ClaimJobInput {
+        worker_id: "w-replay".into(),
+        backend: "lean".into(),
+        claim_id: Some("claim-replay".into()),
+        ..Default::default()
+    };
+
+    let first = svc
+        .claim_verification_job(&alice, &claim, now)
+        .await
+        .unwrap()
+        .expect("first claim");
+    assert_eq!(first.job_id, "vj_first");
+
+    // The response was lost and the worker retries with the same claim_id while its only
+    // slot is already taken.
+    let replay = svc
+        .claim_verification_job(&alice, &claim, now + 1.0)
+        .await
+        .unwrap()
+        .expect("a retried claim_id must return the job it already leased");
+    assert_eq!(replay.job_id, first.job_id);
+    assert_eq!(replay.lease_epoch, first.lease_epoch);
+    assert_eq!(replay.attempts, first.attempts);
+    assert_eq!(replay.lease_expires_at, first.lease_expires_at);
+}
+
 #[tokio::test]
 async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown() {
     let repo = MockVerifierRepo::new();
