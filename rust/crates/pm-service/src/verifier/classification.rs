@@ -96,7 +96,9 @@ fn combined_lowercase_text(report: &VerifyResultReport) -> String {
     parts.join("\n").to_ascii_lowercase()
 }
 
-fn has_cgroup_oom(report: &VerifyResultReport) -> bool {
+/// Structured cgroup OOM evidence, however the worker expressed it: the top-level
+/// `compile_cgroup_oom_kill` flag or the nested `resource_limits` entry.
+pub(crate) fn has_cgroup_oom(report: &VerifyResultReport) -> bool {
     let nested_oom = report
         .resource_limits
         .as_ref()

@@ -884,6 +884,62 @@ async fn retried_completion_digest_replays_without_recording_the_worker_outcome_
     );
 }
 
+/// #413 §2: the stored receipt is what a replay compares against, so it must carry the OOM
+/// evidence that drives `confirmed_oom`. A retry with the same digest and the same terminal
+/// state that only flips that evidence must stay fenced: replaying it would answer with a
+/// classification the database never committed.
+#[tokio::test]
+async fn same_digest_with_only_changed_oom_evidence_cannot_replay_the_stored_verdict() {
+    for first_oom in [false, true] {
+        let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
+        // Exhaust the execution retry budget so both reports end in the same FAILED state.
+        repo.seed_queue(|q| q.verification_jobs[0].max_attempts = 0);
+        input.report.ok = false;
+        input.report.compiler_checked = false;
+        input.report.diagnostic = "timed out after 60 seconds".into();
+        input.report.completion_digest = Some("digest-oom".into());
+        input.report.compile_cgroup_oom_kill = first_oom;
+
+        let first = svc
+            .complete_verification_job(&caller, &input, 101.0)
+            .await
+            .expect("the first completion commits");
+        assert_eq!(first.execution_class, Some(ExecutionClass::ResourceLimit));
+        assert_eq!(first.confirmed_oom, first_oom);
+        let mut stored = None;
+        repo.seed_queue(|q| {
+            assert_eq!(q.verification_jobs[0].status, "FAILED");
+            stored = Some(q.verification_jobs[0].result_json.clone());
+        });
+        let stored = stored.expect("the committed receipt");
+
+        // The identical retry still replays the committed verdict.
+        let replay = svc
+            .complete_verification_job(&caller, &input, 102.0)
+            .await
+            .expect("an identical retry replays");
+        assert_eq!(replay.execution_class, Some(ExecutionClass::ResourceLimit));
+        assert_eq!(replay.confirmed_oom, first_oom);
+
+        // Only the OOM evidence changed: same digest, same worker, same lease epoch, same
+        // terminal state. The stored receipt must stay authoritative.
+        let mut changed = input.clone();
+        changed.report.compile_cgroup_oom_kill = !first_oom;
+        assert!(
+            matches!(
+                svc.complete_verification_job(&caller, &changed, 103.0)
+                    .await,
+                Err(DomainError::Conflict(_))
+            ),
+            "flipping OOM evidence alone must not replay (first_oom={first_oom})"
+        );
+        repo.seed_queue(|q| {
+            assert_eq!(q.verification_jobs[0].result_json, stored);
+            assert_eq!(q.verification_jobs[0].status, "FAILED");
+        });
+    }
+}
+
 #[tokio::test]
 async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown() {
     let repo = MockVerifierRepo::new();

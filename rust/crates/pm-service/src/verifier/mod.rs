@@ -13,7 +13,7 @@ pub mod validation;
 pub use certificate::decode_certificate_artifact;
 
 use crate::verifier::{
-    classification::classify_verify_result,
+    classification::{classify_verify_result, has_cgroup_oom},
     health::{aggregate_pool_metrics, compute_worker_health_status, is_worker_dispatch_healthy},
     validation::{
         effective_worker_kinds, eligible_memory_tiers, validate_capabilities, validate_capacity,
@@ -29,14 +29,14 @@ use pm_domain::{
     CheckpointEvent, CheckpointOutcome, ClaimBuildInput, ClaimCertificateInput,
     ClaimCertificateJobRequest, ClaimJobInput, ClaimModuleBuildJobRequest,
     ClaimVerificationJobRequest, ClaimedCertificateJob, ClaimedModuleBuildJob,
-    ClaimedVerificationJob, CompleteCertificateJobRequest, CompleteJobInput,
+    ClaimedVerificationJob, ClassifiedOutcome, CompleteCertificateJobRequest, CompleteJobInput,
     CompleteModuleBuildJobRequest, CompleteVerificationJobRequest, CompletionOutcome,
     CooldownScope, DomainError, ExecutionClass, HealthPolicyConfig, HeartbeatCertificateInput,
     HeartbeatCertificateJobRequest, HeartbeatJobRequest, HostRuntimeMetrics, MemoryTier,
     NewHealthEvent, ReclaimReport, RecordWorkerOutcome, SetWorkerCooldownInput,
-    UpsertWorkerHeartbeat, VerificationTerminalStatus, VerifierPoolMetrics, WorkerCaller,
-    WorkerControlRecord, WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
-    CHECKPOINT_TARGET, HOST_VERSION,
+    UpsertWorkerHeartbeat, VerificationTerminalStatus, VerifierPoolMetrics, VerifyResultReport,
+    WorkerCaller, WorkerControlRecord, WorkerHealthEventRecord, WorkerHeartbeatInput,
+    WorkerHeartbeatResponse, CHECKPOINT_TARGET, HOST_VERSION,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -70,6 +70,52 @@ pub fn hash_completion_payload(payload: &Value) -> String {
     let canonical = canonicalize_json(payload);
     let encoded = serde_json::to_string(&canonical).unwrap_or_default();
     hex::encode(Sha256::digest(encoded.as_bytes()))
+}
+
+/// Builds the server-owned receipt stored in `verification_jobs.result_json`.
+///
+/// A `/complete` whose response was lost is replayed by matching that stored receipt, so the
+/// receipt must carry every input that can change [`ClassifiedOutcome`] — otherwise a retry that
+/// reuses an explicit `completion_digest` could replay a verdict the database never committed.
+///
+/// Cgroup OOM evidence reaches the classifier both as the top-level `compile_cgroup_oom_kill`
+/// flag and as a nested `resource_limits` entry, and it decides `confirmed_oom`. Record the
+/// server-normalized evidence in the nested key the Python contract already reads
+/// (`proofmesh/verifier_contract.py`): a new top-level field would break the fallback job runner,
+/// which deserializes the receipt as `VerifyResult`.
+///
+/// Receipts without cgroup OOM evidence keep their previous shape byte for byte, so completions
+/// committed by an older Host still replay.
+fn completion_receipt(report: &VerifyResultReport, classified: &ClassifiedOutcome) -> String {
+    let mut resource_limits = report.resource_limits.clone();
+    if has_cgroup_oom(report) {
+        resource_limits
+            .get_or_insert_with(serde_json::Map::new)
+            .insert("compile_cgroup_oom_kill".into(), json!(true));
+    }
+    let mut receipt = json!({
+        "ok": classified.effective_ok,
+        "guard_ok": report.guard_ok,
+        "backend": report.backend,
+        "compiler_checked": report.compiler_checked,
+        "duration_ms": report.duration_ms,
+        "peak_rss_mb": report.peak_rss_mb,
+        "errors": report.errors,
+        "diagnostic": report.diagnostic,
+        "lean_error_digest": report.lean_error_digest,
+        "verifiable_fact": report.verifiable_fact,
+        "resource_limits": resource_limits,
+        "execution_class": classified.execution_class.map(ExecutionClass::as_str),
+        "retryable": classified.retryable,
+        "counts_toward_job_outcome": classified.counts_toward_job_outcome,
+        "suggested_action": classified.suggested_action,
+    });
+    // The fallback job runner deserializes ordinary drafts as VerifyResult.
+    // An extra artifact field, even null, invalidates that receipt.
+    if let Some(sha) = &report.artifact_sha256 {
+        receipt["artifact_sha256"] = json!(sha);
+    }
+    receipt.to_string()
 }
 
 /// Phase 2 Verifier control-plane service.
@@ -576,31 +622,11 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             VerificationTerminalStatus::Failed
         };
 
-        let result_json = input.report.result_json.clone().or_else(|| {
-            let mut receipt = json!({
-                "ok": classified.effective_ok,
-                "guard_ok": input.report.guard_ok,
-                "backend": input.report.backend,
-                "compiler_checked": input.report.compiler_checked,
-                "duration_ms": input.report.duration_ms,
-                "peak_rss_mb": input.report.peak_rss_mb,
-                "errors": input.report.errors,
-                "diagnostic": input.report.diagnostic,
-                "lean_error_digest": input.report.lean_error_digest,
-                "verifiable_fact": input.report.verifiable_fact,
-                "resource_limits": input.report.resource_limits,
-                "execution_class": classified.execution_class.map(ExecutionClass::as_str),
-                "retryable": classified.retryable,
-                "counts_toward_job_outcome": classified.counts_toward_job_outcome,
-                "suggested_action": classified.suggested_action,
-            });
-            // The fallback job runner deserializes ordinary drafts as VerifyResult.
-            // An extra artifact field, even null, invalidates that receipt.
-            if let Some(sha) = &input.report.artifact_sha256 {
-                receipt["artifact_sha256"] = json!(sha);
-            }
-            Some(receipt.to_string())
-        });
+        let result_json = input
+            .report
+            .result_json
+            .clone()
+            .or_else(|| Some(completion_receipt(&input.report, &classified)));
 
         let outcome = self
             .repo
@@ -1231,5 +1257,138 @@ impl<R: MetricsRepository + VerifierWorkerRepository> VerifierService<R> {
             .map_err(DataError::into_domain)?;
         let pool = aggregate_pool_metrics(&workers, now, self.policy.worker_stale_seconds);
         Ok(render_prometheus_metrics(&db, Some(&pool), runtime))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn report_variants() -> Vec<VerifyResultReport> {
+        let mut reports = Vec::new();
+        for ok in [false, true] {
+            for guard_ok in [true, false] {
+                for compiler_checked in [false, true] {
+                    for reported_class in [
+                        None,
+                        Some("LEAN_DIAG"),
+                        Some("RESOURCE_LIMIT"),
+                        Some("TRANSPORT"),
+                        Some("ENV_FAULT"),
+                    ] {
+                        for top_level_oom in [false, true] {
+                            for nested_oom in [
+                                None,
+                                Some(json!(0)),
+                                Some(json!(1)),
+                                Some(json!(true)),
+                                Some(json!("yes")),
+                            ] {
+                                for diagnostic in [
+                                    "",
+                                    "timed out after 60 seconds",
+                                    "out of memory",
+                                    "Proof.lean:4:2: error: out of memory",
+                                    "connection reset",
+                                ] {
+                                    for errors in [vec![], vec!["out of memory".to_string()]] {
+                                        for artifact in [None, Some("sha256-artifact")] {
+                                            reports.push(VerifyResultReport {
+                                                ok,
+                                                guard_ok,
+                                                backend: "lean".into(),
+                                                compiler_checked,
+                                                duration_ms: 42,
+                                                peak_rss_mb: Some(128.0),
+                                                errors: errors.clone(),
+                                                diagnostic: diagnostic.into(),
+                                                lean_error_digest: "digest".into(),
+                                                verifiable_fact: String::new(),
+                                                execution_class: reported_class.map(str::to_string),
+                                                compile_cgroup_oom_kill: top_level_oom,
+                                                result_json: None,
+                                                artifact_sha256: artifact.map(str::to_string),
+                                                resource_limits: nested_oom.as_ref().map(|value| {
+                                                    let mut limits = serde_json::Map::new();
+                                                    limits.insert(
+                                                        "compile_cgroup_oom_kill".into(),
+                                                        value.clone(),
+                                                    );
+                                                    limits
+                                                }),
+                                                completion_digest: Some("digest".into()),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        reports
+    }
+
+    /// The stored receipt is the only payload a replay compares against, so two reports that
+    /// produce the same receipt must never classify differently — otherwise a retry reusing an
+    /// explicit `completion_digest` could answer with a verdict the database never committed.
+    #[test]
+    fn equal_completion_receipts_imply_equal_classifications() {
+        let mut seen: HashMap<String, ClassifiedOutcome> = HashMap::new();
+        for report in report_variants() {
+            let classified = classify_verify_result(&report);
+            let receipt = completion_receipt(&report, &classified);
+            match seen.get(&receipt) {
+                Some(previous) => assert_eq!(
+                    previous, &classified,
+                    "receipt {receipt} hides a different classification"
+                ),
+                None => {
+                    seen.insert(receipt, classified);
+                }
+            }
+        }
+        assert!(seen.len() > 100, "the variant sweep must stay meaningful");
+    }
+
+    #[test]
+    fn cgroup_oom_evidence_is_normalized_into_the_receipt_without_new_top_level_fields() {
+        let mut report = VerifyResultReport {
+            ok: false,
+            guard_ok: true,
+            backend: "lean".into(),
+            diagnostic: "timed out after 60 seconds".into(),
+            resource_limits: Some(serde_json::Map::from_iter([("threads".into(), json!(2))])),
+            ..Default::default()
+        };
+
+        // No cgroup OOM evidence: the receipt keeps its previous shape.
+        let classified = classify_verify_result(&report);
+        assert!(!classified.confirmed_oom);
+        let receipt: Value =
+            serde_json::from_str(&completion_receipt(&report, &classified)).expect("receipt json");
+        assert_eq!(receipt["resource_limits"], json!({"threads": 2}));
+        assert!(!receipt
+            .as_object()
+            .expect("object")
+            .contains_key("compile_cgroup_oom_kill"));
+
+        // The top-level flag alone is enough evidence, and it lands in the nested key the
+        // Python contract reads. Unrelated limits survive.
+        report.compile_cgroup_oom_kill = true;
+        let classified = classify_verify_result(&report);
+        assert!(classified.confirmed_oom);
+        let receipt: Value =
+            serde_json::from_str(&completion_receipt(&report, &classified)).expect("receipt json");
+        assert_eq!(
+            receipt["resource_limits"],
+            json!({"threads": 2, "compile_cgroup_oom_kill": true})
+        );
+        assert!(!receipt
+            .as_object()
+            .expect("object")
+            .contains_key("compile_cgroup_oom_kill"));
     }
 }
