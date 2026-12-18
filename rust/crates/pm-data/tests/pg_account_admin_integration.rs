@@ -730,3 +730,129 @@ async fn postgres_concurrent_publish_global_notice_replays_the_committed_notice(
     admin.close().await;
     result.unwrap();
 }
+
+/// #411 §3: a retry whose `now` already reached `expires_at` must still replay the notice a
+/// concurrent publisher commits under the same `request_key`. Without serializing same-key
+/// publishes, the retry's lookup cannot see the in-flight row and it fails the time-window
+/// validation before ever reaching the replay.
+#[tokio::test]
+async fn postgres_publish_global_notice_replays_a_prepared_same_key_notice() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!("Skipping prepared publish contract (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+    let schema = format!(
+        "pm_prepared_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000_000
+    );
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let config = PgPoolConfig {
+        max_connections: 8,
+        statement_timeout: Some(Duration::from_secs(15)),
+        ..PgPoolConfig::new(dsn).with_schema(schema.clone())
+    };
+
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&config).await;
+            let pool = PgPoolHandle::connect(&config).await.unwrap();
+            let repo = PgRepositories::new(pool.clone());
+
+            let publish = |now: f64| PublishNoticeDbParams {
+                publisher: "admin".into(),
+                request_key: "pg-rk-prepared".into(),
+                body: "Maintenance soon".into(),
+                audience: "human".into(),
+                level: "info".into(),
+                public: true,
+                action: "inform".into(),
+                task_id: None,
+                starts_at: None,
+                expires_at: Some(2400.0),
+                deadline: None,
+                now,
+            };
+
+            // Hold the table lock so the first publisher commits its insert only after the
+            // retry has already started.
+            let mut blocker = pool.begin_read_write().await.unwrap();
+            sqlx::query("LOCK TABLE global_notices IN EXCLUSIVE MODE")
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
+
+            let first_repo = repo.clone();
+            let mut first = tokio::task::JoinSet::new();
+            first.spawn(async move { first_repo.publish_global_notice(&publish(2300.0)).await });
+
+            // Wait until the first publisher holds the idempotency lock and is queued on the
+            // table lock, so the retry starts strictly after it.
+            for _ in 0..50 {
+                let held: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted",
+                )
+                .fetch_one(pool.pool())
+                .await
+                .unwrap();
+                if held > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // The retry's `now` is past `expires_at`, so its own window is already invalid.
+            let retry_repo = repo.clone();
+            let mut retry = tokio::task::JoinSet::new();
+            retry.spawn(async move { retry_repo.publish_global_notice(&publish(2500.0)).await });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            blocker.commit().await.unwrap();
+
+            let committed = first
+                .join_next()
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("the first publish commits");
+            let replayed = retry
+                .join_next()
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("a retry must replay the committed notice, not fail its time window");
+            assert_eq!(replayed.id, committed.id);
+
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM global_notices \
+                 WHERE publisher='admin' AND request_key='pg-rk-prepared'",
+            )
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+            assert_eq!(rows, 1, "the retry must not create a second notice");
+            pool.close().await;
+        }))
+        .await;
+
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}

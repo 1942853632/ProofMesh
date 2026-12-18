@@ -491,6 +491,12 @@ fn decode_notice_row(r: &sqlx::postgres::PgRow) -> Result<SiteNoticeRecord, Data
     })
 }
 
+/// Transaction-scoped lock key for one `(publisher, request_key)` idempotency pair. The length
+/// prefix keeps distinct pairs from colliding in the advisory-lock hash.
+fn notice_lock_key(publisher: &str, request_key: &str) -> String {
+    format!("{}:{}:{}", publisher.len(), publisher, request_key)
+}
+
 /// A `pause` notice without an explicit deadline hands off five minutes after it starts.
 fn notice_deadline(params: &PublishNoticeDbParams, start: f64) -> Option<f64> {
     if params.action == "pause" && params.deadline.is_none() {
@@ -2179,6 +2185,14 @@ impl AccountAdminRepository for PgRepositories {
     ) -> Result<SiteNoticeRecord, DataError> {
         let started = Instant::now();
         let mut tx = self.pool.begin_read_write().await?;
+        // Serialize publishes that share an idempotency key. A retry must observe the committed
+        // notice of an in-flight publisher instead of racing it: without this lock the retry's
+        // lookup cannot see the uncommitted row, and it would either hit the unique violation or
+        // fail the time-window validation below before ever reaching the replay.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(notice_lock_key(&params.publisher, &params.request_key))
+            .execute(&mut *tx)
+            .await?;
         // `request_key` is the publisher's idempotency key, so both the pre-check and the
         // post-conflict lookup read the same row.
         let by_request_key = "SELECT id, publisher, request_key, audience, body, level, public, \
