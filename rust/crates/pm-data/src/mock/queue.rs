@@ -403,8 +403,10 @@ fn stale_lease(kind: &str) -> DataError {
 }
 
 /// `completion_digest` is the worker's idempotency key: a completion whose response was lost
-/// is retried with the same job, worker, lease epoch, terminal status and digest. Replay the
-/// committed result instead of fencing the retry, without touching the job or its slot.
+/// is retried with the same job, worker, lease epoch, terminal status, digest and result
+/// payload. Replay the committed result instead of fencing the retry, without touching the
+/// job or its slot. A caller-supplied digest alone must not let a different payload replay a
+/// stored verdict, so the stored result must match too.
 fn replay_completed_job(
     state: &MockQueueState,
     req: &CompleteVerificationJobRequest,
@@ -429,6 +431,7 @@ fn replay_completed_job(
             && job.worker_id.as_deref() == Some(req.worker_id.as_str())
             && job.lease_epoch == req.lease_epoch
             && job.completion_digest.as_deref() == Some(digest)
+            && job.result_json == req.result_json
     });
     if replayed {
         Ok(CompletionOutcome::Replayed)

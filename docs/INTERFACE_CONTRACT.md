@@ -104,7 +104,7 @@ Rust `pm-host` 原生处理下列网页和账号路由，无需 Python fallback 
 
 `jobs/claim` 的 `claim_id` 是幂等键：响应丢失后带同一 `claim_id` 重试返回已租出的同一作业，不重复占用槽位、不增加尝试次数、也不延长租约；租约已过期则不再重放。
 
-`jobs/<id>/complete` 的 `completion_digest` 同样是幂等键（Worker 未显式携带时由 Host 按结果载荷确定性计算）：完成事务已提交但响应丢失时，带同一 `worker_id`、`lease_epoch`、终态与相同 `completion_digest` 重试返回 200，不重写作业、不重开或重写 `verification_attempts`、也不重复累计 Worker 健康与冷却。`completion_digest` 不同、终态与已落库状态不一致，或终态为 `Requeue`（租约已释放、作业可能已被他人重领）时仍返回 409。
+`jobs/<id>/complete` 的 `completion_digest` 同样是幂等键（Worker 未显式携带时由 Host 按结果载荷确定性计算）：完成事务已提交但响应丢失时，带同一 `worker_id`、`lease_epoch`、终态、相同 `completion_digest` **与相同结果载荷**重试返回 200，不重写作业、不重开或重写 `verification_attempts`、也不重复累计 Worker 健康与冷却。`completion_digest` 不同、结果载荷与已落库结果不一致、终态与已落库状态不一致，或终态为 `Requeue`（租约已释放、作业可能已被他人重领）时仍返回 409——显式提供的 `completion_digest` 不能让另一个载荷重放已提交的判定。
 
 模块清单过大时，Worker 在每次心跳的 `capabilities.inventory_batch` 中携带同一 `id`（32 位小写十六进制）和 `total`，按从 0 开始的 `index` 顺序发送。Host 暂存中间页，响应顶层的 `inventory_batch` 为已接收的批次 ID；Worker 核对后再发送下一页。最后一页提交完整清单后返回正常心跳响应。上传期间继续使用上一次完整清单。单页心跳可省略批次字段。
 

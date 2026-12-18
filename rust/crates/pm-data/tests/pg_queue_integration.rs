@@ -2277,13 +2277,14 @@ async fn postgres_complete_verification_job_replays_the_same_completion_digest()
 
             let complete = |digest: Option<&str>,
                             terminal_status: VerificationTerminalStatus,
+                            result_json: &str,
                             now: f64| {
                 CompleteVerificationJobRequest {
                     job_id: claimed.job_id.clone(),
                     worker_id: claimed.worker_id.clone(),
                     lease_epoch: claimed.lease_epoch,
                     terminal_status,
-                    result_json: Some(r#"{"ok":true}"#.into()),
+                    result_json: Some(result_json.into()),
                     completion_digest: digest.map(str::to_string),
                     execution_class: Some("LEAN_DIAG".into()),
                     retryable: Some(false),
@@ -2296,6 +2297,7 @@ async fn postgres_complete_verification_job_replays_the_same_completion_digest()
                 .complete_verification_job(&complete(
                     Some("digest-a"),
                     VerificationTerminalStatus::Done,
+                    r#"{"ok":true}"#,
                     201.0,
                 ))
                 .await
@@ -2307,6 +2309,7 @@ async fn postgres_complete_verification_job_replays_the_same_completion_digest()
                 .complete_verification_job(&complete(
                     Some("digest-a"),
                     VerificationTerminalStatus::Done,
+                    r#"{"ok":true}"#,
                     202.0,
                 ))
                 .await
@@ -2339,19 +2342,161 @@ async fn postgres_complete_verification_job_replays_the_same_completion_digest()
                 "replay must not reopen an attempt, finish it twice or double-count the slot"
             );
 
-            // A different digest, a missing digest, a different terminal status and a requeue
-            // are not the committed result and stay fenced.
+            // A different digest, a missing digest, a different terminal status, a requeue and a
+            // different payload are not the committed result and stay fenced. A caller-supplied
+            // digest alone must not let another payload replay a stored verdict.
             for request in [
-                complete(Some("digest-b"), VerificationTerminalStatus::Done, 203.0),
-                complete(None, VerificationTerminalStatus::Done, 203.0),
-                complete(Some("digest-a"), VerificationTerminalStatus::Failed, 203.0),
-                complete(Some("digest-a"), VerificationTerminalStatus::Requeue, 203.0),
+                complete(Some("digest-b"), VerificationTerminalStatus::Done, r#"{"ok":true}"#, 203.0),
+                complete(None, VerificationTerminalStatus::Done, r#"{"ok":true}"#, 203.0),
+                complete(Some("digest-a"), VerificationTerminalStatus::Failed, r#"{"ok":true}"#, 203.0),
+                complete(Some("digest-a"), VerificationTerminalStatus::Requeue, r#"{"ok":true}"#, 203.0),
+                complete(
+                    Some("digest-a"),
+                    VerificationTerminalStatus::Done,
+                    r#"{"ok":true,"diagnostic":"changed"}"#,
+                    203.0,
+                ),
             ] {
                 assert!(matches!(
                     repo.complete_verification_job(&request).await,
                     Err(DataError::Conflict(_))
                 ));
             }
+            pool.close().await;
+        }))
+        .await;
+
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}
+
+/// #413 §2: a caller-supplied `completion_digest` must not let a different payload replay a
+/// stored `FAILED` verdict either.
+#[tokio::test]
+async fn postgres_retried_failed_completion_with_a_different_payload_is_fenced() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        if env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref() == Ok("1") {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL");
+        }
+        eprintln!("Skipping failed completion payload contract (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!("pm_failed_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+
+    let dsn_for_task = dsn.clone();
+    let schema_for_task = schema.clone();
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            bootstrap::migrate(&PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task))
+                .await;
+            let pool = PgPoolHandle::connect(&PgPoolConfig {
+                max_connections: 4,
+                acquire_timeout: Duration::from_secs(10),
+                statement_timeout: Some(Duration::from_secs(15)),
+                ..PgPoolConfig::new(&dsn_for_task).with_schema(&schema_for_task)
+            })
+            .await
+            .unwrap();
+            let repo = PgRepositories::new(pool.clone())
+                .with_notify_channel(queue_channel_for_schema(Some(&schema_for_task)));
+
+            sqlx::query(
+                "INSERT INTO verifier_workers(worker_id, trusted, member_id, backend, max_concurrency, last_heartbeat_at)
+                 VALUES ('worker-failed', 1, 'ada', 'lean', 2, 100.0)",
+            )
+            .execute(pool.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at)
+                 VALUES ('job-failed-1', 'L1', 'lean', 'QUEUED', 'first', 100.0)",
+            )
+            .execute(pool.pool())
+            .await
+            .unwrap();
+
+            let claimed = repo
+                .claim_verification_job(&ClaimVerificationJobRequest {
+                    caller_trusted: true,
+                    worker_id: "worker-failed".into(),
+                    worker_member_id: Some("ada".into()),
+                    backend: "lean".into(),
+                    kinds: vec!["L1".into()],
+                    lease_ttl_seconds: 60.0,
+                    now: 200.0,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .expect("first claim");
+
+            let complete = |result_json: &str, now: f64| CompleteVerificationJobRequest {
+                job_id: claimed.job_id.clone(),
+                worker_id: claimed.worker_id.clone(),
+                lease_epoch: claimed.lease_epoch,
+                terminal_status: VerificationTerminalStatus::Failed,
+                result_json: Some(result_json.into()),
+                completion_digest: Some("same-key".into()),
+                execution_class: Some("LEAN_DIAG".into()),
+                retryable: Some(false),
+                counts_toward_job_outcome: Some(true),
+                now,
+            };
+
+            repo.complete_verification_job(&complete(r#"{"ok":false,"diagnostic":"first"}"#, 201.0))
+                .await
+                .expect("the first completion commits");
+
+            // The same key with a different payload must not replay the stored verdict.
+            assert!(matches!(
+                repo.complete_verification_job(&complete(
+                    r#"{"ok":false,"diagnostic":"second"}"#,
+                    202.0
+                ))
+                .await,
+                Err(DataError::Conflict(_))
+            ));
+
+            // The identical retry still replays.
+            assert_eq!(
+                repo.complete_verification_job(&complete(
+                    r#"{"ok":false,"diagnostic":"first"}"#,
+                    203.0
+                ))
+                .await
+                .expect("an identical retry must replay"),
+                CompletionOutcome::Replayed
+            );
+
+            let stored: Option<String> = sqlx::query_scalar(
+                "SELECT result_json FROM verification_jobs WHERE job_id = $1",
+            )
+            .bind(&claimed.job_id)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                stored.as_deref(),
+                Some(r#"{"ok":false,"diagnostic":"first"}"#),
+                "a fenced retry must not overwrite the stored verdict"
+            );
             pool.close().await;
         }))
         .await;

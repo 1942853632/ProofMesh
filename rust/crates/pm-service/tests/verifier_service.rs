@@ -863,6 +863,25 @@ async fn retried_completion_digest_replays_without_recording_the_worker_outcome_
             .await,
         Err(DomainError::Conflict(_))
     ));
+
+    // The same digest with a different payload must not replay the stored verdict: the service
+    // must not answer with a classification the database never committed.
+    let mut changed = input.clone();
+    changed.report.diagnostic = "changed after the response was lost".into();
+    assert!(matches!(
+        svc.complete_verification_job(&alice, &changed, now + 8.0)
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+    let after_fenced = repo
+        .get_worker("w-complete", now + 8.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_fenced.jobs_completed, 1,
+        "a fenced retry must not record a worker outcome"
+    );
 }
 
 #[tokio::test]

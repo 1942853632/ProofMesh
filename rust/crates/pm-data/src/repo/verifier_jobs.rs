@@ -271,9 +271,9 @@ impl VerifierQueueRepository for PgRepositories {
             .await?;
         let Some(locked) = locked else {
             // `completion_digest` is the worker's idempotency key: a completion whose response
-            // was lost is retried with the same job, worker, lease epoch, terminal status and
-            // digest. Replay the committed result instead of fencing the retry, and leave the
-            // job, its attempt and the worker slot untouched.
+            // was lost is retried with the same job, worker, lease epoch, terminal status,
+            // digest and result payload. Replay the committed result instead of fencing the
+            // retry, and leave the job, its attempt and the worker slot untouched.
             let expected_status = match req.terminal_status {
                 VerificationTerminalStatus::Done => "DONE",
                 VerificationTerminalStatus::Failed => "FAILED",
@@ -293,6 +293,7 @@ impl VerifierQueueRepository for PgRepositories {
                 .bind(&req.worker_id)
                 .bind(req.lease_epoch)
                 .bind(digest)
+                .bind(&req.result_json)
                 .fetch_optional(&mut *tx)
                 .await?;
             if stored.as_deref() != Some(expected_status) {
@@ -886,15 +887,18 @@ WHERE job_id = $1
   AND lease_expires_at > $4
 FOR UPDATE";
 
-// A completion that already committed keeps its worker, lease epoch and digest, so a lost
-// response can be replayed by matching all four. Read-only: no row is locked or updated.
+// A completion that already committed keeps its worker, lease epoch, digest and result, so a
+// lost response can be replayed by matching all of them. The result payload must match too:
+// a caller-supplied digest alone must not let a different payload replay a stored verdict.
+// Read-only: no row is locked or updated.
 const SELECT_COMPLETED_JOB_BY_DIGEST: &str = "
 SELECT status
 FROM verification_jobs
 WHERE job_id = $1
   AND worker_id = $2
   AND lease_epoch = $3
-  AND completion_digest = $4";
+  AND completion_digest = $4
+  AND result_json IS NOT DISTINCT FROM $5";
 
 const HEARTBEAT_VERIFICATION_JOB: &str = "
 UPDATE verification_jobs

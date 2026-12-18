@@ -545,20 +545,21 @@ async fn mock_retried_completion_replays_the_committed_result() {
         .unwrap()
         .expect("claim the queued job");
 
-    let complete = |digest: &str, terminal_status: VerificationTerminalStatus| {
-        CompleteVerificationJobRequest {
-            job_id: claimed.job_id.clone(),
-            worker_id: claimed.worker_id.clone(),
-            lease_epoch: claimed.lease_epoch,
-            terminal_status,
-            result_json: Some("{\"ok\":true}".into()),
-            completion_digest: Some(digest.into()),
-            execution_class: Some("LEAN_DIAG".into()),
-            retryable: Some(false),
-            counts_toward_job_outcome: Some(true),
-            now: 120.0,
-        }
-    };
+    let complete =
+        |digest: &str, terminal_status: VerificationTerminalStatus, result_json: &str| {
+            CompleteVerificationJobRequest {
+                job_id: claimed.job_id.clone(),
+                worker_id: claimed.worker_id.clone(),
+                lease_epoch: claimed.lease_epoch,
+                terminal_status,
+                result_json: Some(result_json.into()),
+                completion_digest: Some(digest.into()),
+                execution_class: Some("LEAN_DIAG".into()),
+                retryable: Some(false),
+                counts_toward_job_outcome: Some(true),
+                now: 120.0,
+            }
+        };
     let completions = |repo: &MockQueueRepo| {
         repo.emitted_events()
             .iter()
@@ -567,7 +568,11 @@ async fn mock_retried_completion_replays_the_committed_result() {
     };
 
     let applied = repo
-        .complete_verification_job(&complete("digest-1", VerificationTerminalStatus::Done))
+        .complete_verification_job(&complete(
+            "digest-1",
+            VerificationTerminalStatus::Done,
+            r#"{"ok":true}"#,
+        ))
         .await
         .expect("the first completion commits");
     assert_eq!(applied, CompletionOutcome::Applied);
@@ -576,7 +581,11 @@ async fn mock_retried_completion_replays_the_committed_result() {
 
     // The response was lost and the worker retries the identical completion.
     let replay = repo
-        .complete_verification_job(&complete("digest-1", VerificationTerminalStatus::Done))
+        .complete_verification_job(&complete(
+            "digest-1",
+            VerificationTerminalStatus::Done,
+            r#"{"ok":true}"#,
+        ))
         .await
         .expect("a retried completion must replay the committed result");
     assert_eq!(replay, CompletionOutcome::Replayed);
@@ -586,15 +595,101 @@ async fn mock_retried_completion_replays_the_committed_result() {
         "replay must not emit a second completion event"
     );
 
-    // A different digest or a different terminal status is not the committed result.
+    // A different digest, a different terminal status or a different payload is not the
+    // committed result. A caller-supplied digest must not let another payload replay it.
     for request in [
-        complete("digest-2", VerificationTerminalStatus::Done),
-        complete("digest-1", VerificationTerminalStatus::Failed),
-        complete("digest-1", VerificationTerminalStatus::Requeue),
+        complete(
+            "digest-2",
+            VerificationTerminalStatus::Done,
+            r#"{"ok":true}"#,
+        ),
+        complete(
+            "digest-1",
+            VerificationTerminalStatus::Failed,
+            r#"{"ok":true}"#,
+        ),
+        complete(
+            "digest-1",
+            VerificationTerminalStatus::Requeue,
+            r#"{"ok":true}"#,
+        ),
+        complete(
+            "digest-1",
+            VerificationTerminalStatus::Done,
+            r#"{"ok":true,"diagnostic":"changed"}"#,
+        ),
     ] {
         assert!(matches!(
             repo.complete_verification_job(&request).await,
             Err(DataError::Conflict(_))
         ));
     }
+}
+
+/// #413 §2: a caller-supplied `completion_digest` must not let a different payload replay a
+/// stored `FAILED` verdict either.
+#[tokio::test]
+async fn mock_retried_failed_completion_with_a_different_payload_is_fenced() {
+    let repo = MockQueueRepo::new();
+    repo.seed(|s| {
+        s.workers.insert(
+            "w1".into(),
+            MockWorkerSlot {
+                max_concurrency: 1,
+                active_jobs: 0,
+                last_heartbeat_at: 90.0,
+            },
+        );
+        s.verification_jobs.push(MockVerificationJob {
+            job_id: "j_failed".into(),
+            created_at: 10.0,
+            seq: 1,
+            ..Default::default()
+        });
+    });
+
+    let claimed = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            instance_id: None,
+            worker_id: "w1".into(),
+            backend: "lean".into(),
+            lease_ttl_seconds: 30.0,
+            now: 100.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("claim the queued job");
+
+    let complete = |result_json: &str| CompleteVerificationJobRequest {
+        job_id: claimed.job_id.clone(),
+        worker_id: claimed.worker_id.clone(),
+        lease_epoch: claimed.lease_epoch,
+        terminal_status: VerificationTerminalStatus::Failed,
+        result_json: Some(result_json.into()),
+        completion_digest: Some("same-key".into()),
+        execution_class: Some("LEAN_DIAG".into()),
+        retryable: Some(false),
+        counts_toward_job_outcome: Some(true),
+        now: 120.0,
+    };
+
+    repo.complete_verification_job(&complete(r#"{"ok":false,"diagnostic":"first"}"#))
+        .await
+        .expect("the first completion commits");
+
+    // The same key with a different payload must not replay the stored verdict.
+    assert!(matches!(
+        repo.complete_verification_job(&complete(r#"{"ok":false,"diagnostic":"second"}"#))
+            .await,
+        Err(DataError::Conflict(_))
+    ));
+
+    // The identical retry still replays.
+    assert_eq!(
+        repo.complete_verification_job(&complete(r#"{"ok":false,"diagnostic":"first"}"#))
+            .await
+            .expect("an identical retry must replay"),
+        CompletionOutcome::Replayed
+    );
 }
